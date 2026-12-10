@@ -1,0 +1,23 @@
+{
+  "backend": "roboscope",
+  "policy": "cost_aware_rebalance",
+  "pilot_mode": "streaming",
+  "start_mode": "async",
+  "eval_mode": "fast",
+  "speculative_tail": true,
+  "stage_checkpoint_shm": true,
+  "benchmark": "libero",
+  "suite": "libero_goal",
+  "episodes": 50,
+  "runtime": "/path/to/runtimes/libero",
+  "checkpoint": "/path/to/checkpoint",
+  "policy_cmd": "/path/to/policy-venv/bin/python examples/groot_libero_batched_policy.py",
+  "nodes": [
+    "gpu0:0:8:1",
+    "gpu1:1:8:1",
+    "gpu2:2:8:1",
+    "gpu3:3:8:1"
+  ],
+  "local_scratch": "/tmp/robosched_scratch",
+  "output_dir": "runs/libero_goal_500ep"
+}

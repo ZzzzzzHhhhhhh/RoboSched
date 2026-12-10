@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install RoboSched (editable)
+        run: pip install -e .
+
+      - name: Verify CLI entrypoints
+        run: |
+          robosched --version
+          robosched --help
+          robosched coordinator --help
+          robosched agent --help
+
+      - name: Run unit and distributed E2E tests
+        run: PYTHONPATH=src:examples python3 -m unittest discover -s tests -v

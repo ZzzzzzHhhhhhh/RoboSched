@@ -1,0 +1,14 @@
+{
+  "backend": "cmd",
+  "policy": "cost_aware_rebalance",
+  "pilot_mode": "streaming",
+  "start_mode": "async",
+  "tasks": "pick_cube,open_drawer,stack_blocks,pour_water",
+  "episodes": 5,
+  "cmd": "python3 examples/cmd_eval_demo.py --task {task} --episode {episode} --out {result_json}",
+  "nodes": [
+    "gpu0:0:4:1",
+    "gpu1:1:2:1"
+  ],
+  "output_dir": "runs/cmd_demo_from_config"
+}

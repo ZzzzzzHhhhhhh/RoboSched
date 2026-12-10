@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "robosched"
+version = "0.4.0"
+description = "Cost-aware, tail-rebalancing distributed evaluation scheduler for embodied AI across heterogeneous GPU clusters."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+keywords = ["embodied-ai", "robotics", "vla", "evaluation", "distributed", "scheduler", "libero"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/ZzzzzzHhhhhhh/RoboSched"
+Repository = "https://github.com/ZzzzzzHhhhhhh/RoboSched.git"
+Issues = "https://github.com/ZzzzzzHhhhhhh/RoboSched/issues"
+
+[project.optional-dependencies]
+yaml = ["PyYAML>=6.0"]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+robosched = "robosched.cli.main:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

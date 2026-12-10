@@ -304,6 +304,26 @@ def run_distributed(
 
     actual_port = int(json.loads(ready_file.read_text(encoding="utf-8"))["port"])
     local_coord_url = f"http://127.0.0.1:{actual_port}"
+
+    # Fast-path: if `--resume` already recovered 100% of items from WAL, skip launching agents.
+    try:
+        health = http_json(f"{local_coord_url}/health", auth_token=auth_token, timeout_s=5.0)
+    except Exception:
+        health = {}
+    if health.get("phase") == "complete":
+        coord_proc.wait(timeout=15.0)
+        coord_log.close()
+        summary_path = output_dir / "summary.json"
+        summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
+        print(
+            f"=== COMPLETED (resumed 100% from WAL): {policy} -> {output_dir} ===\n"
+            f"resumed={summary.get('resumed_items', 0)}/{summary.get('total_episodes', 0)}  "
+            f"SR={summary.get('success_rate', 0.0)*100:.1f}%  "
+            f"verified={summary.get('integrity', {}).get('coverage_verified', False)}",
+            flush=True,
+        )
+        return summary
+
     reserved_ports: set[int] = {actual_port}
     node_procs: list[tuple[str, subprocess.Popen[Any]]] = []
     node_logs: list[Any] = []

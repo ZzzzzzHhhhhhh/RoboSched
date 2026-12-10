@@ -111,6 +111,9 @@ def run_python_agent(
         f"policy={reg.get('policy')}",
         flush=True,
     )
+    if reg.get("phase") == "complete":
+        print(f"[{node_id}] coordinator already complete; exiting cleanly.", flush=True)
+        return {"reported": 0, "pull_rpcs": 0, "complete_rpcs": 0}
 
     stop_hb = threading.Event()
     coord_complete = threading.Event()
@@ -282,6 +285,9 @@ def run_roboscope_agent(
         f"policy={reg.get('policy')} scratch={scratch_dir}",
         flush=True,
     )
+    if reg.get("phase") == "complete":
+        print(f"[{node_id}] coordinator already complete; exiting cleanly.", flush=True)
+        return {"reported": 0, "pull_rpcs": 0, "complete_rpcs": 0}
 
     stop_hb = threading.Event()
     coord_complete = threading.Event()

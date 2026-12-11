@@ -43,7 +43,7 @@ class TestV1RuntimeAndBackends(unittest.TestCase):
         reloaded: list[str] = []
 
         def act_batch(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            time.sleep(0.006)
+            time.sleep(0.015)
             out = []
             for obs in batch:
                 raw_frame = obs["frames"]["primary"]
@@ -58,17 +58,19 @@ class TestV1RuntimeAndBackends(unittest.TestCase):
                 act_batch,
                 socket_path=sock,
                 max_batch_size=6,
-                max_wait_ms=8.0,
+                max_wait_ms=25.0,
                 reload_fn=reloaded.append,
             )
             try:
                 errors: list[BaseException] = []
+                barrier = threading.Barrier(6, timeout=10.0)
 
                 def worker(wid: int) -> None:
                     try:
                         frame = bytes([wid]) * 4096
                         with MicroBatchPolicyClient(sock) as client:
                             for s in range(4):
+                                barrier.wait()
                                 resp = client.act({"step": s}, frames={"primary": frame})
                                 self.assertEqual(resp["action"]["wid_echo"], wid)
                                 self.assertEqual(resp["action"]["step"], s)
@@ -216,8 +218,9 @@ class TestV1RuntimeAndBackends(unittest.TestCase):
         """Verify live Coordinator + NodeAgents cancel weak checkpoint mid-run via SAVI."""
         items: list[WorkItemSpec] = []
         ordinal = 0
-        for ck in ("ckpt_weak", "ckpt_strong"):
-            for ep in range(20):
+        # Interleave rounds across checkpoints so SAVI collects balanced samples from both early.
+        for ep in range(25):
+            for ck in ("ckpt_weak", "ckpt_strong"):
                 for t in range(4):
                     gid = f"task-{t}"
                     items.append(
@@ -235,8 +238,8 @@ class TestV1RuntimeAndBackends(unittest.TestCase):
         def runner(item: WorkItemSpec, worker_id: int, gpu: str, scratch: Path) -> dict[str, Any]:
             ok = item.checkpoint_id == "ckpt_strong"
             steps = 120 if ok else 400
-            time.sleep(0.002)
-            return {"success": ok, "steps": steps, "elapsed_s": 0.002}
+            time.sleep(0.005)
+            return {"success": ok, "steps": steps, "elapsed_s": 0.005}
 
         backend = PythonFuncBackend(items=items, runner_fn=runner, benchmark="mock_savi", suite="s0")
         with tempfile.TemporaryDirectory() as tmp:

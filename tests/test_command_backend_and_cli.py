@@ -126,6 +126,27 @@ class TestCommandBackendAndCLI(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, msg=f"args={args} stderr={proc.stderr}")
 
+    def test_unique_checkpoint_labels_disambiguates_same_basenames(self) -> None:
+        from robosched.cli.main import _unique_checkpoint_labels
+
+        # Distinct basenames stay compact.
+        self.assertEqual(
+            _unique_checkpoint_labels(["/runs/ckpt_10k.pt", "/runs/ckpt_20k.pt"]),
+            ["ckpt_10k.pt", "ckpt_20k.pt"],
+        )
+        # Shared basenames across different run directories include parent directory names.
+        self.assertEqual(
+            _unique_checkpoint_labels([
+                "/runs/arm_a/head_final.pt",
+                "/runs/arm_b/head_final.pt",
+                "/runs/arm_c/other.pt",
+            ]),
+            ["arm_a__head_final.pt", "arm_b__head_final.pt", "other.pt"],
+        )
+        # Identical parent + basename still stay collision-free.
+        labels = _unique_checkpoint_labels(["/a/same/best.pt", "/b/same/best.pt"])
+        self.assertEqual(len(set(labels)), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

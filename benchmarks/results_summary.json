@@ -1,0 +1,129 @@
+{
+  "metadata": {
+    "version": "1.0.0",
+    "date": "2026-12-11",
+    "total_real_gpu_episodes_verified": 4800,
+    "models": ["GR00T-N1.7 (3B VLM+DiT)", "Pi0.5 (3.64B LoRA)", "OpenWAM-Alpha-Sim-RoboCasa365"],
+    "simulators": ["LIBERO (MuJoCo/EGL)", "RoboCasa365 (MuJoCo/EGL, zero RoboScope-Kit via persistent-cmd)"],
+    "hardware": ["8x NVIDIA A100-SXM4-80GB (Shared Cluster B)", "4x NVIDIA A100-SXM4-80GB (Idle/Mixed Cluster A)", "4x NVIDIA RTX 4090-24GB (Cluster C)"]
+  },
+  "multi_model_multi_sim": {
+    "groot_4x4090_suite_a_60ep": [
+      {"label": "modulo", "makespan_s": 251.44, "steps_per_s": 65.19, "tail_idle_pct": 36.0, "switches": 50},
+      {"label": "RoboSched\n(cold+shm)", "makespan_s": 137.98, "steps_per_s": 123.72, "tail_idle_pct": 1.0, "switches": 31}
+    ],
+    "pi05_4xa100_60ep": [
+      {"label": "modulo\n(strict)", "makespan_s": 216.68, "wall_total_s": 299.25, "steps_per_s": 45.32, "switches": 41, "sr_pct": 71.7},
+      {"label": "central_fifo\n(strict)", "makespan_s": 202.61, "wall_total_s": 285.74, "steps_per_s": 46.31, "switches": 36, "sr_pct": 75.0},
+      {"label": "RoboSched\n(strict)", "makespan_s": 184.96, "wall_total_s": 263.34, "steps_per_s": 49.50, "switches": 16, "sr_pct": 83.3},
+      {"label": "RoboSched\n(+act_batch)", "makespan_s": 119.44, "wall_total_s": 198.96, "steps_per_s": 79.43, "switches": 11, "sr_pct": 75.0}
+    ],
+    "robocasa365_openwam_3xidle_a100_24ep": [
+      {"label": "modulo", "makespan_s": 415.12, "steps_per_s": 18.69, "tail_idle_pct": 22.8, "imbalance": 1.295, "switches": 21, "sr_pct": 83.3},
+      {"label": "central_fifo", "makespan_s": 328.85, "steps_per_s": 25.20, "tail_idle_pct": 5.5, "imbalance": 1.059, "switches": 21, "sr_pct": 83.3},
+      {"label": "RoboSched", "makespan_s": 273.98, "steps_per_s": 28.70, "tail_idle_pct": 0.5, "imbalance": 1.005, "switches": 11, "sr_pct": 87.5}
+    ]
+  },
+  "strong_scaling_a100_groot_200ep": [
+    {"gpus": 1, "workers": 8, "makespan_s": 366.22, "wall_total_s": 386.04, "steps_per_s": 63.31, "tail_idle_pct": 0.0, "sr_pct": 95.5},
+    {"gpus": 2, "workers": 16, "makespan_s": 196.54, "wall_total_s": 214.61, "steps_per_s": 120.36, "tail_idle_pct": 0.0, "sr_pct": 92.5},
+    {"gpus": 4, "workers": 32, "makespan_s": 114.23, "wall_total_s": 133.17, "steps_per_s": 212.23, "tail_idle_pct": 2.3, "sr_pct": 92.0},
+    {"gpus": 8, "workers": 64, "makespan_s": 85.71, "wall_total_s": 105.60, "steps_per_s": 270.20, "tail_idle_pct": 10.2, "sr_pct": 94.5}
+  ],
+  "a100_8gpu_4way_groot_200ep": [
+    {"label": "modulo\n(strict)", "makespan_s": 131.66, "wall_total_s": 155.70, "tail_idle_pct": 15.0, "switches": 145, "steps_per_s": 178.67, "sr_pct": 93.0},
+    {"label": "central_fifo\n(strict)", "makespan_s": 125.63, "wall_total_s": 148.57, "tail_idle_pct": 7.7, "switches": 153, "steps_per_s": 188.89, "sr_pct": 93.5},
+    {"label": "RoboSched\n(strict)", "makespan_s": 117.93, "wall_total_s": 138.18, "tail_idle_pct": 3.0, "switches": 82, "steps_per_s": 203.50, "sr_pct": 93.5},
+    {"label": "RoboSched\n(+act_batch)", "makespan_s": 85.71, "wall_total_s": 105.60, "tail_idle_pct": 10.2, "switches": 106, "steps_per_s": 270.20, "sr_pct": 94.5}
+  ],
+  "a100_8gpu_500ep_full": {
+    "groot_native": {"makespan_s": 169.87, "wall_total_s": 190.90, "serial_wall_s": 3535.8, "steps_per_s": 349.0, "tail_idle_pct": 5.3, "sr_pct": 93.0, "official_sr_pct": 92.8},
+    "groot_smooth_2p0x": {"makespan_s": 239.86, "wall_total_s": 258.88, "serial_wall_s": 3894.0, "steps_per_s": 407.58, "tail_idle_pct": 2.3, "sr_pct": 80.8, "official_sr_pct": 76.4},
+    "pi05_native_250": {"makespan_s": 382.87, "wall_total_s": 460.60, "serial_wall_s": 13642.4, "steps_per_s": 209.34, "tail_idle_pct": 3.9, "sr_pct": 73.6, "strict_same_harness_sr_pct": 73.3}
+  },
+  "calibrated_scaling_4_to_256": [
+    {"gpus": 4, "episodes": 500, "modulo_s": 4347.6, "heft_s": 2802.3, "central_fifo_s": 565.9, "robosched_s": 510.3, "speedup": 8.52},
+    {"gpus": 16, "episodes": 640, "modulo_s": 1436.2, "heft_s": 836.2, "central_fifo_s": 210.3, "robosched_s": 189.2, "speedup": 7.59},
+    {"gpus": 64, "episodes": 2560, "modulo_s": 1528.8, "heft_s": 920.7, "central_fifo_s": 244.2, "robosched_s": 193.7, "speedup": 7.89},
+    {"gpus": 128, "episodes": 5120, "modulo_s": 1582.2, "heft_s": 927.2, "central_fifo_s": 261.1, "robosched_s": 186.9, "speedup": 8.47},
+    {"gpus": 256, "episodes": 10240, "modulo_s": 1712.1, "heft_s": 919.4, "central_fifo_s": 266.5, "robosched_s": 192.0, "speedup": 8.92}
+  ],
+  "controlled_ablation_3rep_4xa100": [
+    {"label": "modulo\n(strict)", "makespan_mean": 122.54, "makespan_std": 12.73, "paired_speedup_mean": 1.00, "tail_idle_mean": 38.3, "tail_idle_std": 3.7, "switches_mean": 48.0, "switches_std": 0.0, "sr_mean": 91.7},
+    {"label": "cost_aware\nstatic", "makespan_mean": 96.81, "makespan_std": 23.08, "paired_speedup_mean": 1.29, "tail_idle_mean": 14.8, "tail_idle_std": 5.7, "switches_mean": 33.0, "switches_std": 2.6, "sr_mean": 89.4},
+    {"label": "central_fifo\n(strict)", "makespan_mean": 76.67, "makespan_std": 6.45, "paired_speedup_mean": 1.60, "tail_idle_mean": 7.4, "tail_idle_std": 1.1, "switches_mean": 46.3, "switches_std": 0.6, "sr_mean": 91.7},
+    {"label": "RoboSched\n(strict)", "makespan_mean": 76.25, "makespan_std": 12.45, "paired_speedup_mean": 1.62, "tail_idle_mean": 1.5, "tail_idle_std": 0.3, "switches_mean": 27.0, "switches_std": 3.6, "sr_mean": 91.7},
+    {"label": "RoboSched\n(+act_batch)", "makespan_mean": 55.00, "makespan_std": 11.75, "paired_speedup_mean": 2.27, "tail_idle_mean": 7.6, "tail_idle_std": 5.1, "switches_mean": 17.0, "switches_std": 1.0, "sr_mean": 90.0}
+  ],
+  "contended_4xa100_ablation_100ep": [
+    {"label": "modulo\n(strict)", "makespan_s": 345.41, "speedup": 1.00, "tail_idle_pct": 39.4, "sr_pct": 93.0},
+    {"label": "RoboSched\n(strict)", "makespan_s": 162.75, "speedup": 2.12, "tail_idle_pct": 9.8, "sr_pct": 94.0},
+    {"label": "+act_batch\n(K=8x4)", "makespan_s": 124.72, "speedup": 2.77, "tail_idle_pct": 20.1, "sr_pct": 92.0},
+    {"label": "+speculative\ntail (seed)", "makespan_s": 82.91, "speedup": 4.17, "tail_idle_pct": 14.7, "sr_pct": 93.0}
+  ],
+  "selection_bias_audit_4000_trials": {
+    "true_sr_pct": 54.43,
+    "late_unsafe_race_sr_pct": 79.80,
+    "robosched_seed_coupled_sr_pct": 54.43
+  },
+  "microbatch_curves": {
+    "pi05_a100_80g": [
+      {"batch_size": 1, "latency_ms": 405.7, "steps_per_s": 12.3, "vram_gib": 7.23},
+      {"batch_size": 2, "latency_ms": 478.2, "steps_per_s": 20.9, "vram_gib": 7.43},
+      {"batch_size": 4, "latency_ms": 653.0, "steps_per_s": 30.6, "vram_gib": 7.83},
+      {"batch_size": 8, "latency_ms": 909.7, "steps_per_s": 44.0, "vram_gib": 8.63}
+    ],
+    "groot_rtx4090": [
+      {"batch_size": 1, "latency_ms": 115.6, "steps_per_s": 69.2, "vram_gib": 5.87},
+      {"batch_size": 2, "latency_ms": 135.7, "steps_per_s": 117.9, "vram_gib": 5.98},
+      {"batch_size": 4, "latency_ms": 168.7, "steps_per_s": 189.7, "vram_gib": 6.18},
+      {"batch_size": 8, "latency_ms": 238.4, "steps_per_s": 268.5, "vram_gib": 6.56}
+    ]
+  },
+  "sweep_calibrated_6ckpt_3000ep": [
+    {"label": "Serial\nModulo", "time_s": 7894.5, "speedup": 1.00, "ep_pct": 100.0},
+    {"label": "Serial\nRoboSched", "time_s": 3244.4, "speedup": 2.43, "ep_pct": 100.0},
+    {"label": "Continuous\nExact", "time_s": 3045.7, "speedup": 2.59, "ep_pct": 100.0},
+    {"label": "Continuous\n+ SAVI", "time_s": 1758.2, "speedup": 4.49, "ep_pct": 60.3}
+  ],
+  "pi05_real_4ckpt_sweep_8xa100": [
+    {"ckpt": "native_250", "makespan_s": 115.64, "sr_pct": 75.0, "pilot_s": 90.5, "mode": "cold"},
+    {"ckpt": "smooth_1p5x", "makespan_s": 138.93, "sr_pct": 66.0, "pilot_s": 0.0, "mode": "warm"},
+    {"ckpt": "smooth_2p0x", "makespan_s": 155.12, "sr_pct": 64.0, "pilot_s": 0.0, "mode": "warm"},
+    {"ckpt": "stall_cured", "makespan_s": 116.45, "sr_pct": 90.0, "pilot_s": 0.0, "mode": "warm"}
+  ],
+  "cross_host_8xa100_same_sha256": {
+    "checkpoint_sha256": "47a11c1b7ccc50754d19af0eefd05e65481974d309b204108c411c94258fe0d5",
+    "modulo_200ep": {
+      "makespan_s": 125.29, "wall_total_s": 165.19, "tail_idle_pct": 11.9, "switches": 140, "sr_pct": 94.0,
+      "per_node": [
+        {"node": "SiteA-g0", "finish_s": 97.21, "ep": 25},
+        {"node": "SiteA-g1", "finish_s": 125.29, "ep": 25},
+        {"node": "SiteA-g3", "finish_s": 119.80, "ep": 25},
+        {"node": "SiteA-g4", "finish_s": 114.82, "ep": 25},
+        {"node": "SiteB-g0", "finish_s": 95.61, "ep": 25},
+        {"node": "SiteB-g1", "finish_s": 119.31, "ep": 25},
+        {"node": "SiteB-g2", "finish_s": 96.72, "ep": 25},
+        {"node": "SiteB-g3", "finish_s": 114.33, "ep": 25}
+      ]
+    },
+    "robosched_fast_500ep": {
+      "makespan_s": 181.34, "wall_total_s": 202.44, "tail_idle_pct": 1.04, "imbalance": 1.0105, "steps_per_s": 324.64, "rpc_ms": 0.439, "sr_pct": 94.6,
+      "per_node": [
+        {"node": "SiteA-g0", "finish_s": 180.46, "ep": 50},
+        {"node": "SiteA-g1", "finish_s": 179.98, "ep": 47},
+        {"node": "SiteA-g3", "finish_s": 178.65, "ep": 58},
+        {"node": "SiteA-g4", "finish_s": 180.04, "ep": 53},
+        {"node": "SiteB-g0", "finish_s": 177.12, "ep": 74},
+        {"node": "SiteB-g1", "finish_s": 180.38, "ep": 75},
+        {"node": "SiteB-g2", "finish_s": 181.34, "ep": 75},
+        {"node": "SiteB-g3", "finish_s": 177.65, "ep": 68}
+      ]
+    }
+  },
+  "sr_parity_500ep": [
+    {"group": "GR00T-N1.7\n(native, 500 ep)", "Official Serial": 92.8, "RoboSched 4xA100": 94.2, "RoboSched 8xA100": 93.0, "Cross-Host 8xA100": 94.6},
+    {"group": "GR00T-N1.7\n(smooth, 500 ep)", "Official Serial": 76.4, "RoboSched 8xA100": 80.8},
+    {"group": "Pi0.5 3.64B\n(LIBERO-Goal)", "Strict B=1 (4xA100)": 73.3, "Fast act_batch (4xA100)": 75.0, "Fast act_batch (8xA100 500ep)": 73.6}
+  ]
+}

@@ -1,4 +1,8 @@
-"""Unified CLI for RoboSched (`robosched doctor|run|sweep|analyze|gantt|replay|drain|coordinator|agent`)."""
+"""Unified CLI for RoboSched v1.0.
+
+Subcommands:
+  doctor | run | sweep | analyze | gantt | report | latex | replay | drain | coordinator | agent
+"""
 
 from __future__ import annotations
 
@@ -13,7 +17,8 @@ from robosched.cli.analyze import format_gantt, print_analysis
 from robosched.cli.doctor import run_doctor
 from robosched.cli.launcher import parse_slowdown_spec, resolve_nodes, run_distributed
 from robosched.cli.replay import run_replay_suite
-from robosched.core.planner import POLICIES
+from robosched.cli.report import format_latex_table, generate_html_report
+from robosched.core.planner import POLICIES, SPECULATIVE_MODES
 from robosched.runtime import agent as agent_cli
 from robosched.runtime import coordinator_cli
 from robosched.runtime.transport import http_json
@@ -50,13 +55,17 @@ def _pick_path(cli_val: Path | None, cfg: dict[str, Any], key: str, default: Pat
 def _add_common_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--config", type=Path, default=None, help="Optional JSON/YAML run config")
     p.add_argument("--policy", choices=POLICIES, default=None)
-    p.add_argument("--backend", choices=("roboscope", "python", "cmd"), default=None)
+    p.add_argument(
+        "--backend",
+        choices=("roboscope", "python", "cmd", "persistent-cmd"),
+        default=None,
+    )
     # Python backend options
     p.add_argument("--python-backend", default=None)
     p.add_argument("--backend-config-json", default=None)
-    # Command backend options (--backend cmd)
-    p.add_argument("--cmd", default=None, help="Shell command template for --backend cmd")
-    p.add_argument("--items-jsonl", type=Path, default=None, help="JSONL items file for --backend cmd")
+    # Command / Persistent-Command backend options
+    p.add_argument("--cmd", default=None, help="Shell command template for cmd / persistent-cmd")
+    p.add_argument("--items-jsonl", type=Path, default=None, help="JSONL items file")
     p.add_argument("--cmd-cwd", type=Path, default=None)
     p.add_argument("--cmd-timeout-s", type=float, default=None)
     # RoboScope backend & task options
@@ -78,8 +87,9 @@ def _add_common_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-gpus", type=int, default=None)
     p.add_argument("--model-vram-gib", type=float, default=None)
     p.add_argument("--reserve-vram-gib", type=float, default=None)
+    p.add_argument("--elastic-gpu", action="store_true", default=None)
     p.add_argument("--port", type=int, default=None)
-    # Scheduler & resilience options
+    # Scheduler, statistical & resilience options
     p.add_argument("--pilot-episodes-per-task", type=int, default=None)
     p.add_argument("--pilot-mode", choices=("streaming", "blocking"), default=None)
     p.add_argument("--start-mode", choices=("barrier", "async"), default=None)
@@ -88,6 +98,12 @@ def _add_common_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--locality-block-size", type=int, default=None)
     p.add_argument("--rebalance-interval-s", type=float, default=None)
     p.add_argument("--speculative-tail", action="store_true", default=None)
+    p.add_argument("--speculative-mode", choices=SPECULATIVE_MODES, default=None)
+    p.add_argument("--budget-mode", choices=("exact", "adaptive-savi"), default=None)
+    p.add_argument("--savi-alpha", type=float, default=None)
+    p.add_argument("--savi-top-k", type=int, default=None)
+    p.add_argument("--savi-min-rounds", type=int, default=None)
+    p.add_argument("--savi-target-half-width", type=float, default=None)
     p.add_argument("--stage-checkpoint-shm", action="store_true", default=None)
     p.add_argument("--lease-timeout-s", type=float, default=None)
     p.add_argument("--heartbeat-interval-s", type=float, default=None)
@@ -109,14 +125,17 @@ def _resolve_run_kwargs(args: argparse.Namespace, cfg: dict[str, Any]) -> dict[s
     extra_pp = args.extra_pythonpath or list(cfg.get("extra_pythonpath") or [])
     slow_specs = args.slowdown or list(cfg.get("slowdowns") or [])
     slow_map = {nid: (a, k) for nid, a, k in (parse_slowdown_spec(s) for s in slow_specs)}
+    resolved_backend = _pick(args.backend, cfg, "backend", "roboscope")
+    default_bench = "libero" if resolved_backend == "roboscope" else resolved_backend
+    default_suite = "libero_10" if resolved_backend == "roboscope" else "default"
     return {
         "policy": _pick(args.policy, cfg, "policy", "cost_aware_rebalance"),
-        "backend": _pick(args.backend, cfg, "backend", "roboscope"),
+        "backend": resolved_backend,
         "python_exec": _pick(args.python_exec, cfg, "python_exec", None),
         "remote_python_exec": _pick(args.remote_python_exec, cfg, "remote_python_exec", None),
         "extra_pythonpath": extra_pp,
-        "benchmark": _pick(args.benchmark, cfg, "benchmark", "libero"),
-        "suite": _pick(args.suite, cfg, "suite", "libero_10"),
+        "benchmark": _pick(args.benchmark, cfg, "benchmark", default_bench),
+        "suite": _pick(args.suite, cfg, "suite", default_suite),
         "episodes": int(_pick(args.episodes, cfg, "episodes", 10)),
         "tasks": _pick(args.tasks, cfg, "tasks", None),
         "runtime_dir": _pick_path(args.runtime, cfg, "runtime"),
@@ -139,9 +158,17 @@ def _resolve_run_kwargs(args: argparse.Namespace, cfg: dict[str, Any]) -> dict[s
         "locality_block_size": int(_pick(args.locality_block_size, cfg, "locality_block_size", 2)),
         "rebalance_interval_s": float(_pick(args.rebalance_interval_s, cfg, "rebalance_interval_s", 15.0)),
         "speculative_tail": bool(_pick(args.speculative_tail, cfg, "speculative_tail", False)),
+        "speculative_mode": _pick(args.speculative_mode, cfg, "speculative_mode", None),
+        "budget_mode": _pick(args.budget_mode, cfg, "budget_mode", "exact"),
+        "savi_alpha": float(_pick(args.savi_alpha, cfg, "savi_alpha", 0.05)),
+        "savi_top_k": int(_pick(args.savi_top_k, cfg, "savi_top_k", 1)),
+        "savi_min_rounds": int(_pick(args.savi_min_rounds, cfg, "savi_min_rounds", 4)),
+        "savi_target_half_width": _pick(args.savi_target_half_width, cfg, "savi_target_half_width", None),
+        "elastic_gpu": bool(_pick(args.elastic_gpu, cfg, "elastic_gpu", False)),
+        "reserve_vram_gib": float(_pick(args.reserve_vram_gib, cfg, "reserve_vram_gib", 4.0)),
         "stage_checkpoint_shm": bool(_pick(args.stage_checkpoint_shm, cfg, "stage_checkpoint_shm", False)),
         "lease_timeout_s": float(_pick(args.lease_timeout_s, cfg, "lease_timeout_s", 60.0)),
-        "heartbeat_interval_s": float(_pick(args.heartbeat_interval_s, cfg, "heartbeat_interval_s", 3.0)),
+        "heartbeat_interval_s": float(_pick(args.heartbeat_interval_s, cfg, "heartbeat_interval_s", 2.0)),
         "resume": bool(_pick(args.resume, cfg, "resume", False)),
         "local_scratch_root": _pick_path(args.local_scratch, cfg, "local_scratch"),
         "slowdowns": slow_map,
@@ -150,9 +177,30 @@ def _resolve_run_kwargs(args: argparse.Namespace, cfg: dict[str, Any]) -> dict[s
     }
 
 
+def _unique_checkpoint_labels(checkpoints: list[str]) -> list[str]:
+    """Derive collision-free readable labels even when checkpoints share basenames (e.g. best.pt)."""
+    paths = [Path(c) for c in checkpoints]
+    raw_names = [p.name or f"ckpt_{i}" for i, p in enumerate(paths)]
+    counts: dict[str, int] = {}
+    for n in raw_names:
+        counts[n] = counts.get(n, 0) + 1
+    labels: list[str] = []
+    seen: set[str] = set()
+    for i, (p, name) in enumerate(zip(paths, raw_names)):
+        if counts[name] == 1:
+            cand = name
+        else:
+            parent = p.parent.name
+            cand = f"{parent}__{name}" if parent and parent not in (".", "/") else f"ckpt{i}__{name}"
+        if cand in seen:
+            cand = f"{i:02d}__{cand}"
+        seen.add(cand)
+        labels.append(cand)
+    return labels
+
+
 def main(argv: list[str] | None = None) -> None:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    # Direct delegation for standalone multi-site / Slurm / K8s subcommands.
     if raw_argv and raw_argv[0] == "coordinator":
         coordinator_cli.main(raw_argv[1:])
         return
@@ -162,7 +210,7 @@ def main(argv: list[str] | None = None) -> None:
 
     parser = argparse.ArgumentParser(
         prog="robosched",
-        description="Cost-aware, tail-rebalancing distributed evaluation scheduler for embodied AI.",
+        description="Bimodal-survival, batch-aware distributed evaluation scheduler for embodied AI.",
     )
     parser.add_argument("--version", action="version", version=f"robosched {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -185,12 +233,17 @@ def main(argv: list[str] | None = None) -> None:
     # 3. sweep
     p_sw = sub.add_parser(
         "sweep",
-        help="Run a sequence of checkpoints/suites chaining cost_cache.json automatically",
+        help="Run a multi-checkpoint sweep (supports --continuous barrier-free pipelining + SAVI)",
     )
     _add_common_run_args(p_sw)
     p_sw.add_argument("--checkpoints", nargs="+", required=True, help="List of checkpoint paths")
     p_sw.add_argument("--suites", nargs="+", default=None, help="Optional list of suites")
     p_sw.add_argument("--output-root", type=Path, required=True)
+    p_sw.add_argument(
+        "--continuous",
+        action="store_true",
+        help="Run all checkpoints inside one barrier-free Coordinator with warm worker pools & SAVI support",
+    )
 
     # 4. analyze
     p_ana = sub.add_parser("analyze", help="Compare completed runs and audit integrity/agreement")
@@ -202,21 +255,38 @@ def main(argv: list[str] | None = None) -> None:
     p_gan.add_argument("run_dirs", nargs="+", type=Path)
     p_gan.add_argument("--width", type=int, default=52)
 
-    # 6. replay
-    p_rep = sub.add_parser("replay", help="Run large-scale offline trace replay from records.json")
-    p_rep.add_argument("--records", type=Path, required=True)
+    # 6. report (HTML/SVG visual diagnostic report)
+    p_rpt = sub.add_parser("report", help="Generate standalone HTML/SVG Gantt, batch-occupancy & bimodal report")
+    p_rpt.add_argument("run_dirs", nargs="+", type=Path)
+    p_rpt.add_argument("--baseline", type=Path, default=None)
+    p_rpt.add_argument("--out", type=Path, default=Path("robosched_report.html"))
+
+    # 7. latex (Paper-ready LaTeX booktabs table)
+    p_tex = sub.add_parser("latex", help="Export publication-ready LaTeX booktabs comparison table")
+    p_tex.add_argument("run_dirs", nargs="+", type=Path)
+    p_tex.add_argument("--baseline", type=Path, default=None)
+    p_tex.add_argument("--caption", default="Distributed evaluation scheduling comparison.")
+    p_tex.add_argument("--label", default="tab:robosched_main")
+
+    # 8. replay
+    p_rep = sub.add_parser("replay", help="Run calibrated discrete-event replay, bias audit & 256-GPU scaling")
+    p_rep.add_argument("--records", type=Path, default=None, help="Optional records.json (defaults to bimodal synthetic)")
     p_rep.add_argument("--episodes-per-task", type=int, default=50)
     p_rep.add_argument("--seed", type=int, default=42)
     p_rep.add_argument("--switch-overhead-s", type=float, default=2.0)
+    p_rep.add_argument("--bias-audit", action="store_true", help="Run stochastic speculative selection-bias audit")
+    p_rep.add_argument("--sweep-sim", action="store_true", help="Compare Serial vs Continuous Exact vs SAVI sweep")
+    p_rep.add_argument("--scale-gpus", default=None, help="Comma-separated GPU counts e.g. 4,16,64,128,256")
+    p_rep.add_argument("--export-json", type=Path, default=None)
 
-    # 7. drain
+    # 9. drain
     p_drn = sub.add_parser("drain", help="Gracefully drain a live NodeAgent on a running job")
     p_drn.add_argument("--coordinator-url", required=True)
     p_drn.add_argument("--node-id", required=True)
     p_drn.add_argument("--auth-token", default=None)
 
-    # 8-9. Listed in help for discoverability (handled above via direct delegation).
-    sub.add_parser("coordinator", help="Run standalone Coordinator HTTP server (multi-site / Slurm)")
+    # 10-11. Standalone subcommands
+    sub.add_parser("coordinator", help="Run standalone Coordinator HTTP/1.1 server (multi-site / Slurm)")
     sub.add_parser("agent", help="Run standalone NodeAgent process (multi-site / Slurm)")
 
     args = parser.parse_args(raw_argv)
@@ -256,34 +326,70 @@ def main(argv: list[str] | None = None) -> None:
         )
         base_kwargs = _resolve_run_kwargs(args, cfg)
         suites = args.suites or [base_kwargs["suite"]]
-        cache_by_suite: dict[str, Path] = {}
-        if base_kwargs["cost_cache"]:
+        labels = _unique_checkpoint_labels(list(args.checkpoints))
+        if args.continuous:
+            ck_map = {lbl: str(c) for lbl, c in zip(labels, args.checkpoints)}
             for s in suites:
-                cache_by_suite[s] = base_kwargs["cost_cache"]
-        for ckpt_str in args.checkpoints:
-            ckpt = Path(ckpt_str)
-            for s in suites:
-                run_name = f"{ckpt.name}__{s}"
-                out_dir = args.output_root / run_name
-                print(f"\n>>> SWEEP: checkpoint={ckpt.name} suite={s} cache={cache_by_suite.get(s)}")
+                out_dir = args.output_root / f"continuous__{s}"
+                print(
+                    f"\n>>> CONTINUOUS SWEEP: {len(ck_map)} checkpoints suite={s} "
+                    f"budget={base_kwargs['budget_mode']}"
+                )
                 kw = dict(base_kwargs)
                 kw["suite"] = s
-                kw["checkpoint"] = ckpt
-                kw["cost_cache"] = cache_by_suite.get(s)
+                kw["checkpoints_map"] = ck_map
+                kw["checkpoint"] = Path(args.checkpoints[0])
                 run_distributed(output_dir=out_dir, nodes=nodes, **kw)
-                cache_by_suite[s] = out_dir / "cost_cache.json"
+        else:
+            cache_by_suite: dict[str, Path] = {}
+            if base_kwargs["cost_cache"]:
+                for s in suites:
+                    cache_by_suite[s] = base_kwargs["cost_cache"]
+            for lbl, ckpt_str in zip(labels, args.checkpoints):
+                ckpt = Path(ckpt_str)
+                for s in suites:
+                    run_name = f"{lbl}__{s}"
+                    out_dir = args.output_root / run_name
+                    print(f"\n>>> SWEEP: checkpoint={lbl} suite={s} cache={cache_by_suite.get(s)}")
+                    kw = dict(base_kwargs)
+                    kw["suite"] = s
+                    kw["checkpoint"] = ckpt
+                    kw["cost_cache"] = cache_by_suite.get(s)
+                    run_distributed(output_dir=out_dir, nodes=nodes, **kw)
+                    cache_by_suite[s] = out_dir / "cost_cache.json"
     elif args.command == "analyze":
         print_analysis(args.run_dirs, baseline_dir=args.baseline)
     elif args.command == "gantt":
         for d in args.run_dirs:
             print(format_gantt(d, width=args.width))
             print()
+    elif args.command == "report":
+        out_p = generate_html_report(args.run_dirs, args.out, baseline_dir=args.baseline)
+        print(f"Wrote interactive HTML report to {out_p}")
+    elif args.command == "latex":
+        print(
+            format_latex_table(
+                args.run_dirs,
+                baseline_dir=args.baseline,
+                caption=args.caption,
+                label=args.label,
+            )
+        )
     elif args.command == "replay":
+        gpu_list = (
+            [int(x.strip()) for x in args.scale_gpus.split(",") if x.strip()]
+            if args.scale_gpus
+            else None
+        )
         run_replay_suite(
             records_path=args.records,
             episodes_per_task=args.episodes_per_task,
             seed=args.seed,
             switch_overhead_s=args.switch_overhead_s,
+            run_bias_audit=args.bias_audit,
+            run_sweep_sim=args.sweep_sim,
+            scale_gpus=gpu_list,
+            export_json=args.export_json,
         )
     elif args.command == "drain":
         out = http_json(

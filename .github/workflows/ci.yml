@@ -29,6 +29,14 @@ jobs:
           robosched --help
           robosched coordinator --help
           robosched agent --help
+          robosched report --help
+          robosched latex --help
+          robosched replay --help
 
-      - name: Run unit and distributed E2E tests
+      - name: Run unit, statistical, IPC, and distributed E2E tests
         run: PYTHONPATH=src:examples python3 -m unittest discover -s tests -v
+
+      - name: Verify zero-GPU examples (SHM Micro-Batching & VecEnv Auto-Refill)
+        run: |
+          PYTHONPATH=src python3 examples/microbatch_shm_demo.py
+          PYTHONPATH=src python3 examples/vecenv_autorefill_demo.py

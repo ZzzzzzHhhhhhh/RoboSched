@@ -45,6 +45,14 @@ class EvalBackend(ABC):
     def teardown_node(self) -> None:
         """Optional cleanup hook called when a NodeAgent exits."""
 
+    def switch_checkpoint(self, checkpoint_id: str, checkpoint_path: str | None = None) -> float:
+        """Optional hot checkpoint reload hook for barrier-free continuous multi-checkpoint sweeps."""
+        return 0.0
+
+    def set_progress_callback(self, cb: Callable[[str, int, int | None], None] | None) -> None:
+        """Optional hook receiving live `(item_id, step, max_steps)` updates mid-episode."""
+        return
+
     def execute_item(
         self,
         item: WorkItemSpec,

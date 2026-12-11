@@ -1,0 +1,201 @@
+"""Auto-Refill GPU-Vectorized Environment Execution Engine (`--backend vecenv`).
+
+Designed for massively parallel GPU simulators (ManiSkill3, Isaac Lab, Genesis,
+MuJoCo MJX, and SpatialRT-accelerated environments) where one GPU steps E parallel
+environments in lockstep with a batched VLA policy (`act_batch`).
+
+Solves the **Vectorized In-Batch Tail-Padding Problem**:
+- Traditional lockstep vectorized evaluation launches E episodes together and waits
+  until ALL E environments terminate (`all(done)`) before starting the next batch.
+  Under bimodal durations (e.g., 150 steps on success vs 520 steps on failure),
+  if 1 out of 64 environments fails, the remaining 63 GPU env slots sit idle for
+  370+ steps—wasting 60%+ of simulation and batched inference throughput!
+- `AutoRefillVecEnvRunner` treats the E parallel env slots as a continuous pull-fed
+  slot pool: the instant any subset `done_slots` terminates, their outcomes are
+  committed to RoboSched Coordinator and fresh WorkItems are selectively reset into
+  only those freed slots (`reset_slots(done_slots, new_items)`), keeping GPU batch
+  occupancy close to 100% and streaming exact per-slot step progress to Coordinator.
+"""
+
+from __future__ import annotations
+
+import time
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from robosched.core.types import WorkItemSpec
+
+
+@dataclass
+class VecStepOutput:
+    """Outputs for all E vectorized slots after advancing one control chunk."""
+
+    observations: list[Any]
+    dones: list[bool]
+    successes: list[bool]
+    steps_delta: list[int]
+    progresses: list[float | None] | None = None
+    infos: list[dict[str, Any]] | None = None
+
+
+class VectorizedEnvAdapter(ABC):
+    """Minimal 3-method protocol wrapping ManiSkill3 / Isaac Lab / SpatialRT / Gym VecEnv."""
+
+    num_envs: int
+    action_chunk_horizon: int = 1
+
+    @abstractmethod
+    def reset_slots(
+        self,
+        slot_indices: list[int],
+        items: list[WorkItemSpec],
+    ) -> list[Any]:
+        """Selectively reset ONLY `slot_indices` for `items`; return their initial obs."""
+
+    @abstractmethod
+    def step_slots(
+        self,
+        active_slots: list[int],
+        actions: list[Any],
+    ) -> VecStepOutput:
+        """Advance `active_slots` by one action (or action chunk) and return step outputs."""
+
+    def close(self) -> None:
+        return
+
+
+class AutoRefillVecEnvRunner:
+    """Continuous auto-refill slot executor eliminating vectorized in-batch padding bubbles."""
+
+    def __init__(
+        self,
+        *,
+        env: VectorizedEnvAdapter,
+        act_batch_fn: Callable[[list[Any], list[WorkItemSpec]], list[Any]],
+        pull_items_fn: Callable[[int], list[WorkItemSpec]],
+        report_complete_fn: Callable[[dict[str, Any]], None],
+        progress_fn: Callable[[dict[str, tuple[int, int | None]]], None] | None = None,
+        effective_slots_fn: Callable[[], int] | None = None,
+    ) -> None:
+        self.env = env
+        self.act_batch_fn = act_batch_fn
+        self.pull_items_fn = pull_items_fn
+        self.report_complete_fn = report_complete_fn
+        self.progress_fn = progress_fn
+        self.effective_slots_fn = effective_slots_fn
+
+        self.total_slot_steps_capacity = 0
+        self.total_slot_steps_active = 0
+        self.completed_episodes = 0
+        self.total_control_steps = 0
+
+    def run_until_drained(self) -> dict[str, Any]:
+        """Drive continuous auto-refill vectorized rollout until Coordinator drains all work."""
+        num_slots = int(self.env.num_envs)
+        slot_item: list[WorkItemSpec | None] = [None] * num_slots
+        slot_obs: list[Any] = [None] * num_slots
+        slot_steps: list[int] = [0] * num_slots
+        slot_t0: list[float] = [0.0] * num_slots
+
+        no_more_work = False
+        t_start = time.monotonic()
+
+        while True:
+            # 1. Refill all idle slots up to elastic target concurrency ceiling!
+            cap = num_slots
+            if self.effective_slots_fn is not None:
+                cap = max(0, min(num_slots, int(self.effective_slots_fn())))
+            active_now = sum(1 for it in slot_item if it is not None)
+            free_slots = [i for i, it in enumerate(slot_item) if it is None]
+            want = max(0, min(len(free_slots), cap - active_now))
+
+            if want > 0 and not no_more_work:
+                new_items = self.pull_items_fn(want)
+                if new_items:
+                    use_slots = free_slots[: len(new_items)]
+                    init_obs = self.env.reset_slots(use_slots, new_items)
+                    now_t = time.monotonic()
+                    for idx, item, ob in zip(use_slots, new_items, init_obs):
+                        slot_item[idx] = item
+                        slot_obs[idx] = ob
+                        slot_steps[idx] = 0
+                        slot_t0[idx] = now_t
+                else:
+                    no_more_work = True
+
+            active_indices = [i for i, it in enumerate(slot_item) if it is not None]
+            if not active_indices:
+                if no_more_work:
+                    break
+                time.sleep(0.01)
+                continue
+
+            # 2. Run one batched VLA forward pass over ONLY active slots!
+            active_obs = [slot_obs[i] for i in active_indices]
+            active_items = [slot_item[i] for i in active_indices]
+            actions = self.act_batch_fn(active_obs, active_items)  # type: ignore[arg-type]
+
+            # 3. Advance active vectorized simulator slots in lockstep.
+            out = self.env.step_slots(active_indices, actions)
+            self.total_slot_steps_capacity += num_slots
+            self.total_slot_steps_active += len(active_indices)
+
+            progress_map: dict[str, tuple[int, int | None]] = {}
+            now_t = time.monotonic()
+            for pos, slot_idx in enumerate(active_indices):
+                item = slot_item[slot_idx]
+                assert item is not None
+                dt_steps = max(1, int(out.steps_delta[pos]))
+                slot_steps[slot_idx] += dt_steps
+                self.total_control_steps += dt_steps
+                slot_obs[slot_idx] = out.observations[pos]
+
+                if out.dones[pos]:
+                    elapsed_s = max(1e-4, now_t - slot_t0[slot_idx])
+                    succ = bool(out.successes[pos])
+                    prog = (
+                        float(out.progresses[pos])
+                        if (out.progresses is not None and out.progresses[pos] is not None)
+                        else (1.0 if succ else 0.0)
+                    )
+                    rec: dict[str, Any] = {
+                        "record_id": f"{item.item_id}-r0",
+                        "group_id": item.group_id,
+                        "success": succ,
+                        "steps": slot_steps[slot_idx],
+                        "elapsed_s": elapsed_s,
+                        "progress": prog,
+                        "metrics": dict((out.infos[pos] if out.infos else None) or {}),
+                    }
+                    if item.max_steps is not None:
+                        rec["max_steps"] = int(item.max_steps)
+                    self.report_complete_fn(
+                        {
+                            "item_id": item.item_id,
+                            "group_id": item.group_id,
+                            "checkpoint_id": item.checkpoint_id,
+                            "worker_id": slot_idx,
+                            "records": [rec],
+                        }
+                    )
+                    self.completed_episodes += 1
+                    slot_item[slot_idx] = None
+                    slot_obs[slot_idx] = None
+                    slot_steps[slot_idx] = 0
+                else:
+                    progress_map[item.item_id] = (slot_steps[slot_idx], item.max_steps)
+
+            if self.progress_fn is not None and progress_map:
+                self.progress_fn(progress_map)
+
+        elapsed_total = max(1e-6, time.monotonic() - t_start)
+        util = self.total_slot_steps_active / max(1, self.total_slot_steps_capacity)
+        return {
+            "completed_episodes": self.completed_episodes,
+            "total_control_steps": self.total_control_steps,
+            "elapsed_s": round(elapsed_total, 4),
+            "steps_per_s": round(self.total_control_steps / elapsed_total, 2),
+            "slot_utilization": round(util, 4),
+            "num_envs": num_slots,
+        }

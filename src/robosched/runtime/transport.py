@@ -1,13 +1,157 @@
-"""Transport utilities: proxy-free HTTP JSON RPC, dynamic port allocation, SSH tunnels."""
+"""Transport utilities: proxy-free HTTP/1.1 Keep-Alive JSON RPC pool, dynamic ports, SSH tunnels."""
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import subprocess
+import threading
 import time
-import urllib.request
+import urllib.error
+import urllib.parse
 from typing import Any
+
+
+class _ThreadConnBucket:
+    """Per-thread HTTP/1.1 connection map that cleanly closes sockets upon thread exit."""
+
+    def __init__(self) -> None:
+        self.conns: dict[tuple[str, str, int], http.client.HTTPConnection] = {}
+
+    def close_all(self) -> None:
+        for conn in list(self.conns.values()):
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self.conns.clear()
+
+    def __del__(self) -> None:
+        self.close_all()
+
+
+class HTTPJsonPool:
+    """Thread-local HTTP/1.1 Keep-Alive JSON client pool (zero external dependencies).
+
+    Eliminates per-RPC TCP handshakes and thread-spawn storms across 16-256 GPU nodes
+    and SSH-tunneled cross-site clusters while strictly bypassing HTTP proxy env vars.
+    """
+
+    def __init__(self, *, timeout_s: float = 30.0) -> None:
+        self.default_timeout_s = float(timeout_s)
+        self._local = threading.local()
+
+    def _get_map(self) -> dict[tuple[str, str, int], http.client.HTTPConnection]:
+        bucket = getattr(self._local, "bucket", None)
+        if bucket is None:
+            bucket = _ThreadConnBucket()
+            self._local.bucket = bucket
+        return bucket.conns
+
+    def _connect(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        timeout_s: float,
+    ) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout_s)
+        return http.client.HTTPConnection(host, port, timeout=timeout_s)
+
+    def request(
+        self,
+        url: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout_s: float | None = None,
+        auth_token: str | None = None,
+    ) -> dict[str, Any]:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = (parsed.scheme or "http").lower()
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        t_out = self.default_timeout_s if timeout_s is None else float(timeout_s)
+        method = "POST" if payload is not None else "GET"
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "Connection": "keep-alive",
+        }
+        if auth_token:
+            headers["Authorization"] = f"Bearer {auth_token}"
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(body))
+
+        key = (scheme, host, port)
+        conns = self._get_map()
+        last_exc: Exception | None = None
+
+        for attempt in range(2):
+            conn = conns.get(key)
+            if conn is None:
+                conn = self._connect(scheme, host, port, t_out)
+                conns[key] = conn
+            else:
+                conn.timeout = t_out
+            try:
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                status = resp.status
+                conn_hdr = (resp.getheader("Connection") or "").lower()
+                if conn_hdr == "close":
+                    conn.close()
+                    conns.pop(key, None)
+                if status >= 400:
+                    raise urllib.error.HTTPError(
+                        url, status, resp.reason, resp.headers, None
+                    )
+                return json.loads(raw.decode("utf-8"))
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                http.client.CannotSendRequest,
+                BrokenPipeError,
+                ConnectionResetError,
+            ) as exc:
+                last_exc = exc
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conns.pop(key, None)
+                if attempt == 0:
+                    continue
+                raise urllib.error.URLError(exc) from exc
+            except OSError as exc:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conns.pop(key, None)
+                raise urllib.error.URLError(exc) from exc
+
+        raise urllib.error.URLError(last_exc or RuntimeError("HTTP request failed"))
+
+    def close_thread(self) -> None:
+        bucket = getattr(self._local, "bucket", None)
+        if bucket is not None:
+            bucket.close_all()
+
+
+_DEFAULT_POOL = HTTPJsonPool()
+
+
+def close_http_pool_thread() -> None:
+    """Explicitly close keep-alive HTTP sockets owned by the calling thread."""
+    _DEFAULT_POOL.close_thread()
 
 
 def http_json(
@@ -17,19 +161,13 @@ def http_json(
     timeout_s: float = 30.0,
     auth_token: str | None = None,
 ) -> dict[str, Any]:
-    """Perform a proxy-bypassing HTTP JSON GET (payload=None) or POST request."""
-    headers: dict[str, str] = {"Accept": "application/json"}
-    if auth_token:
-        headers["Authorization"] = f"Bearer {auth_token}"
-    if payload is not None:
-        body = json.dumps(payload).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    else:
-        req = urllib.request.Request(url, headers=headers, method="GET")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=timeout_s) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    """Perform a proxy-bypassing HTTP/1.1 Keep-Alive JSON GET or POST request."""
+    return _DEFAULT_POOL.request(
+        url,
+        payload,
+        timeout_s=timeout_s,
+        auth_token=auth_token,
+    )
 
 
 def find_free_port(host: str = "127.0.0.1") -> int:
@@ -70,12 +208,7 @@ def find_free_port_block(
 
 
 class SSHTunnel:
-    """Managed SSH reverse tunnel (`ssh -R`) bridging firewalled remote workers to Coordinator.
-
-    When high-port LAN traffic between university/lab nodes is blocked by host firewalls,
-    this exposes the local Coordinator `127.0.0.1:<local_port>` on the remote host at
-    `127.0.0.1:<remote_port>` over an authenticated SSH connection.
-    """
+    """Managed SSH reverse tunnel (`ssh -R`) bridging firewalled remote workers to Coordinator."""
 
     def __init__(
         self,
@@ -111,7 +244,6 @@ class SSHTunnel:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
-        # Brief wait to catch immediate ExitOnForwardFailure or auth errors.
         time.sleep(0.8)
         if self._proc.poll() is not None:
             err = (self._proc.stderr.read() if self._proc.stderr else b"").decode(

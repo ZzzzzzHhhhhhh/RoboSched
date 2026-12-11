@@ -196,9 +196,18 @@ def run_distributed(
     locality_block_size: int = 2,
     rebalance_interval_s: float = 15.0,
     speculative_tail: bool = False,
+    speculative_mode: str | None = None,
+    budget_mode: str = "exact",
+    savi_alpha: float = 0.05,
+    savi_top_k: int = 1,
+    savi_min_rounds: int = 4,
+    savi_target_half_width: float | None = None,
+    checkpoints_map: dict[str, str] | None = None,
+    elastic_gpu: bool = False,
+    reserve_vram_gib: float = 4.0,
     stage_checkpoint_shm: bool = False,
     lease_timeout_s: float = 60.0,
-    heartbeat_interval_s: float = 3.0,
+    heartbeat_interval_s: float = 2.0,
     resume: bool = False,
     local_scratch_root: Path | None = None,
     slowdowns: dict[str, tuple[float, int]] | None = None,
@@ -244,6 +253,18 @@ def run_distributed(
     ]
     if speculative_tail:
         coord_cmd.append("--speculative-tail")
+    if speculative_mode:
+        coord_cmd += ["--speculative-mode", str(speculative_mode)]
+    coord_cmd += [
+        "--budget-mode", str(budget_mode),
+        "--savi-alpha", str(savi_alpha),
+        "--savi-top-k", str(savi_top_k),
+        "--savi-min-rounds", str(savi_min_rounds),
+    ]
+    if savi_target_half_width is not None:
+        coord_cmd += ["--savi-target-half-width", str(savi_target_half_width)]
+    if checkpoints_map:
+        coord_cmd += ["--checkpoints-json", json.dumps(checkpoints_map)]
     if backend == "roboscope":
         coord_cmd += [
             "--benchmark", benchmark,
@@ -253,9 +274,9 @@ def run_distributed(
         ]
         if tasks:
             coord_cmd += ["--tasks", tasks]
-    elif backend == "cmd":
+    elif backend in ("cmd", "persistent-cmd"):
         if not cmd_template:
-            raise ValueError("--cmd is required for --backend cmd")
+            raise ValueError(f"--cmd is required for --backend {backend}")
         coord_cmd += [
             "--cmd", cmd_template,
             "--benchmark", benchmark,
@@ -380,7 +401,7 @@ def run_distributed(
                 ]
                 if tasks:
                     agent_cmd += ["--tasks", tasks]
-            elif backend == "cmd":
+            elif backend in ("cmd", "persistent-cmd"):
                 agent_cmd += [
                     "--cmd", str(cmd_template),
                     "--benchmark", benchmark,
@@ -395,6 +416,8 @@ def run_distributed(
                     "--python-backend", str(python_backend),
                     "--backend-config-json", backend_config_json,
                 ]
+            if elastic_gpu:
+                agent_cmd += ["--elastic-gpu", "--reserve-vram-gib", str(reserve_vram_gib)]
             if n.get("cpu_set"):
                 agent_cmd += ["--cpu-set", str(n["cpu_set"])]
             if nid in slowdowns:

@@ -449,6 +449,7 @@ class CoordinatorState:
                 self.estimator,
                 now_ts=now,
                 block_size=self.locality_block_size,
+                interleave_checkpoints=(self.budget_mode == "adaptive-savi"),
             )
             for nid, iids in plan.items():
                 self.nodes[nid].assigned_backlog = list(iids)
@@ -504,6 +505,7 @@ class CoordinatorState:
             self.items_by_id,
             self.estimator,
             now,
+            interleave_checkpoints=(self.budget_mode == "adaptive-savi"),
         )
         if moves:
             self.mid_run_rebalance_events.extend(moves)
@@ -693,6 +695,7 @@ class CoordinatorState:
                             self.estimator,
                             now_ts=now,
                             block_size=self.locality_block_size,
+                            interleave_checkpoints=(self.budget_mode == "adaptive-savi"),
                         )
                         for rnid, iids in plan.items():
                             ready_nodes[rnid].assigned_backlog = list(iids)

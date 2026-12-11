@@ -222,9 +222,16 @@ def order_node_backlog(
     estimator: CostEstimator,
     *,
     active_checkpoint: str | None = None,
+    interleave_checkpoints: bool = False,
 ) -> list[str]:
     """Order a node's local backlog keeping active checkpoint & same-task blocks contiguous,
-    prioritizing high-mean + high-variance (bimodal timeout) tasks first."""
+    prioritizing high-mean + high-variance (bimodal timeout) tasks first.
+
+    When `interleave_checkpoints=True` (used by `--budget-mode adaptive-savi` multi-checkpoint
+    sweeps), emits balanced task-stratified rounds interleaved across all active checkpoints
+    so SAVI collects comparable rounds early and prunes weak checkpoints promptly rather than
+    exhausting slow/weak checkpoints first under pure LPT.
+    """
     ck_buckets: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     for iid in item_ids:
         it = items_by_id[iid]
@@ -236,6 +243,31 @@ def order_node_backlog(
         ck_buckets.keys(),
         key=lambda ck: (0 if (active_checkpoint is not None and ck == active_checkpoint) else 1, ck),
     )
+    if interleave_checkpoints and ck_order:
+        # Pre-sort task order per checkpoint by Risk-LPT priority.
+        per_ck_tasks: dict[str, list[tuple[str, list[str]]]] = {}
+        for ck in ck_order:
+            g_buckets = ck_buckets[ck]
+            per_ck_tasks[ck] = [
+                (g, list(g_buckets[g]))
+                for g in sorted(
+                    g_buckets,
+                    key=lambda g: (-estimator.task_priority_score(g, checkpoint_id=ck), g),
+                )
+            ]
+        # Emit balanced task-stratified rounds across active checkpoints so SAVI
+        # never starves the last task group until 75%+ of episodes are already spent.
+        while True:
+            progressed = False
+            for ck in ck_order:
+                for _g, q in per_ck_tasks[ck]:
+                    if q:
+                        ordered.append(q.pop(0))
+                        progressed = True
+            if not progressed:
+                break
+        return ordered
+
     for ck in ck_order:
         g_buckets = ck_buckets[ck]
         for g in sorted(
@@ -255,6 +287,7 @@ def plan_cost_aware_lpt(
     now_ts: float | None = None,
     locality_tie_margin: float = 0.02,
     block_size: int = 2,
+    interleave_checkpoints: bool = False,
 ) -> dict[str, list[str]]:
     """Heterogeneous Min-EFT + risk-adjusted LPT allocation with task & checkpoint locality."""
     alive_ids = sorted(nid for nid, n in nodes.items() if n.is_schedulable())
@@ -336,6 +369,7 @@ def plan_cost_aware_lpt(
             items_by_id,
             estimator,
             active_checkpoint=nodes[nid].active_checkpoint,
+            interleave_checkpoints=interleave_checkpoints,
         )
 
     return assignment
@@ -351,6 +385,7 @@ def rebalance_mid_run_blocks(
     min_gap_s: float = 8.0,
     max_block_size: int = 3,
     max_moves: int = 4,
+    interleave_checkpoints: bool = False,
 ) -> list[dict[str, Any]]:
     """Proactively transfer contiguous same-task blocks between unstarted backlogs mid-run.
 
@@ -441,6 +476,7 @@ def rebalance_mid_run_blocks(
             items_by_id,
             estimator,
             active_checkpoint=recv.active_checkpoint,
+            interleave_checkpoints=interleave_checkpoints,
         )
         donor.steals_given += len(chosen_blk)
         recv.steals_taken += len(chosen_blk)

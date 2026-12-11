@@ -18,6 +18,7 @@ from robosched.cli.doctor import run_doctor
 from robosched.cli.launcher import parse_slowdown_spec, resolve_nodes, run_distributed
 from robosched.cli.replay import run_replay_suite
 from robosched.cli.report import format_latex_table, generate_html_report
+from robosched.cli.slurm import generate_slurm_script, write_slurm_script
 from robosched.core.planner import POLICIES, SPECULATIVE_MODES
 from robosched.runtime import agent as agent_cli
 from robosched.runtime import coordinator_cli
@@ -57,7 +58,7 @@ def _add_common_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--policy", choices=POLICIES, default=None)
     p.add_argument(
         "--backend",
-        choices=("roboscope", "python", "cmd", "persistent-cmd"),
+        choices=("roboscope", "python", "cmd", "persistent-cmd", "vecenv", "openpi"),
         default=None,
     )
     # Python backend options
@@ -285,7 +286,38 @@ def main(argv: list[str] | None = None) -> None:
     p_drn.add_argument("--node-id", required=True)
     p_drn.add_argument("--auth-token", default=None)
 
-    # 10-11. Standalone subcommands
+    # 10. slurm (Multi-node Slurm sbatch job generator)
+    p_sl = sub.add_parser("slurm", help="Generate a ready-to-submit multi-node Slurm sbatch script")
+    p_sl.add_argument("--job-name", default="robosched-eval")
+    p_sl.add_argument("--partition", default="gpu")
+    p_sl.add_argument("--nodes", type=int, default=2)
+    p_sl.add_argument("--gpus-per-node", type=int, default=8)
+    p_sl.add_argument("--cpus-per-gpu", type=int, default=8)
+    p_sl.add_argument("--time", dest="time_limit", default="02:00:00")
+    p_sl.add_argument(
+        "--backend",
+        choices=("roboscope", "persistent-cmd", "cmd", "vecenv", "openpi"),
+        default="persistent-cmd",
+    )
+    p_sl.add_argument("--policy", choices=POLICIES, default="cost_aware_rebalance")
+    p_sl.add_argument("--output-dir", default="runs/slurm_eval")
+    p_sl.add_argument("--concurrency", type=int, default=8)
+    p_sl.add_argument("--port", type=int, default=19450)
+    p_sl.add_argument("--tasks", default="task0,task1,task2,task3")
+    p_sl.add_argument("--episodes", type=int, default=50)
+    p_sl.add_argument("--cmd", default="python worker.py")
+    p_sl.add_argument("--benchmark", default="libero")
+    p_sl.add_argument("--suite", default="libero_goal")
+    p_sl.add_argument("--runtime", default=None)
+    p_sl.add_argument("--checkpoint", default=None)
+    p_sl.add_argument("--policy-cmd", default=None)
+    p_sl.add_argument("--budget-mode", choices=("exact", "adaptive-savi"), default="exact")
+    p_sl.add_argument("--speculative-mode", choices=SPECULATIVE_MODES, default="seed_coupled")
+    p_sl.add_argument("--no-elastic-gpu", action="store_true")
+    p_sl.add_argument("--python-exec", default="python3")
+    p_sl.add_argument("--out", type=Path, default=None, help="Output .sbatch file (prints to stdout if omitted)")
+
+    # 11-12. Standalone subcommands
     sub.add_parser("coordinator", help="Run standalone Coordinator HTTP/1.1 server (multi-site / Slurm)")
     sub.add_parser("agent", help="Run standalone NodeAgent process (multi-site / Slurm)")
 
@@ -398,6 +430,33 @@ def main(argv: list[str] | None = None) -> None:
             auth_token=args.auth_token,
         )
         print(json.dumps(out, indent=2))
+    elif args.command == "slurm":
+        script = generate_slurm_script(
+            job_name=args.job_name,
+            partition=args.partition,
+            nodes=args.nodes,
+            gpus_per_node=args.gpus_per_node,
+            cpus_per_gpu=args.cpus_per_gpu,
+            time_limit=args.time_limit,
+            backend=args.backend,
+            policy=args.policy,
+            output_dir=args.output_dir,
+            concurrency=args.concurrency,
+            port=args.port,
+            tasks=args.tasks,
+            episodes=args.episodes,
+            cmd=args.cmd,
+            benchmark=args.benchmark,
+            suite=args.suite,
+            runtime=args.runtime,
+            checkpoint=args.checkpoint,
+            policy_cmd=args.policy_cmd,
+            elastic_gpu=not args.no_elastic_gpu,
+            budget_mode=args.budget_mode,
+            speculative_mode=args.speculative_mode,
+            python_exec=args.python_exec,
+        )
+        write_slurm_script(args.out, script)
 
 
 if __name__ == "__main__":

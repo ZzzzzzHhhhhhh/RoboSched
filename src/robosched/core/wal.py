@@ -223,16 +223,17 @@ def verify_canonical_integrity(
     overlap_pruned = sorted(completed_ids & pruned)
 
     all_records: list[dict[str, Any]] = []
+    scoped_record_ids: list[str] = []
     for iid in canonical_item_ids:
         res = completed_results.get(iid)
         if res is not None:
-            all_records.extend(res.get("records") or [])
+            ck_prefix = iid.split("::", 1)[0] if "::" in iid else ""
+            for idx, r in enumerate(res.get("records") or []):
+                all_records.append(r)
+                raw_rid = str(r.get("record_id", f"{iid}-idx-{idx}"))
+                scoped_record_ids.append(f"{ck_prefix}::{raw_rid}" if ck_prefix else raw_rid)
 
-    record_ids = [
-        str(r.get("record_id", f"idx-{idx}"))
-        for idx, r in enumerate(all_records)
-    ]
-    unique_count = len(set(record_ids))
+    unique_count = len(set(scoped_record_ids))
     if not pruned:
         uniqueness_verified = (
             len(all_records) == unique_count == int(expected_total_records)

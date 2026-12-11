@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "robosched"
-version = "1.0.0"
+version = "1.1.0"
 description = "Bimodal-survival, batch-aware distributed evaluation scheduler and continuous sweep runtime for embodied AI."
 readme = "README.md"
 requires-python = ">=3.10"

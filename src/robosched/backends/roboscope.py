@@ -22,6 +22,15 @@ class RoboScopeNodePoolHandle:
     workers: dict[int, Any]
     policy_load_s: float
     worker_ready_s: float
+    backend: "RoboScopeBackend | None" = None
+    gpu_device: str = "0"
+    replicas: int = 1
+    base_port: int = 17200
+    policy_cmd: str = ""
+    policy_cwd: Path = Path(".")
+    scratch_dir: Path = Path(".")
+    ready_timeout_s: float = 600.0
+    eval_mode: str = "fast"
 
     def check_health(self) -> None:
         self.pool.check()
@@ -30,6 +39,57 @@ class RoboScopeNodePoolHandle:
                 raise RuntimeError(
                     f"worker {wid} crashed rc={mp.process.returncode}\n{mp.failure_detail()}"
                 )
+
+    def switch_checkpoint(self, new_checkpoint_path: Path) -> float:
+        """Hot-swap only the InferencePool to `new_checkpoint_path` while keeping all sim workers warm.
+
+        Because RoboScope Kit workers connect via a deterministic Unix socket derived from
+        `scratch_dir / 'servers'` and reconnect per episode/step, restarting `InferencePool`
+        in place swaps model weights without restarting MuJoCo/EGL simulator worker pools!
+        """
+        from roboscope_kit.benchmark_specs import BenchmarkName, get_benchmark_spec
+        from roboscope_kit.runtime.benchmark.policy_process import PolicyProcessAdapter
+        from roboscope_kit.runtime.benchmark.processes import InferencePool
+
+        if self.backend is None:
+            raise RuntimeError("RoboScopeNodePoolHandle missing backend reference for switch_checkpoint")
+
+        new_ckpt = Path(new_checkpoint_path)
+        if new_ckpt == self.backend.checkpoint_path:
+            return 0.0
+
+        t0 = time.monotonic()
+        try:
+            self.pool.stop()
+        except Exception:
+            pass
+
+        self.backend.checkpoint_path = new_ckpt
+        bname = BenchmarkName(self.backend.benchmark)
+        spec = get_benchmark_spec(bname, self.backend.suite)
+        cmd_tuple = tuple(shlex.split(self.policy_cmd))
+        inference = PolicyProcessAdapter(
+            command=cmd_tuple,
+            checkpoint_path=new_ckpt,
+            benchmark=bname,
+            suite=self.backend.suite,
+            benchmark_spec=spec,
+            cwd=self.policy_cwd,
+            load_timeout_s=self.ready_timeout_s,
+            eval_mode=self.eval_mode,
+        )
+        new_pool = InferencePool(
+            adapter=inference,
+            gpu_devices=(self.gpu_device,),
+            base_port=self.base_port,
+            output_dir=self.scratch_dir / "servers",
+            ready_timeout_s=self.ready_timeout_s,
+        )
+        new_pool.scale(self.replicas, ready_timeout_s=self.ready_timeout_s)
+        new_pool.ensure_healthy(ready_timeout_s=self.ready_timeout_s)
+        self.pool = new_pool
+        RoboScopeBackend._write_child_pids(self.scratch_dir, self.pool, self.workers)
+        return time.monotonic() - t0
 
     def stop(self) -> None:
         try:
@@ -133,17 +193,33 @@ class RoboScopeBackend(EvalBackend):
         from roboscope_kit.runtime.benchmark.schema import WorkResult, validate_terminal_accounting
 
         adapter = self._ensure_adapter()
-        work_results = [WorkResult.from_dict(r) for r in completed_results]
-        total_records = sum(len(wr.records) for wr in work_results)
-        validate_terminal_accounting(work_results, total_records)
-        official = adapter.aggregate(work_results)
-        if hasattr(official, "to_dict"):
-            return official.to_dict()
-        if is_dataclass(official):
-            return asdict(official)
-        if isinstance(official, dict):
-            return official
-        return {"raw_official": str(official)}
+
+        def _agg_one(raw_list: list[dict[str, Any]]) -> dict[str, Any]:
+            work_results = [WorkResult.from_dict(r) for r in raw_list]
+            total_records = sum(len(wr.records) for wr in work_results)
+            validate_terminal_accounting(work_results, total_records)
+            official = adapter.aggregate(work_results)
+            if hasattr(official, "to_dict"):
+                return official.to_dict()
+            if is_dataclass(official):
+                return asdict(official)
+            if isinstance(official, dict):
+                return official
+            return {"raw_official": str(official)}
+
+        # In multi-checkpoint continuous sweeps (`ck_id::item_id`), validate & aggregate per checkpoint
+        # so identical official record_ids across distinct checkpoints never collide.
+        by_ck: dict[str, list[dict[str, Any]]] = {}
+        for r in completed_results:
+            iid = str(r.get("item_id", ""))
+            ck = iid.split("::", 1)[0] if "::" in iid else ""
+            by_ck.setdefault(ck, []).append(r)
+
+        if len(by_ck) == 1 and "" in by_ck:
+            return _agg_one(completed_results)
+        return {
+            "per_checkpoint": {ck or "default": _agg_one(rows) for ck, rows in sorted(by_ck.items())}
+        }
 
     def start_node_pool(
         self,
@@ -250,6 +326,15 @@ class RoboScopeBackend(EvalBackend):
                 workers=workers,
                 policy_load_s=policy_load_s,
                 worker_ready_s=worker_ready_s,
+                backend=self,
+                gpu_device=gpu_device,
+                replicas=replicas,
+                base_port=base_port,
+                policy_cmd=policy_cmd,
+                policy_cwd=policy_cwd,
+                scratch_dir=scratch_dir,
+                ready_timeout_s=ready_timeout_s,
+                eval_mode=resolved_eval_mode,
             )
         except BaseException:
             for mp in workers.values():

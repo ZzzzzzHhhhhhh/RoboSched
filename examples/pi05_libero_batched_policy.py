@@ -17,6 +17,7 @@ Environment variables (configure per host):
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import sys
@@ -170,7 +171,15 @@ class Pi05BatchedLiberoPolicy(Policy):
             tk, mk = self.tokenizer.encode(str(f["language.instruction"]), st_n)
             toks[i] = tk
             masks[i] = mk
-            seeds.append((hash((obs.episode_id, int(getattr(obs, "step", 0)))) & 0x7FFFFFFF))
+            step_i = int(getattr(obs, "step", 0))
+            if os.environ.get("PI05_STOCHASTIC_NOISE", "0") == "1":
+                seeds.append(None)
+            else:
+                # Cross-process deterministic seed (immune to PYTHONHASHSEED randomization)
+                # so seed-coupled speculative backups across distinct GPUs stay bit-identical.
+                key = f"{obs.episode_id}:{step_i}".encode("utf-8")
+                digest = hashlib.blake2b(key, digest_size=4).digest()
+                seeds.append(int.from_bytes(digest, "big") & 0x7FFFFFFF)
 
         av_t = torch.from_numpy(np.stack(avs, axis=0)).to(self.device, non_blocking=True).permute(0, 3, 1, 2).float()
         wr_t = torch.from_numpy(np.stack(wrs, axis=0)).to(self.device, non_blocking=True).permute(0, 3, 1, 2).float()
@@ -196,10 +205,13 @@ class Pi05BatchedLiberoPolicy(Policy):
 
         noise_parts = []
         for sd_val in seeds:
-            gen = torch.Generator(device=self.device).manual_seed(int(sd_val))
-            noise_parts.append(
-                torch.randn((1, 10, 32), device=self.device, dtype=torch.float32, generator=gen)
-            )
+            if sd_val is None:
+                noise_parts.append(torch.randn((1, 10, 32), device=self.device, dtype=torch.float32))
+            else:
+                gen = torch.Generator(device=self.device).manual_seed(int(sd_val))
+                noise_parts.append(
+                    torch.randn((1, 10, 32), device=self.device, dtype=torch.float32, generator=gen)
+                )
         noise = torch.cat(noise_parts, dim=0)
 
         with torch.inference_mode():

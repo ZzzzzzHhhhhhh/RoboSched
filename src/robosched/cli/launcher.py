@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -10,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -43,7 +45,9 @@ def stage_checkpoint_to_shm(
     if not Path("/dev/shm").is_dir() or not src.exists():
         return src
     st = src.stat()
-    tag = f"{src.name}_{int(st.st_mtime)}"
+    path_h = hashlib.blake2s(str(src).encode("utf-8"), digest_size=4).hexdigest()
+    parent_tag = src.parent.name or "root"
+    tag = f"{parent_tag}_{src.name}_{path_h}_{int(st.st_mtime)}"
     dst = shm_root / tag
     ready_marker = shm_root / f".{tag}.ready"
     if ready_marker.is_file() and dst.exists():
@@ -80,6 +84,71 @@ def stage_checkpoint_to_shm(
     ready_marker.write_text(f"{src}\n", encoding="utf-8")
     print(f"[robosched] staged checkpoint to /dev/shm in {time.monotonic() - t0:.1f}s", flush=True)
     return dst
+
+
+def stage_checkpoints_map_to_shm(
+    checkpoints_map: dict[str, str],
+    *,
+    num_sync_initial: int = 1,
+    shm_root: Path = Path("/dev/shm/robosched_ckpt_cache"),
+    min_free_after_gib: float = 16.0,
+) -> tuple[dict[str, str], threading.Thread | None]:
+    """Stage multi-checkpoint sweep files into `/dev/shm` with async prefetch & safe headroom.
+
+    Stages the first `num_sync_initial` checkpoints synchronously (so GPUs booting immediately
+    hit `/dev/shm` at 0s latency), then prefetches remaining checkpoints in a background thread
+    when safe RAM headroom exists.
+    """
+    if not checkpoints_map or not Path("/dev/shm").is_dir():
+        return dict(checkpoints_map), None
+
+    items = list(checkpoints_map.items())
+    staged_map: dict[str, str] = {}
+    k_sync = max(1, min(len(items), int(num_sync_initial)))
+    for ck_id, ck_path in items[:k_sync]:
+        staged_map[ck_id] = str(
+            stage_checkpoint_to_shm(
+                Path(ck_path), shm_root=shm_root, min_free_after_gib=min_free_after_gib
+            )
+        )
+
+    rest = items[k_sync:]
+    if not rest:
+        return staged_map, None
+
+    # Pre-check whether each remaining checkpoint already has a warm ready marker; if not,
+    # keep original path in map (always safe if accessed early) while prefetching asynchronously.
+    to_prefetch: list[tuple[str, Path]] = []
+    for ck_id, ck_path in rest:
+        src = Path(ck_path).resolve()
+        if src.exists():
+            st = src.stat()
+            path_h = hashlib.blake2s(str(src).encode("utf-8"), digest_size=4).hexdigest()
+            parent_tag = src.parent.name or "root"
+            tag = f"{parent_tag}_{src.name}_{path_h}_{int(st.st_mtime)}"
+            dst = shm_root / tag
+            ready_marker = shm_root / f".{tag}.ready"
+            if ready_marker.is_file() and dst.exists():
+                staged_map[ck_id] = str(dst)
+                continue
+            to_prefetch.append((ck_id, src))
+        staged_map[ck_id] = ck_path
+
+    if not to_prefetch:
+        return staged_map, None
+
+    def _prefetch_bg() -> None:
+        for _ck_id, src in to_prefetch:
+            try:
+                stage_checkpoint_to_shm(
+                    src, shm_root=shm_root, min_free_after_gib=min_free_after_gib
+                )
+            except Exception:
+                pass
+
+    th = threading.Thread(target=_prefetch_bg, daemon=True)
+    th.start()
+    return staged_map, th
 
 
 def _cleanup_recorded_child_pids(scratch_root: Path, node_ids: list[str]) -> None:
@@ -223,8 +292,17 @@ def run_distributed(
     auth_token = secrets.token_hex(12)
 
     effective_checkpoint = checkpoint
-    if stage_checkpoint_shm and checkpoint is not None and all(not n.get("ssh_host") for n in nodes):
-        effective_checkpoint = stage_checkpoint_to_shm(Path(checkpoint))
+    effective_checkpoints_map = dict(checkpoints_map) if checkpoints_map else None
+    if stage_checkpoint_shm and all(not n.get("ssh_host") for n in nodes):
+        if effective_checkpoints_map:
+            n_sync = len(effective_checkpoints_map) if budget_mode == "adaptive-savi" else 1
+            effective_checkpoints_map, _ = stage_checkpoints_map_to_shm(
+                effective_checkpoints_map, num_sync_initial=n_sync
+            )
+            first_key = next(iter(effective_checkpoints_map))
+            effective_checkpoint = Path(effective_checkpoints_map[first_key])
+        elif checkpoint is not None:
+            effective_checkpoint = stage_checkpoint_to_shm(Path(checkpoint))
 
     env = os.environ.copy()
     pp_parts = list(extra_pythonpath or [])
@@ -263,8 +341,8 @@ def run_distributed(
     ]
     if savi_target_half_width is not None:
         coord_cmd += ["--savi-target-half-width", str(savi_target_half_width)]
-    if checkpoints_map:
-        coord_cmd += ["--checkpoints-json", json.dumps(checkpoints_map)]
+    if effective_checkpoints_map:
+        coord_cmd += ["--checkpoints-json", json.dumps(effective_checkpoints_map)]
     if backend == "roboscope":
         coord_cmd += [
             "--benchmark", benchmark,

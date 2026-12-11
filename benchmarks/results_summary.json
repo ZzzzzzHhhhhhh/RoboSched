@@ -1,11 +1,15 @@
 {
   "metadata": {
-    "version": "1.0.0",
-    "date": "2026-12-11",
-    "total_real_gpu_episodes_verified": 4800,
+    "version": "1.1.0",
+    "date": "2026-12-12",
+    "total_real_gpu_episodes_verified": 12119,
     "models": ["GR00T-N1.7 (3B VLM+DiT)", "Pi0.5 (3.64B LoRA)", "OpenWAM-Alpha-Sim-RoboCasa365"],
-    "simulators": ["LIBERO (MuJoCo/EGL)", "RoboCasa365 (MuJoCo/EGL, zero RoboScope-Kit via persistent-cmd)"],
-    "hardware": ["8x NVIDIA A100-SXM4-80GB (Shared Cluster B)", "4x NVIDIA A100-SXM4-80GB (Idle/Mixed Cluster A)", "4x NVIDIA RTX 4090-24GB (Cluster C)"]
+    "simulators": ["LIBERO (4 Suites, MuJoCo/EGL)", "RoboCasa365 (10 Kitchen Tasks, MuJoCo/EGL, zero RoboScope-Kit via persistent-cmd)"],
+    "hardware": [
+      "8x NVIDIA A100-SXM4-80GB (Shared Cluster B)",
+      "4x NVIDIA A100-SXM4-80GB (Mixed/Shared Cluster A)",
+      "5x NVIDIA RTX 4090-48GB (Cluster C)"
+    ]
   },
   "multi_model_multi_sim": {
     "groot_4x4090_suite_a_60ep": [
@@ -22,6 +26,23 @@
       {"label": "modulo", "makespan_s": 415.12, "steps_per_s": 18.69, "tail_idle_pct": 22.8, "imbalance": 1.295, "switches": 21, "sr_pct": 83.3},
       {"label": "central_fifo", "makespan_s": 328.85, "steps_per_s": 25.20, "tail_idle_pct": 5.5, "imbalance": 1.059, "switches": 21, "sr_pct": 83.3},
       {"label": "RoboSched", "makespan_s": 273.98, "steps_per_s": 28.70, "tail_idle_pct": 0.5, "imbalance": 1.005, "switches": 11, "sr_pct": 87.5}
+    ],
+    "robocasa365_openwam_3xa100_90ep_10tasks": [
+      {"label": "modulo", "makespan_s": 1492.10, "wall_total_s": 1492.33, "steps_per_s": 19.55, "tail_idle_pct": 4.5, "imbalance": 1.046, "switches": 87, "sr_pct": 80.0},
+      {"label": "central_fifo", "makespan_s": 1428.41, "wall_total_s": 1428.55, "steps_per_s": 20.57, "tail_idle_pct": 3.7, "imbalance": 1.039, "switches": 87, "sr_pct": 77.8},
+      {"label": "RoboSched", "makespan_s": 1396.12, "wall_total_s": 1396.23, "steps_per_s": 20.56, "tail_idle_pct": 1.4, "imbalance": 1.014, "switches": 34, "sr_pct": 78.9}
+    ]
+  },
+  "fair_same_act_batch_3way": {
+    "libero_goal_4xa100_200ep": [
+      {"label": "modulo\n+act_batch", "makespan_s": 490.65, "wall_total_s": 510.78, "tail_idle_pct": 40.9, "switches": 161, "steps_per_s": 48.33, "sr_pct": 93.0},
+      {"label": "central_fifo\n+act_batch", "makespan_s": 187.94, "wall_total_s": 207.30, "tail_idle_pct": 3.9, "switches": 161, "steps_per_s": 124.66, "sr_pct": 94.5},
+      {"label": "RoboSched\n+act_batch", "makespan_s": 189.44, "wall_total_s": 208.55, "tail_idle_pct": 1.3, "switches": 102, "steps_per_s": 123.29, "sr_pct": 94.0}
+    ],
+    "libero_10_4x4090_150ep": [
+      {"label": "modulo\n+act_batch", "makespan_s": 643.66, "wall_total_s": 664.40, "tail_idle_pct": 34.8, "switches": 121, "steps_per_s": 66.20, "sr_pct": 88.7},
+      {"label": "central_fifo\n+act_batch", "makespan_s": 294.49, "wall_total_s": 315.50, "tail_idle_pct": 1.8, "switches": 112, "steps_per_s": 141.76, "sr_pct": 90.0},
+      {"label": "RoboSched\n+act_batch", "makespan_s": 297.37, "wall_total_s": 321.70, "tail_idle_pct": 2.8, "switches": 81, "steps_per_s": 140.53, "sr_pct": 91.3}
     ]
   },
   "strong_scaling_a100_groot_200ep": [
@@ -41,12 +62,81 @@
     "groot_smooth_2p0x": {"makespan_s": 239.86, "wall_total_s": 258.88, "serial_wall_s": 3894.0, "steps_per_s": 407.58, "tail_idle_pct": 2.3, "sr_pct": 80.8, "official_sr_pct": 76.4},
     "pi05_native_250": {"makespan_s": 382.87, "wall_total_s": 460.60, "serial_wall_s": 13642.4, "steps_per_s": 209.34, "tail_idle_pct": 3.9, "sr_pct": 73.6, "strict_same_harness_sr_pct": 73.3}
   },
+  "libero_4suites_full_2000ep_5x4090": [
+    {"suite": "libero_spatial", "episodes": 500, "successes": 495, "sr_pct": 99.0, "makespan_s": 222.00, "wall_total_s": 251.41, "tail_idle_pct": 0.52, "steps_per_s": 235.91},
+    {"suite": "libero_object", "episodes": 500, "successes": 494, "sr_pct": 98.8, "makespan_s": 229.41, "wall_total_s": 251.45, "tail_idle_pct": 0.97, "steps_per_s": 296.65},
+    {"suite": "libero_goal", "episodes": 500, "successes": 489, "sr_pct": 97.8, "makespan_s": 210.06, "wall_total_s": 237.30, "tail_idle_pct": 1.18, "steps_per_s": 274.91},
+    {"suite": "libero_10", "episodes": 500, "successes": 448, "sr_pct": 89.6, "makespan_s": 393.61, "wall_total_s": 416.92, "tail_idle_pct": 2.42, "steps_per_s": 362.79}
+  ],
+  "elastic_gpu_shared_cluster_4xa100_160ep": {
+    "severe_4p5gib_static_oom_verified": true,
+    "runs": [
+      {"label": "modulo\n(static K=8)", "makespan_s": 141.14, "wall_total_s": 178.44, "tail_idle_pct": 22.64, "imbalance": 1.293, "sr_pct": 92.5, "steps_per_s": 133.37},
+      {"label": "central_fifo\n(static K=8)", "makespan_s": 112.96, "wall_total_s": 147.76, "tail_idle_pct": 8.21, "imbalance": 1.089, "sr_pct": 92.5, "steps_per_s": 167.09},
+      {"label": "RoboSched\n(elastic v1)", "makespan_s": 119.95, "wall_total_s": 151.08, "tail_idle_pct": 6.02, "imbalance": 1.064, "sr_pct": 95.0, "steps_per_s": 154.06},
+      {"label": "RoboSched\n(elastic v2)", "makespan_s": 115.75, "wall_total_s": 145.74, "tail_idle_pct": 3.12, "imbalance": 1.032, "sr_pct": 93.1, "steps_per_s": 160.20, "mid_rebal": 58, "steals": 12}
+    ],
+    "elastic_v2_g0_trace": [
+      {"t_s": 0.0, "k": 8, "gpu_free_gib": 22.0, "gpu_util_pct": 10},
+      {"t_s": 28.38, "k": 5, "gpu_free_gib": 10.39, "gpu_util_pct": 43},
+      {"t_s": 30.38, "k": 4, "gpu_free_gib": 8.55, "gpu_util_pct": 85},
+      {"t_s": 31.39, "k": 3, "gpu_free_gib": 6.46, "gpu_util_pct": 67},
+      {"t_s": 46.41, "k": 2, "gpu_free_gib": 4.96, "gpu_util_pct": 75},
+      {"t_s": 56.47, "k": 1, "gpu_free_gib": 2.49, "gpu_util_pct": 49},
+      {"t_s": 70.51, "k": 2, "gpu_free_gib": 16.45, "gpu_util_pct": 21},
+      {"t_s": 74.51, "k": 3, "gpu_free_gib": 16.06, "gpu_util_pct": 33},
+      {"t_s": 77.52, "k": 4, "gpu_free_gib": 16.06, "gpu_util_pct": 69},
+      {"t_s": 82.52, "k": 5, "gpu_free_gib": 17.10, "gpu_util_pct": 74},
+      {"t_s": 86.53, "k": 6, "gpu_free_gib": 16.45, "gpu_util_pct": 47},
+      {"t_s": 92.54, "k": 7, "gpu_free_gib": 17.74, "gpu_util_pct": 64},
+      {"t_s": 101.55, "k": 8, "gpu_free_gib": 16.47, "gpu_util_pct": 74},
+      {"t_s": 115.75, "k": 8, "gpu_free_gib": 16.50, "gpu_util_pct": 50}
+    ]
+  },
+  "real_8xa100_pi05_continuous_savi_800ep": {
+    "per_ckpt_bimodal_exact": [
+      {"ckpt": "smooth_3p0x", "episodes": 200, "sr_pct": 43.5, "mean_steps": 269.4},
+      {"ckpt": "smooth_2p0x", "episodes": 200, "sr_pct": 62.0, "mean_steps": 231.4},
+      {"ckpt": "native_250", "episodes": 200, "sr_pct": 77.5, "mean_steps": 153.0},
+      {"ckpt": "stall_cured", "episodes": 200, "sr_pct": 83.0, "mean_steps": 148.3}
+    ],
+    "methods": [
+      {"label": "Continuous\nExact", "makespan_s": 992.23, "tail_idle_pct": 1.58, "ckpt_switches": 24, "episodes_run": 800, "pruned_items": 0, "top1_sr_pct": 83.0},
+      {"label": "Partitioned\nSAVI v1", "makespan_s": 887.04, "wall_total_s": 964.74, "tail_idle_pct": 8.99, "ckpt_switches": 10, "episodes_run": 800, "pruned_items": 0, "top1_sr_pct": 80.5},
+      {"label": "Partitioned\nSAVI v2", "makespan_s": 687.21, "wall_total_s": 762.43, "tail_idle_pct": 4.70, "ckpt_switches": 6, "episodes_run": 697, "pruned_items": 103, "top1_sr_pct": 83.0},
+      {"label": "SAVI v2\n+StratPilot", "makespan_s": 647.60, "wall_total_s": 724.07, "tail_idle_pct": 5.14, "ckpt_switches": 6, "episodes_run": 662, "pruned_items": 138, "top1_sr_pct": 82.5}
+    ]
+  },
+  "real_gpu_pi05_bias_audit_100ep": {
+    "stochastic_copy1_sr_pct": 46.0,
+    "stochastic_copy2_sr_pct": 40.0,
+    "stochastic_mean_true_sr_pct": 43.0,
+    "stochastic_disagreeing_episodes": 14,
+    "mean_success_steps": 230.2,
+    "mean_failure_steps": 300.0,
+    "naive_first_to_finish_sr_pct": 50.0,
+    "seed_coupled_copy1_sr_pct": 43.0,
+    "seed_coupled_copy2_sr_pct": 41.0,
+    "seed_coupled_first_to_finish_sr_pct": 45.0,
+    "seed_coupled_outcome_match_pct": 94.0,
+    "seed_coupled_exact_step_match_pct": 59.0
+  },
+  "shm_vs_tcp_transport_dual_256x256_rgb": {
+    "shm_B1": {"p50_ms": 0.569, "p95_ms": 0.671, "req_per_s": 1655.5},
+    "shm_B2": {"p50_ms": 1.102, "p95_ms": 1.473, "req_per_s": 1762.0},
+    "shm_B4": {"p50_ms": 2.403, "p95_ms": 3.346, "req_per_s": 1617.2},
+    "shm_B8": {"p50_ms": 5.368, "p95_ms": 7.999, "req_per_s": 1363.3},
+    "tcp_pickle_B1": {"p50_ms": 1.138, "p95_ms": 2.212, "req_per_s": 759.1},
+    "tcp_pickle_B2": {"p50_ms": 1.981, "p95_ms": 2.821, "req_per_s": 961.7},
+    "tcp_pickle_B4": {"p50_ms": 3.708, "p95_ms": 5.792, "req_per_s": 1041.5},
+    "tcp_pickle_B8": {"p50_ms": 7.636, "p95_ms": 13.850, "req_per_s": 962.4}
+  },
   "calibrated_scaling_4_to_256": [
-    {"gpus": 4, "episodes": 500, "modulo_s": 4347.6, "heft_s": 2802.3, "central_fifo_s": 565.9, "robosched_s": 510.3, "speedup": 8.52},
+    {"gpus": 4, "episodes": 500, "modulo_s": 4347.6, "heft_s": 2802.3, "central_fifo_s": 565.9, "robosched_s": 507.8, "speedup": 8.56},
     {"gpus": 16, "episodes": 640, "modulo_s": 1436.2, "heft_s": 836.2, "central_fifo_s": 210.3, "robosched_s": 189.2, "speedup": 7.59},
-    {"gpus": 64, "episodes": 2560, "modulo_s": 1528.8, "heft_s": 920.7, "central_fifo_s": 244.2, "robosched_s": 193.7, "speedup": 7.89},
-    {"gpus": 128, "episodes": 5120, "modulo_s": 1582.2, "heft_s": 927.2, "central_fifo_s": 261.1, "robosched_s": 186.9, "speedup": 8.47},
-    {"gpus": 256, "episodes": 10240, "modulo_s": 1712.1, "heft_s": 919.4, "central_fifo_s": 266.5, "robosched_s": 192.0, "speedup": 8.92}
+    {"gpus": 64, "episodes": 2560, "modulo_s": 1528.8, "heft_s": 920.7, "central_fifo_s": 244.2, "robosched_s": 187.7, "speedup": 8.14},
+    {"gpus": 128, "episodes": 5120, "modulo_s": 1582.2, "heft_s": 927.2, "central_fifo_s": 261.1, "robosched_s": 198.1, "speedup": 7.99},
+    {"gpus": 256, "episodes": 10240, "modulo_s": 1712.1, "heft_s": 919.4, "central_fifo_s": 266.5, "robosched_s": 186.9, "speedup": 9.16}
   ],
   "controlled_ablation_3rep_4xa100": [
     {"label": "modulo\n(strict)", "makespan_mean": 122.54, "makespan_std": 12.73, "paired_speedup_mean": 1.00, "tail_idle_mean": 38.3, "tail_idle_std": 3.7, "switches_mean": 48.0, "switches_std": 0.0, "sr_mean": 91.7},
@@ -82,9 +172,9 @@
   },
   "sweep_calibrated_6ckpt_3000ep": [
     {"label": "Serial\nModulo", "time_s": 7894.5, "speedup": 1.00, "ep_pct": 100.0},
-    {"label": "Serial\nRoboSched", "time_s": 3244.4, "speedup": 2.43, "ep_pct": 100.0},
-    {"label": "Continuous\nExact", "time_s": 3045.7, "speedup": 2.59, "ep_pct": 100.0},
-    {"label": "Continuous\n+ SAVI", "time_s": 1758.2, "speedup": 4.49, "ep_pct": 60.3}
+    {"label": "Serial\nRoboSched", "time_s": 3265.5, "speedup": 2.42, "ep_pct": 100.0},
+    {"label": "Continuous\nExact", "time_s": 3038.7, "speedup": 2.60, "ep_pct": 100.0},
+    {"label": "Continuous\n+ SAVI v2", "time_s": 769.2, "speedup": 10.26, "ep_pct": 29.0}
   ],
   "pi05_real_4ckpt_sweep_8xa100": [
     {"ckpt": "native_250", "makespan_s": 115.64, "sr_pct": 75.0, "pilot_s": 90.5, "mode": "cold"},

@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import signal
 import subprocess
 import time
@@ -24,6 +26,34 @@ from typing import Any
 
 from robosched.backends.base import EvalBackend
 from robosched.core.types import WorkItemSpec
+
+
+_PLACEHOLDER_RE = re.compile(r"([\"']?)\{([A-Za-z0-9_]+)\}([\"']?)")
+
+
+def format_shell_cmd(template: str, ctx: dict[str, Any]) -> str:
+    """Safely expand `{key}` placeholders in a shell command template.
+
+    Unquoted placeholders whose string values contain whitespace or shell metacharacters
+    are automatically escaped via `shlex.quote` to prevent shell injection / word splitting,
+    while explicitly quoted placeholders (`'{task}'` / `\"{task}\"`) keep their surrounding
+    quotes cleanly intact.
+    """
+
+    def _repl(match: re.Match[str]) -> str:
+        pre, key, post = match.group(1), match.group(2), match.group(3)
+        if key not in ctx:
+            raise KeyError(key)
+        raw = str(ctx[key])
+        if pre and pre == post:
+            if pre == "'":
+                escaped = raw.replace("'", "'\"'\"'")
+                return f"'{escaped}'"
+            escaped = raw.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+            return f'"{escaped}"'
+        return f"{pre}{shlex.quote(raw)}{post}"
+
+    return _PLACEHOLDER_RE.sub(_repl, template)
 
 
 def parse_task_list(tasks_spec: str) -> list[str]:
@@ -220,7 +250,7 @@ class CommandBackend(EvalBackend):
             }
         )
         try:
-            cmd = self.cmd_template.format(**fmt_ctx)
+            cmd = format_shell_cmd(self.cmd_template, fmt_ctx)
         except KeyError as exc:
             raise ValueError(
                 f"Unknown placeholder {exc} in --cmd template; available keys: {sorted(fmt_ctx)}"

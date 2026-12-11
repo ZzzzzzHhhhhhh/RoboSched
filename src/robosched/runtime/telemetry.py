@@ -107,10 +107,19 @@ class GPUTelemetryController:
             elif reading.free_gib < self.reserve_vram_gib:
                 self._paused = False
                 self._healthy_streak = 0
-                if self._target_concurrency > self.min_concurrency:
-                    new_k = max(self.min_concurrency, self._target_concurrency // 2)
+                # Proportional headroom ceiling: avoids over-throttling a GPU with ample
+                # soft headroom (e.g. 9 GiB free under 14 GiB reserve) all the way to K=1
+                # across consecutive 1s polls, while still stepping straight down as VRAM nears critical.
+                span = max(0.5, self.reserve_vram_gib - self.critical_vram_gib)
+                ratio = max(0.0, min(1.0, (reading.free_gib - self.critical_vram_gib) / span))
+                k_safe = max(
+                    self.min_concurrency,
+                    int(self.min_concurrency + (self.max_concurrency - self.min_concurrency) * ratio),
+                )
+                if self._target_concurrency > k_safe:
+                    new_k = max(k_safe, self._target_concurrency // 2)
                     if new_k == self._target_concurrency:
-                        new_k = max(self.min_concurrency, self._target_concurrency - 1)
+                        new_k = max(k_safe, self._target_concurrency - 1)
                     self._target_concurrency = new_k
                     self._throttle_events += 1
             elif reading.util_pct >= self.high_util_pct and reading.free_gib < (self.reserve_vram_gib + 2.0):

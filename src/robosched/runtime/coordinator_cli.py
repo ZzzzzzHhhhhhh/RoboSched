@@ -55,7 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--policy", choices=POLICIES, default="cost_aware_rebalance")
     parser.add_argument(
         "--backend",
-        choices=("roboscope", "python", "cmd", "persistent-cmd"),
+        choices=("roboscope", "python", "cmd", "persistent-cmd", "vecenv", "openpi"),
         default="roboscope",
     )
     parser.add_argument("--python-backend", default=None)
@@ -136,7 +136,7 @@ def main(argv: list[str] | None = None) -> None:
         )
     else:
         if not args.python_backend:
-            raise ValueError("--python-backend is required for --backend python")
+            raise ValueError(f"--python-backend is required for --backend {args.backend}")
         cfg = json.loads(args.backend_config_json)
         backend = load_python_backend(args.python_backend, cfg)
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
-__version__ = "1.0.0"
+from robosched.worker import EpisodeContext, run_worker_loop
 
-__all__ = ["__version__"]
+__version__ = "1.1.0"
+
+__all__ = ["EpisodeContext", "__version__", "run_worker_loop"]

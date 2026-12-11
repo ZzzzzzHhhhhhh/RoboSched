@@ -23,6 +23,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from robosched.backends.base import EvalBackend
 from robosched.core.estimator import CostEstimator
@@ -33,6 +34,7 @@ from robosched.core.planner import (
     plan_cost_aware_lpt,
     plan_heft,
     plan_modulo,
+    plan_savi_partitioned,
     plan_speed_weighted,
     rebalance_mid_run_blocks,
     select_speculative_tail_backup,
@@ -241,7 +243,7 @@ class CoordinatorState:
                     checkpoint_id=ck,
                 )
                 if self.savi is not None:
-                    self.savi.observe(ck, outcome.group_id, outcome.mean_progress)
+                    self.savi.observe(ck, outcome.group_id, outcome.mean_progress, item_id=iid)
             self.resumed_items_count = len(self.completed_results)
 
         self.nodes: dict[str, NodeState] = {}
@@ -266,6 +268,9 @@ class CoordinatorState:
         self.speculative_parity_pairs: list[dict[str, Any]] = []
         self.speculative_launches = 0
         self.speculative_wins = 0
+        self.speculative_cancellations_sent = 0
+        self.pending_cancellations: dict[str, set[str]] = {}
+        self._register_seq = 0
         self.pilot_stream_assigned = 0
         self.rpc_count = 0
         self.rpc_durations_ms: list[float] = []
@@ -353,6 +358,41 @@ class CoordinatorState:
             },
             now,
         )
+        # Immediately reallocate freed GPUs from the pruned checkpoint onto surviving checkpoints!
+        if (
+            self.phase == "main"
+            and self.policy == "cost_aware_rebalance"
+            and self.budget_mode == "adaptive-savi"
+            and len(self.checkpoint_order) > 1
+        ):
+            ready_nodes = self._ready_schedulable_nodes_locked()
+            unstarted: list[str] = []
+            for rn in ready_nodes.values():
+                unstarted.extend(rn.assigned_backlog)
+                rn.assigned_backlog.clear()
+            if unstarted and ready_nodes:
+                plan = plan_savi_partitioned(
+                    unstarted,
+                    self.items_by_id,
+                    ready_nodes,
+                    self.estimator,
+                    now_ts=now,
+                    block_size=self.locality_block_size,
+                )
+                for rnid, iids in plan.items():
+                    ready_nodes[rnid].assigned_backlog = list(iids)
+                self._log(
+                    {
+                        "type": "savi_prune_repartition",
+                        "pruned_checkpoint": ck_id,
+                        "remaining_unstarted": len(unstarted),
+                        "backlog_sizes": {
+                            rnid: len(ready_nodes[rnid].assigned_backlog)
+                            for rnid in sorted(ready_nodes)
+                        },
+                    },
+                    now,
+                )
         return len(newly_pruned)
 
     def _start_evaluation_locked(self) -> None:
@@ -377,13 +417,19 @@ class CoordinatorState:
             seen_per_group: dict[tuple[str, str], int] = {}
             pilot_ids: list[str] = []
             rest_ids: list[str] = []
-            # Only pilot the first checkpoint's task groups; subsequent checkpoints inherit via Bayes!
             first_ck = self.checkpoint_order[0] if self.checkpoint_order else "default"
+            # Under multi-checkpoint partitioned SAVI, pilot each GPU's already-loaded checkpoint
+            # so GPUs never switch weights during pilot only to switch back in main!
+            savi_multi = self.budget_mode == "adaptive-savi" and len(self.checkpoint_order) > 1
+            active_node_cks = {
+                n.active_checkpoint for n in self.nodes.values() if n.status != NodeStatus.DEAD
+            }
+            pilot_cks = active_node_cks if (savi_multi and active_node_cks) else {first_ck}
             for iid in remaining:
                 it = self.items_by_id[iid]
                 ck = str(it.get("checkpoint_id", "default"))
                 g = it["group_id"]
-                if ck == first_ck and seen_per_group.get((ck, g), 0) < self.pilot_episodes_per_task:
+                if ck in pilot_cks and seen_per_group.get((ck, g), 0) < self.pilot_episodes_per_task:
                     seen_per_group[(ck, g)] = seen_per_group.get((ck, g), 0) + 1
                     pilot_ids.append(iid)
                 else:
@@ -393,7 +439,33 @@ class CoordinatorState:
                 self.pilot_start_ts = now
                 self.pilot_queue = list(pilot_ids)
                 self.pilot_item_ids = set(pilot_ids)
-                self.provisional_queue = list(rest_ids)
+                if savi_multi:
+                    # Order provisional queue in canonical task-stratified rounds per checkpoint
+                    # so streaming pilot advances ALL G tasks in lockstep for earliest SAVI pruning!
+                    by_ck_g: dict[tuple[str, str], list[str]] = {}
+                    ck_groups: dict[str, list[str]] = {}
+                    for iid in rest_ids:
+                        it = self.items_by_id[iid]
+                        ck = str(it.get("checkpoint_id", "default"))
+                        g = it["group_id"]
+                        by_ck_g.setdefault((ck, g), []).append(iid)
+                        gs = ck_groups.setdefault(ck, [])
+                        if g not in gs:
+                            gs.append(g)
+                    strat_rest: list[str] = []
+                    for ck in self.checkpoint_order:
+                        gs = ck_groups.get(ck, [])
+                        if not gs:
+                            continue
+                        max_r = max(len(by_ck_g[(ck, g)]) for g in gs)
+                        for r_idx in range(max_r):
+                            for g in gs:
+                                bucket = by_ck_g[(ck, g)]
+                                if r_idx < len(bucket):
+                                    strat_rest.append(bucket[r_idx])
+                    self.provisional_queue = strat_rest
+                else:
+                    self.provisional_queue = list(rest_ids)
                 self._log(
                     {
                         "type": "phase_pilot_start",
@@ -442,15 +514,25 @@ class CoordinatorState:
             for nid, iids in plan.items():
                 self.nodes[nid].assigned_backlog = list(iids)
         elif self.policy in ("cost_aware_static", "cost_aware_rebalance", "late_speculative"):
-            plan = plan_cost_aware_lpt(
-                remaining,
-                self.items_by_id,
-                sched_nodes,
-                self.estimator,
-                now_ts=now,
-                block_size=self.locality_block_size,
-                interleave_checkpoints=(self.budget_mode == "adaptive-savi"),
-            )
+            if self.budget_mode == "adaptive-savi" and len(self.checkpoint_order) > 1:
+                plan = plan_savi_partitioned(
+                    remaining,
+                    self.items_by_id,
+                    sched_nodes,
+                    self.estimator,
+                    now_ts=now,
+                    block_size=self.locality_block_size,
+                )
+            else:
+                plan = plan_cost_aware_lpt(
+                    remaining,
+                    self.items_by_id,
+                    sched_nodes,
+                    self.estimator,
+                    now_ts=now,
+                    block_size=self.locality_block_size,
+                    interleave_checkpoints=(self.budget_mode == "adaptive-savi"),
+                )
             for nid, iids in plan.items():
                 self.nodes[nid].assigned_backlog = list(iids)
         elif self.policy == "central_fifo":
@@ -612,6 +694,16 @@ class CoordinatorState:
             nid = str(payload["node_id"])
             joined_mid = self.phase in ("pilot", "main")
             first_ck = self.checkpoint_order[0] if self.checkpoint_order else "default"
+            if payload.get("active_checkpoint"):
+                init_ck = str(payload["active_checkpoint"])
+            elif self.budget_mode == "adaptive-savi" and len(self.checkpoint_order) > 1:
+                active_cks = [
+                    ck for ck in self.checkpoint_order if ck not in self.pruned_checkpoints
+                ] or self.checkpoint_order
+                init_ck = active_cks[self._register_seq % len(active_cks)]
+                self._register_seq += 1
+            else:
+                init_ck = first_ck
             node = NodeState(
                 node_id=nid,
                 gpu_device=str(payload["gpu_device"]),
@@ -621,7 +713,7 @@ class CoordinatorState:
                 host=str(payload.get("host", "localhost")),
                 last_heartbeat_ts=now,
                 joined_mid_run=joined_mid,
-                active_checkpoint=str(payload.get("active_checkpoint") or first_ck),
+                active_checkpoint=init_ck,
             )
             self.estimator.init_node(node)
             self.nodes[nid] = node
@@ -633,6 +725,7 @@ class CoordinatorState:
                     "concurrency": node.concurrency,
                     "replicas": node.replicas,
                     "cpu_cores": node.cpu_cores,
+                    "active_checkpoint": init_ck,
                     "joined_mid_run": joined_mid,
                 },
                 now,
@@ -646,6 +739,8 @@ class CoordinatorState:
                 "budget_mode": self.budget_mode,
                 "checkpoints": self.checkpoint_order,
                 "checkpoint_paths": self.checkpoint_paths,
+                "initial_checkpoint": init_ck,
+                "initial_checkpoint_path": self.checkpoint_paths.get(init_ck),
                 "static_bulk_fetch": self._is_static_policy() and self.lease_timeout_s <= 0.0,
                 "total_items": len(self.canonical_item_ids),
                 "completed_items": len(self.completed_results),
@@ -688,15 +783,25 @@ class CoordinatorState:
                         unstarted.extend(rn.assigned_backlog)
                         rn.assigned_backlog.clear()
                     if unstarted:
-                        plan = plan_cost_aware_lpt(
-                            unstarted,
-                            self.items_by_id,
-                            ready_nodes,
-                            self.estimator,
-                            now_ts=now,
-                            block_size=self.locality_block_size,
-                            interleave_checkpoints=(self.budget_mode == "adaptive-savi"),
-                        )
+                        if self.budget_mode == "adaptive-savi" and len(self.checkpoint_order) > 1:
+                            plan = plan_savi_partitioned(
+                                unstarted,
+                                self.items_by_id,
+                                ready_nodes,
+                                self.estimator,
+                                now_ts=now,
+                                block_size=self.locality_block_size,
+                            )
+                        else:
+                            plan = plan_cost_aware_lpt(
+                                unstarted,
+                                self.items_by_id,
+                                ready_nodes,
+                                self.estimator,
+                                now_ts=now,
+                                block_size=self.locality_block_size,
+                                interleave_checkpoints=(self.budget_mode == "adaptive-savi"),
+                            )
                         for rnid, iids in plan.items():
                             ready_nodes[rnid].assigned_backlog = list(iids)
                         self._log(
@@ -803,12 +908,16 @@ class CoordinatorState:
             if trigger_rebalance and self.phase == "main":
                 self._maybe_proactive_rebalance_locked(now, force=True)
 
-            return {
+            cancel_ids = sorted(self.pending_cancellations.pop(node_id, set()))
+            resp: dict[str, Any] = {
                 "ok": True,
                 "status": node.status.value,
                 "phase": self.phase,
                 "pruned_checkpoints": sorted(self.pruned_checkpoints),
             }
+            if cancel_ids:
+                resp["cancel_items"] = cancel_ids
+            return resp
 
     def drain_node(self, node_id: str) -> dict[str, Any]:
         with self.lock:
@@ -841,25 +950,35 @@ class CoordinatorState:
     def _pick_provisional_item_locked(self, node: NodeState) -> str | None:
         if not self.provisional_queue:
             return None
-        # Prefer active checkpoint + same task locality during streaming pilot.
-        for idx, iid in enumerate(self.provisional_queue[:24]):
+        # Under adaptive-savi multi-checkpoint sweeps, provisional_queue is already ordered in
+        # canonical task-stratified rounds per checkpoint: pop the earliest round on active_checkpoint
+        # so all G tasks advance evenly and SAVI reaches min_rounds with minimal wasted episodes!
+        if self.budget_mode == "adaptive-savi" and len(self.checkpoint_order) > 1:
+            for idx, iid in enumerate(self.provisional_queue):
+                if str(self.items_by_id[iid].get("checkpoint_id", "default")) == node.active_checkpoint:
+                    return self.provisional_queue.pop(idx)
+            return self.provisional_queue.pop(0)
+        # 1. Prefer active checkpoint + same task locality across the full provisional queue
+        #    so multi-checkpoint nodes NEVER trigger spurious 3B+ weight reloads during pilot!
+        same_ck_indices: list[int] = []
+        for idx, iid in enumerate(self.provisional_queue):
             it = self.items_by_id[iid]
-            if (
-                str(it.get("checkpoint_id", "default")) == node.active_checkpoint
-                and node.last_group_id is not None
-                and it["group_id"] == node.last_group_id
-            ):
-                return self.provisional_queue.pop(idx)
-        best_idx = 0
+            if str(it.get("checkpoint_id", "default")) == node.active_checkpoint:
+                if node.last_group_id is not None and it["group_id"] == node.last_group_id:
+                    return self.provisional_queue.pop(idx)
+                same_ck_indices.append(idx)
+                if len(same_ck_indices) >= 32:
+                    break
+        scan_indices = same_ck_indices if same_ck_indices else list(range(min(32, len(self.provisional_queue))))
+        best_idx = scan_indices[0]
         best_score = -1.0
-        for idx, iid in enumerate(self.provisional_queue[:32]):
+        for idx in scan_indices:
+            iid = self.provisional_queue[idx]
             it = self.items_by_id[iid]
             g = it["group_id"]
             ck = str(it.get("checkpoint_id", "default"))
             if g in self.estimator.task_unit_samples:
                 score = self.estimator.task_priority_score(g, checkpoint_id=ck)
-                if ck == node.active_checkpoint:
-                    score *= 1.15
                 if score > best_score:
                     best_score = score
                     best_idx = idx
@@ -912,7 +1031,47 @@ class CoordinatorState:
             assigned: list[dict[str, Any]] = []
             while len(assigned) < want:
                 if self.pilot_queue:
-                    iid = self.pilot_queue.pop(0)
+                    # Prefer items matching the node's active checkpoint to avoid spurious pilot reloads.
+                    p_idx = 0
+                    want_ck = (
+                        str(assigned[0].get("checkpoint_id", "default"))
+                        if assigned
+                        else node.active_checkpoint
+                    )
+                    found_ck = None
+                    for idx, cand_id in enumerate(self.pilot_queue):
+                        if str(self.items_by_id[cand_id].get("checkpoint_id", "default")) == want_ck:
+                            found_ck = idx
+                            break
+                    if found_ck is not None:
+                        p_idx = found_ck
+                    elif assigned:
+                        break
+                    elif self.budget_mode == "adaptive-savi" and len(self.checkpoint_order) > 1:
+                        # Do NOT pull another checkpoint's pilot item (would force a 3B+ model reload!);
+                        # fall through to streaming provisional items on our own active checkpoint instead.
+                        if self.pilot_mode == "streaming" and self.provisional_queue:
+                            iid = self._pick_provisional_item_locked(node)
+                            if iid is None:
+                                break
+                            node.leased_items[iid] = now
+                            self.item_source[iid] = "pilot_stream"
+                            self.pilot_stream_assigned += 1
+                            assigned.append(self.items_by_id[iid])
+                            self._log(
+                                {
+                                    "type": "assign",
+                                    "source": "pilot_stream",
+                                    "node_id": node_id,
+                                    "item_id": iid,
+                                    "group_id": self.items_by_id[iid]["group_id"],
+                                    "checkpoint_id": self.items_by_id[iid].get("checkpoint_id", "default"),
+                                },
+                                now,
+                            )
+                            continue
+                        break
+                    iid = self.pilot_queue.pop(p_idx)
                     node.leased_items[iid] = now
                     self.item_source[iid] = "pilot"
                     assigned.append(self.items_by_id[iid])
@@ -930,6 +1089,11 @@ class CoordinatorState:
                 elif self.pilot_mode == "streaming" and self.provisional_queue:
                     iid = self._pick_provisional_item_locked(node)
                     if iid is None:
+                        break
+                    if assigned and str(self.items_by_id[iid].get("checkpoint_id", "default")) != str(
+                        assigned[0].get("checkpoint_id", "default")
+                    ):
+                        self.provisional_queue.insert(0, iid)
                         break
                     node.leased_items[iid] = now
                     self.item_source[iid] = "pilot_stream"
@@ -1226,6 +1390,10 @@ class CoordinatorState:
                 resp = self._pull_once_locked(node_id, want, time.monotonic())
                 compute_ms += (time.perf_counter() - t1) * 1000.0
 
+            cancel_ids = sorted(self.pending_cancellations.pop(node_id, set()))
+            if cancel_ids:
+                resp["cancel_items"] = cancel_ids
+
             self.rpc_count += 1
             self.rpc_durations_ms.append(compute_ms)
             return resp
@@ -1245,8 +1413,10 @@ class CoordinatorState:
             node.inflight_progress.pop(outcome.item_id, None)
 
             if outcome.item_id in self.completed_results:
-                # If this item had a speculative copy, log parity pair to audit statistical soundness!
-                if outcome.item_id in self.speculative_ever:
+                # If this item had a speculative copy and was NOT actively cancelled mid-episode,
+                # log parity pair to audit statistical soundness!
+                was_cancelled = any(bool(r.get("cancelled")) for r in outcome.records)
+                if outcome.item_id in self.speculative_ever and not was_cancelled:
                     first_outcome = WorkOutcome.from_raw(self.completed_results[outcome.item_id])
                     self.speculative_parity_pairs.append(
                         {
@@ -1262,6 +1432,7 @@ class CoordinatorState:
                         "type": "duplicate_completion_ignored",
                         "node_id": node_id,
                         "item_id": outcome.item_id,
+                        "cancelled": was_cancelled,
                     },
                     now,
                 )
@@ -1281,6 +1452,25 @@ class CoordinatorState:
                     self.speculative_wins += 1
                     self.item_source[outcome.item_id] = f"speculative_win:{node_id}"
                 self.speculative_in_flight.pop(outcome.item_id, None)
+
+                # Queue active cancellation for any losing speculative copy still running elsewhere!
+                for other_nid, other_node in self.nodes.items():
+                    if (
+                        other_nid != node_id
+                        and other_node.status != NodeStatus.DEAD
+                        and outcome.item_id in other_node.leased_items
+                    ):
+                        self.pending_cancellations.setdefault(other_nid, set()).add(outcome.item_id)
+                        self.speculative_cancellations_sent += 1
+                        self._log(
+                            {
+                                "type": "speculative_cancel_queued",
+                                "winner": node_id,
+                                "cancelled_node": other_nid,
+                                "item_id": outcome.item_id,
+                            },
+                            now,
+                        )
 
                 it_meta = self.items_by_id.get(outcome.item_id, {})
                 ck_id = str(it_meta.get("checkpoint_id", outcome.checkpoint_id))
@@ -1336,7 +1526,9 @@ class CoordinatorState:
 
                 # Update optional SAVI anytime-valid multi-checkpoint pruning controller!
                 if self.savi is not None:
-                    pruned_list = self.savi.observe(ck_id, outcome.group_id, outcome.mean_progress)
+                    pruned_list = self.savi.observe(
+                        ck_id, outcome.group_id, outcome.mean_progress, item_id=outcome.item_id
+                    )
                     for pe in pruned_list:
                         p_ck = str(pe["checkpoint_id"])
                         if p_ck not in self.pruned_checkpoints:
@@ -1426,7 +1618,11 @@ class CoordinatorState:
                 "rebalance_steals": len(self.steal_events),
                 "mid_run_rebalances": len(self.mid_run_rebalance_events),
                 "speculative_launches": self.speculative_launches,
+                "speculative_wins": self.speculative_wins,
+                "speculative_cancellations_sent": self.speculative_cancellations_sent,
                 "fault_recoveries": len(self.fault_events),
+                "checkpoints": self.checkpoint_order,
+                "savi": self.savi.summary() if self.savi is not None else None,
                 "nodes": nodes_view,
             }
 
@@ -1581,6 +1777,7 @@ class CoordinatorState:
             "mid_run_rebalance_items": mid_rebal_items,
             "speculative_launches": self.speculative_launches,
             "speculative_wins": self.speculative_wins,
+            "speculative_cancellations_sent": self.speculative_cancellations_sent,
             "speculative_parity": spec_parity,
             "fault_recoveries": len(self.fault_events),
             "task_switches_total": sum(n.task_switches for n in self.nodes.values()),
@@ -1659,6 +1856,104 @@ class CoordinatorState:
         self.timeline_logger.close()
 
 
+_LIVE_DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>RoboSched Live Coordinator Dashboard</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --line:#334155; --fg:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#34d399; --warn:#fbbf24; --bad:#f87171; }
+  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); padding:20px; }
+  h1 { margin:0 0 6px; font-size:20px; display:flex; align-items:center; gap:10px; }
+  .pill { font-size:12px; padding:3px 9px; border-radius:999px; background:#0369a1; color:#fff; font-weight:600; }
+  .sub { color:var(--muted); font-size:13px; margin-bottom:16px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin-bottom:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  .k { font-size:11px; text-transform:uppercase; color:var(--muted); letter-spacing:.04em; }
+  .v { font-size:22px; font-weight:700; margin-top:4px; }
+  .bar-wrap { height:10px; background:#0b1220; border-radius:999px; overflow:hidden; margin-bottom:16px; border:1px solid var(--line); }
+  .bar-fill { height:100%; background:linear-gradient(90deg,#0284c7,#10b981); width:0%; transition:width .4s ease; }
+  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; font-size:13px; margin-bottom:16px; }
+  th,td { padding:8px 10px; text-align:left; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; font-size:11px; text-transform:uppercase; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+</style>
+</head>
+<body>
+  <h1>RoboSched Coordinator <span id="phase" class="pill">connecting...</span></h1>
+  <div id="meta" class="sub">Polling /status every 1.5s...</div>
+  <div class="bar-wrap"><div id="bar" class="bar-fill"></div></div>
+  <div class="grid">
+    <div class="card"><div class="k">Progress</div><div id="prog" class="v">--</div></div>
+    <div class="card"><div class="k">Live Success Rate</div><div id="sr" class="v ok">--</div></div>
+    <div class="card"><div class="k">Elapsed / ETA</div><div id="time" class="v">--</div></div>
+    <div class="card"><div class="k">Rebal / Steals</div><div id="steals" class="v">--</div></div>
+    <div class="card"><div class="k">Speculative / Cancel</div><div id="spec" class="v">--</div></div>
+    <div class="card"><div class="k">SAVI Pruned</div><div id="pruned" class="v">--</div></div>
+  </div>
+  <table>
+    <thead><tr><th>Node</th><th>GPU</th><th>Status</th><th>Active K</th><th>Checkpoint</th><th>Done</th><th>Inflight</th><th>Backlog</th><th>Rate (st/s)</th><th>ERT (s)</th><th>VRAM Free</th><th>Steals</th></tr></thead>
+    <tbody id="nodes"></tbody>
+  </table>
+  <div id="savi-box" style="display:none;">
+    <h2 style="font-size:15px;margin:0 0 8px;">SAVI Anytime-Valid Checkpoint Pruning</h2>
+    <table>
+      <thead><tr><th>Checkpoint</th><th>Status</th><th>Rounds</th><th>Mean Progress</th><th>Confidence Interval</th><th>Saved Items</th></tr></thead>
+      <tbody id="savi-rows"></tbody>
+    </table>
+  </div>
+<script>
+const tok = new URLSearchParams(location.search).get("token");
+const hdrs = tok ? { "Authorization": "Bearer " + tok } : {};
+async function tick() {
+  try {
+    const r = await fetch("/status" + (tok ? "?token=" + encodeURIComponent(tok) : ""), { headers: hdrs });
+    if (!r.ok) return;
+    const s = await r.json();
+    document.getElementById("phase").textContent = s.phase;
+    document.getElementById("meta").textContent =
+      `policy=${s.policy} | pilot=${s.pilot_mode} | start=${s.start_mode} | spec=${s.speculative_mode} | budget=${s.budget_mode}`;
+    const settled = (s.completed_items || 0) + (s.pruned_items || 0);
+    const pct = s.total_items ? Math.min(100, (settled / s.total_items) * 100) : 0;
+    document.getElementById("bar").style.width = pct.toFixed(1) + "%";
+    document.getElementById("prog").textContent = `${s.completed_items}/${s.total_items}`;
+    document.getElementById("sr").textContent = (s.live_success_rate * 100).toFixed(1) + "%";
+    document.getElementById("time").textContent = `${s.elapsed_s}s / ${s.eta_s ?? "--"}s`;
+    document.getElementById("steals").textContent = `${s.mid_run_rebalances} / ${s.rebalance_steals}`;
+    document.getElementById("spec").textContent = `${s.speculative_wins || 0}/${s.speculative_launches} (${s.speculative_cancellations_sent || 0}c)`;
+    document.getElementById("pruned").textContent = `${s.pruned_items}`;
+    const tb = document.getElementById("nodes");
+    tb.innerHTML = "";
+    for (const [nid, n] of Object.entries(s.nodes || {})) {
+      const cls = n.status === "alive" ? "ok" : (n.status === "dead" ? "bad" : "warn");
+      const vram = n.gpu_free_gib != null ? `${n.gpu_free_gib.toFixed(1)} GiB` : "--";
+      tb.innerHTML += `<tr><td><b>${nid}</b></td><td>${n.gpu}</td><td class="${cls}">${n.status}</td>` +
+        `<td>${n.K}/${n.K_max}</td><td>${n.active_checkpoint}</td><td>${n.completed_items}</td>` +
+        `<td>${n.leased}</td><td>${n.backlog}</td><td>${n.est_rate}</td><td>${n.ert_s}</td>` +
+        `<td>${vram}</td><td>+${n.steals_in}/-${n.steals_out}</td></tr>`;
+    }
+    if (s.savi && s.savi.checkpoints) {
+      document.getElementById("savi-box").style.display = "block";
+      const sb = document.getElementById("savi-rows");
+      sb.innerHTML = "";
+      for (const [ck, c] of Object.entries(s.savi.checkpoints)) {
+        const st = c.pruned ? '<span class="bad">PRUNED</span>' : '<span class="ok">ACTIVE</span>';
+        sb.innerHTML += `<tr><td><b>${ck}</b></td><td>${st}</td><td>${c.complete_rounds}</td>` +
+          `<td>${(c.mean * 100).toFixed(1)}%</td><td>[${(c.lcb*100).toFixed(1)}%, ${(c.ucb*100).toFixed(1)}%]</td>` +
+          `<td>${c.pruned_items_saved || 0}</td></tr>`;
+      }
+    }
+  } catch (e) {}
+}
+tick();
+setInterval(tick, 1500);
+</script>
+</body>
+</html>
+"""
+
+
 def make_http_handler(state: CoordinatorState) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1672,13 +1967,15 @@ def make_http_handler(state: CoordinatorState) -> type[BaseHTTPRequestHandler]:
             header = self.headers.get("Authorization", "")
             if header == f"Bearer {state.auth_token}":
                 return True
+            qs = parse_qs(urlsplit(self.path).query)
+            if qs.get("token", [None])[0] == state.auth_token:
+                return True
             self._send_json(401, {"error": "unauthorized"})
             return False
 
-        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
-            body = json.dumps(payload).encode("utf-8")
+        def _send_bytes(self, code: int, body: bytes, content_type: str) -> None:
             self.send_response(code)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             conn_hdr = (self.headers.get("Connection") or "").lower()
             if conn_hdr == "close":
@@ -1689,12 +1986,18 @@ def make_http_handler(state: CoordinatorState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            self._send_bytes(code, json.dumps(payload).encode("utf-8"), "application/json")
+
         def do_GET(self) -> None:
             if not self._check_auth():
                 return
-            if self.path == "/status":
+            route = urlsplit(self.path).path
+            if route in ("/", "/dashboard"):
+                self._send_bytes(200, _LIVE_DASHBOARD_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            elif route == "/status":
                 self._send_json(200, state.status_snapshot())
-            elif self.path == "/health":
+            elif route == "/health":
                 self._send_json(200, {"ok": True, "phase": state.phase})
             else:
                 self._send_json(404, {"error": f"unknown path {self.path}"})

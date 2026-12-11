@@ -33,6 +33,7 @@ jobs:
           robosched report --help
           robosched latex --help
           robosched replay --help
+          robosched slurm --help
 
       - name: Run unit, statistical, IPC, and distributed E2E tests
         run: PYTHONPATH=src:examples python3 -m unittest discover -s tests -v

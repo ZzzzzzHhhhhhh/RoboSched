@@ -53,6 +53,10 @@ class EvalBackend(ABC):
         """Optional hook receiving live `(item_id, step, max_steps)` updates mid-episode."""
         return
 
+    def cancel_item(self, item_id: str) -> bool:
+        """Optional cooperative cancellation hook for redundant speculative copies."""
+        return False
+
     def execute_item(
         self,
         item: WorkItemSpec,

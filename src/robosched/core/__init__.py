@@ -17,7 +17,13 @@ from .planner import (
     select_tail_steal,
     select_unguarded_steal,
 )
-from .savi import CheckpointSAVIController, CheckpointStats, empirical_bernstein_cs
+from .savi import (
+    CheckpointSAVIController,
+    CheckpointStats,
+    empirical_bernstein_cs,
+    pairwise_stratified_betting_evalue,
+    stratified_kl_mixture_cs,
+)
 from .types import NodeState, NodeStatus, WorkItemSpec, WorkOutcome, derive_canonical_seed
 from .wal import AsyncLineLogger, CompletionWAL, audit_speculative_parity, verify_canonical_integrity
 
@@ -36,6 +42,8 @@ __all__ = [
     "audit_speculative_parity",
     "derive_canonical_seed",
     "empirical_bernstein_cs",
+    "pairwise_stratified_betting_evalue",
+    "stratified_kl_mixture_cs",
     "estimate_inflight_remaining_units",
     "estimate_node_ert_s",
     "order_node_backlog",

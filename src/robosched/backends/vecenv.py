@@ -22,8 +22,10 @@ from __future__ import annotations
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
+from robosched.backends.base import EvalBackend
 from robosched.core.types import WorkItemSpec
 
 
@@ -77,6 +79,8 @@ class AutoRefillVecEnvRunner:
         report_complete_fn: Callable[[dict[str, Any]], None],
         progress_fn: Callable[[dict[str, tuple[int, int | None]]], None] | None = None,
         effective_slots_fn: Callable[[], int] | None = None,
+        is_cancelled_fn: Callable[[str], bool] | None = None,
+        has_more_work_fn: Callable[[], bool] | None = None,
     ) -> None:
         self.env = env
         self.act_batch_fn = act_batch_fn
@@ -84,10 +88,13 @@ class AutoRefillVecEnvRunner:
         self.report_complete_fn = report_complete_fn
         self.progress_fn = progress_fn
         self.effective_slots_fn = effective_slots_fn
+        self.is_cancelled_fn = is_cancelled_fn
+        self.has_more_work_fn = has_more_work_fn
 
         self.total_slot_steps_capacity = 0
         self.total_slot_steps_active = 0
         self.completed_episodes = 0
+        self.cancelled_episodes = 0
         self.total_control_steps = 0
 
     def run_until_drained(self) -> dict[str, Any]:
@@ -102,6 +109,15 @@ class AutoRefillVecEnvRunner:
         t_start = time.monotonic()
 
         while True:
+            # 0. Evict any slots cooperatively cancelled by Coordinator (speculative loser).
+            if self.is_cancelled_fn is not None:
+                for slot_idx, item in enumerate(slot_item):
+                    if item is not None and self.is_cancelled_fn(item.item_id):
+                        slot_item[slot_idx] = None
+                        slot_obs[slot_idx] = None
+                        slot_steps[slot_idx] = 0
+                        self.cancelled_episodes += 1
+
             # 1. Refill all idle slots up to elastic target concurrency ceiling!
             cap = num_slots
             if self.effective_slots_fn is not None:
@@ -121,8 +137,11 @@ class AutoRefillVecEnvRunner:
                         slot_obs[idx] = ob
                         slot_steps[idx] = 0
                         slot_t0[idx] = now_t
-                else:
+                elif self.has_more_work_fn is None or not self.has_more_work_fn():
                     no_more_work = True
+
+            if self.has_more_work_fn is not None and not self.has_more_work_fn():
+                no_more_work = True
 
             active_indices = [i for i, it in enumerate(slot_item) if it is not None]
             if not active_indices:
@@ -193,9 +212,109 @@ class AutoRefillVecEnvRunner:
         util = self.total_slot_steps_active / max(1, self.total_slot_steps_capacity)
         return {
             "completed_episodes": self.completed_episodes,
+            "cancelled_episodes": self.cancelled_episodes,
             "total_control_steps": self.total_control_steps,
             "elapsed_s": round(elapsed_total, 4),
             "steps_per_s": round(self.total_control_steps / elapsed_total, 2),
             "slot_utilization": round(util, 4),
             "num_envs": num_slots,
+        }
+
+
+class VecEnvEvalBackend(EvalBackend):
+    """First-class `--backend vecenv` EvalBackend pairing `VectorizedEnvAdapter` + batched policy.
+
+    Supply a Python factory (`--python-backend mod:factory`) returning a `VecEnvEvalBackend`.
+    Each NodeAgent runs `AutoRefillVecEnvRunner` natively connected to Coordinator `/pull`,
+    `/complete`, live per-slot progress heartbeats, `--elastic-gpu`, and active cancellation.
+    """
+
+    name = "vecenv"
+
+    def __init__(
+        self,
+        *,
+        items: list[WorkItemSpec],
+        env_factory: Callable[[str, int, Path], VectorizedEnvAdapter],
+        policy_factory: Callable[[str, int], Callable[[list[Any], list[WorkItemSpec]], list[Any]]],
+        switch_ckpt_fn: Callable[[str, str | None], float] | None = None,
+        aggregate_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
+        benchmark: str = "vecenv",
+        suite: str = "default",
+    ) -> None:
+        self._items = list(items)
+        self._env_factory = env_factory
+        self._policy_factory = policy_factory
+        self._switch_ckpt_fn = switch_ckpt_fn
+        self._aggregate_fn = aggregate_fn
+        self.benchmark = benchmark
+        self.suite = suite
+        self._env: VectorizedEnvAdapter | None = None
+        self._act_batch_fn: Callable[[list[Any], list[WorkItemSpec]], list[Any]] | None = None
+
+    def list_items(self) -> list[WorkItemSpec]:
+        return list(self._items)
+
+    def setup_node(
+        self,
+        *,
+        gpu_device: str,
+        concurrency: int,
+        scratch_dir: Path,
+    ) -> None:
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        self._env = self._env_factory(gpu_device, concurrency, scratch_dir)
+        self._act_batch_fn = self._policy_factory(gpu_device, concurrency)
+
+    def switch_checkpoint(self, checkpoint_id: str, checkpoint_path: str | None = None) -> float:
+        if self._switch_ckpt_fn is not None:
+            return float(self._switch_ckpt_fn(checkpoint_id, checkpoint_path))
+        return 0.0
+
+    def teardown_node(self) -> None:
+        if self._env is not None:
+            try:
+                self._env.close()
+            except Exception:
+                pass
+            self._env = None
+        self._act_batch_fn = None
+
+    def create_runner(
+        self,
+        *,
+        pull_items_fn: Callable[[int], list[WorkItemSpec]],
+        report_complete_fn: Callable[[dict[str, Any]], None],
+        progress_fn: Callable[[dict[str, tuple[int, int | None]]], None] | None = None,
+        effective_slots_fn: Callable[[], int] | None = None,
+        is_cancelled_fn: Callable[[str], bool] | None = None,
+        has_more_work_fn: Callable[[], bool] | None = None,
+    ) -> AutoRefillVecEnvRunner:
+        if self._env is None or self._act_batch_fn is None:
+            raise RuntimeError("VecEnvEvalBackend.setup_node() must be called before create_runner()")
+        return AutoRefillVecEnvRunner(
+            env=self._env,
+            act_batch_fn=self._act_batch_fn,
+            pull_items_fn=pull_items_fn,
+            report_complete_fn=report_complete_fn,
+            progress_fn=progress_fn,
+            effective_slots_fn=effective_slots_fn,
+            is_cancelled_fn=is_cancelled_fn,
+            has_more_work_fn=has_more_work_fn,
+        )
+
+    def aggregate(self, completed_results: list[dict[str, Any]]) -> dict[str, Any]:
+        if self._aggregate_fn is not None:
+            return self._aggregate_fn(completed_results)
+        all_recs = [r for wr in completed_results for r in (wr.get("records") or [])]
+        total = len(all_recs)
+        succ = sum(1 for r in all_recs if r.get("success"))
+        steps = sum(int(r.get("steps", 0)) for r in all_recs)
+        return {
+            "benchmark": self.benchmark,
+            "suite": self.suite,
+            "total_records": total,
+            "successes": succ,
+            "success_rate": round(succ / max(1, total), 6),
+            "total_steps": steps,
         }

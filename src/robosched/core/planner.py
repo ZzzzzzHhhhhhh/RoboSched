@@ -223,14 +223,15 @@ def order_node_backlog(
     *,
     active_checkpoint: str | None = None,
     interleave_checkpoints: bool = False,
+    savi_switch_stride: int = 4,
 ) -> list[str]:
     """Order a node's local backlog keeping active checkpoint & same-task blocks contiguous,
     prioritizing high-mean + high-variance (bimodal timeout) tasks first.
 
     When `interleave_checkpoints=True` (used by `--budget-mode adaptive-savi` multi-checkpoint
-    sweeps), emits balanced task-stratified rounds interleaved across all active checkpoints
-    so SAVI collects comparable rounds early and prunes weak checkpoints promptly rather than
-    exhausting slow/weak checkpoints first under pure LPT.
+    sweeps), emits task-stratified rounds in contiguous `savi_switch_stride`-round bursts per
+    checkpoint before switching checkpoints, so SAVI collects comparable rounds early WITHOUT
+    thrashing 3B+ VLA weight reloads every single round.
     """
     ck_buckets: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     for iid in item_ids:
@@ -244,7 +245,7 @@ def order_node_backlog(
         key=lambda ck: (0 if (active_checkpoint is not None and ck == active_checkpoint) else 1, ck),
     )
     if interleave_checkpoints and ck_order:
-        # Pre-sort task order per checkpoint by Risk-LPT priority.
+        stride = max(1, int(savi_switch_stride))
         per_ck_tasks: dict[str, list[tuple[str, list[str]]]] = {}
         for ck in ck_order:
             g_buckets = ck_buckets[ck]
@@ -255,15 +256,23 @@ def order_node_backlog(
                     key=lambda g: (-estimator.task_priority_score(g, checkpoint_id=ck), g),
                 )
             ]
-        # Emit balanced task-stratified rounds across active checkpoints so SAVI
-        # never starves the last task group until 75%+ of episodes are already spent.
+        # Emit stride-batched task-stratified rounds per checkpoint:
+        # When a node owns only 1 checkpoint (N >= M partitioned SAVI), this emits pure
+        # task-stratified rounds with ZERO checkpoint switches. When a node owns multiple
+        # checkpoints (N < M), batching `stride` complete rounds amortizes weight reloads
+        # by `stride`x while still advancing all checkpoints' SAVI confidence sequences early.
         while True:
             progressed = False
             for ck in ck_order:
-                for _g, q in per_ck_tasks[ck]:
-                    if q:
-                        ordered.append(q.pop(0))
-                        progressed = True
+                for _ in range(stride):
+                    round_hit = False
+                    for _g, q in per_ck_tasks[ck]:
+                        if q:
+                            ordered.append(q.pop(0))
+                            round_hit = True
+                            progressed = True
+                    if not round_hit:
+                        break
             if not progressed:
                 break
         return ordered
@@ -276,6 +285,205 @@ def order_node_backlog(
         ):
             ordered.extend(g_buckets[g])
     return ordered
+
+
+def plan_savi_partitioned(
+    item_ids: list[str],
+    items_by_id: dict[str, dict[str, Any]],
+    nodes: dict[str, NodeState],
+    estimator: CostEstimator,
+    *,
+    now_ts: float | None = None,
+    locality_tie_margin: float = 0.02,
+    block_size: int = 2,
+    savi_switch_stride: int = 4,
+) -> dict[str, list[str]]:
+    """Checkpoint-Partitioned + Stride-Batched SAVI planner.
+
+    Solves the weight-reload thrashing trap of naive per-round checkpoint interleaving:
+    - Case A (N >= M, e.g., 8 GPUs & 4 checkpoints): partitions alive GPUs across the M
+      active checkpoints (respecting each node's current `active_checkpoint` to incur ZERO
+      spurious reloads) proportionally to remaining work, and schedules stratified task
+      rounds inside each checkpoint's dedicated GPU subset. When SAVI prunes a checkpoint,
+      freed GPUs are reallocated once to surviving checkpoints.
+    - Case B (N < M, e.g., 4 GPUs & 6 checkpoints): maps checkpoints evenly onto GPUs
+      (preserving active checkpoints) so each GPU handles only ceil(M/N) checkpoints, and
+      batches `savi_switch_stride` complete task-stratified rounds per checkpoint switch.
+    """
+    alive_ids = sorted(nid for nid, n in nodes.items() if n.is_schedulable())
+    assignment: dict[str, list[str]] = {nid: [] for nid in alive_ids}
+    if not alive_ids or not item_ids:
+        return assignment
+
+    by_ck: dict[str, list[str]] = defaultdict(list)
+    for iid in item_ids:
+        ck = str(items_by_id[iid].get("checkpoint_id", "default"))
+        by_ck[ck].append(iid)
+
+    active_cks = sorted(by_ck.keys())
+    if len(active_cks) <= 1:
+        plan = plan_cost_aware_lpt(
+            item_ids,
+            items_by_id,
+            nodes,
+            estimator,
+            now_ts=now_ts,
+            locality_tie_margin=locality_tie_margin,
+            block_size=block_size,
+            interleave_checkpoints=True,
+        )
+        for nid in alive_ids:
+            plan[nid] = order_node_backlog(
+                plan[nid],
+                items_by_id,
+                estimator,
+                active_checkpoint=nodes[nid].active_checkpoint,
+                interleave_checkpoints=True,
+                savi_switch_stride=savi_switch_stride,
+            )
+        return plan
+
+    ck_work = {
+        ck: sum(estimator.item_cost_units(items_by_id[iid]) for iid in by_ck[ck])
+        for ck in active_cks
+    }
+
+    if len(alive_ids) >= len(active_cks):
+        # Case A: Dedicate disjoint GPU subsets to each active checkpoint (zero mid-run reloads!).
+        ck_nodes: dict[str, list[str]] = {ck: [] for ck in active_cks}
+        unassigned: list[str] = []
+
+        # Step 1: Honor nodes already loaded with an active checkpoint (sticky affinity).
+        for nid in alive_ids:
+            cur_ck = nodes[nid].active_checkpoint
+            if cur_ck in ck_nodes:
+                ck_nodes[cur_ck].append(nid)
+            else:
+                unassigned.append(nid)
+
+        # Step 2: Guarantee at least 1 GPU for every active checkpoint.
+        empty_cks = [ck for ck in active_cks if not ck_nodes[ck]]
+        for ck in empty_cks:
+            if unassigned:
+                # Pick fastest unassigned node.
+                pick = max(unassigned, key=lambda nid: (nodes[nid].est_pool_rate, nid))
+                unassigned.remove(pick)
+                ck_nodes[ck].append(pick)
+            else:
+                # Borrow one node from the checkpoint with the most GPUs (>1).
+                donor_ck = max(
+                    [c for c in active_cks if len(ck_nodes[c]) > 1],
+                    key=lambda c: (len(ck_nodes[c]), -ck_work[c], c),
+                )
+                pick = min(ck_nodes[donor_ck], key=lambda nid: (nodes[nid].est_pool_rate, nid))
+                ck_nodes[donor_ck].remove(pick)
+                ck_nodes[ck].append(pick)
+
+        # Step 3: Assign remaining unassigned GPUs to the checkpoint with highest work/rate ratio.
+        for nid in sorted(unassigned, key=lambda x: (-nodes[x].est_pool_rate, x)):
+            target_ck = max(
+                active_cks,
+                key=lambda ck: (
+                    ck_work[ck] / max(0.5, sum(nodes[x].est_pool_rate for x in ck_nodes[ck])),
+                    ck,
+                ),
+            )
+            ck_nodes[target_ck].append(nid)
+
+        # Step 4: If a checkpoint ended up with excess sticky GPUs vs another heavily loaded ck,
+        # only rebalance extra GPUs if doing so yields a large (>1.6x) completion-time improvement
+        # that outweighs a single checkpoint reload.
+        while True:
+            est_times = {
+                ck: ck_work[ck] / max(0.5, sum(nodes[x].est_pool_rate for x in ck_nodes[ck]))
+                for ck in active_cks
+            }
+            hi_ck = max(active_cks, key=lambda c: est_times[c])
+            lo_cands = [c for c in active_cks if c != hi_ck and len(ck_nodes[c]) > 1]
+            if not lo_cands:
+                break
+            lo_ck = min(lo_cands, key=lambda c: est_times[c])
+            if est_times[hi_ck] <= 1.65 * est_times[lo_ck] + estimator.est_checkpoint_switch_s:
+                break
+            move_nid = min(ck_nodes[lo_ck], key=lambda x: (nodes[x].est_pool_rate, x))
+            new_lo = ck_work[lo_ck] / max(
+                0.5, sum(nodes[x].est_pool_rate for x in ck_nodes[lo_ck] if x != move_nid)
+            )
+            new_hi = ck_work[hi_ck] / max(
+                0.5, sum(nodes[x].est_pool_rate for x in ck_nodes[hi_ck]) + nodes[move_nid].est_pool_rate
+            )
+            if max(new_lo, new_hi) + estimator.est_checkpoint_switch_s < est_times[hi_ck]:
+                ck_nodes[lo_ck].remove(move_nid)
+                ck_nodes[hi_ck].append(move_nid)
+            else:
+                break
+
+        # Step 5: Inside each checkpoint's dedicated GPU subset, plan stratified rounds cleanly!
+        for ck in active_cks:
+            sub_nodes = {nid: nodes[nid] for nid in ck_nodes[ck]}
+            sub_plan = plan_cost_aware_lpt(
+                by_ck[ck],
+                items_by_id,
+                sub_nodes,
+                estimator,
+                now_ts=now_ts,
+                locality_tie_margin=locality_tie_margin,
+                block_size=1,
+                interleave_checkpoints=True,
+            )
+            for nid, iids in sub_plan.items():
+                assignment[nid].extend(iids)
+
+        for nid in alive_ids:
+            assignment[nid] = order_node_backlog(
+                assignment[nid],
+                items_by_id,
+                estimator,
+                active_checkpoint=nodes[nid].active_checkpoint,
+                interleave_checkpoints=True,
+                savi_switch_stride=savi_switch_stride,
+            )
+        return assignment
+
+    # Case B (N < M): Partition checkpoints onto GPUs to minimize distinct checkpoints per GPU,
+    # and run stride-batched stratified rounds per checkpoint.
+    node_work: dict[str, float] = {}
+    node_cks: dict[str, list[str]] = {nid: [] for nid in alive_ids}
+    for nid in alive_ids:
+        n = nodes[nid]
+        rem_in = (
+            sum(estimate_inflight_remaining_units(n, items_by_id, estimator, now_ts))
+            if (now_ts is not None and n.leased_items)
+            else 0.0
+        )
+        node_work[nid] = rem_in
+
+    # Assign checkpoints heaviest-first, strongly preferring nodes already holding that checkpoint.
+    for ck in sorted(active_cks, key=lambda c: (-ck_work[c], c)):
+        c_work = ck_work[ck]
+        chosen = min(
+            alive_ids,
+            key=lambda nid: (
+                (node_work[nid] + c_work) / max(0.5, nodes[nid].est_pool_rate)
+                + (0.0 if nodes[nid].active_checkpoint == ck else estimator.est_checkpoint_switch_s),
+                len(node_cks[nid]),
+                nid,
+            ),
+        )
+        node_cks[chosen].append(ck)
+        node_work[chosen] += c_work
+        assignment[chosen].extend(by_ck[ck])
+
+    for nid in alive_ids:
+        assignment[nid] = order_node_backlog(
+            assignment[nid],
+            items_by_id,
+            estimator,
+            active_checkpoint=nodes[nid].active_checkpoint,
+            interleave_checkpoints=True,
+            savi_switch_stride=savi_switch_stride,
+        )
+    return assignment
 
 
 def plan_cost_aware_lpt(
@@ -400,8 +608,10 @@ def rebalance_mid_run_blocks(
     eff_min_gap = min(min_gap_s, 0.8 * mean_ep) if mean_ep > 0.0 else min_gap_s
     eff_sw = estimator.effective_switch_overhead_s()
     moves: list[dict[str, Any]] = []
-
-    for _ in range(max_moves):
+    # Under severe mid-run drift or elastic VRAM throttling (donor ERT >= 1.8x receiver),
+    # allow burst migration (up to 10 block moves in one pass) instead of trickling across intervals.
+    move_budget = max(1, int(max_moves))
+    for _ in range(max(move_budget, 10)):
         erts = {
             nid: estimate_node_ert_s(nodes[nid], items_by_id, estimator, now_ts)
             for nid in alive_ids
@@ -416,6 +626,9 @@ def rebalance_mid_run_blocks(
 
         donor_ert = erts[donor_id]
         recv_ert = erts[recv_id]
+        severe_skew = recv_ert > 0.0 and (donor_ert / recv_ert) >= 1.8
+        if len(moves) >= move_budget and not severe_skew:
+            break
         if donor_ert - recv_ert < eff_min_gap:
             break
         if recv_ert > 0.0 and (donor_ert / recv_ert) < imbalance_ratio:
@@ -442,6 +655,10 @@ def rebalance_mid_run_blocks(
             recv_groups.add(recv.last_group_id)
 
         for (ck, g), tail_ids in group_tails.items():
+            # Under checkpoint-partitioned SAVI, avoid mid-run cross-checkpoint moves that would
+            # force a 3B+ VLA weight reload on the receiver while it still has work on its own ckpt.
+            if interleave_checkpoints and ck != recv.active_checkpoint and recv.assigned_backlog:
+                continue
             ck_sw = 0.0 if ck == recv.active_checkpoint else estimator.est_checkpoint_switch_s
             for bsz in range(len(tail_ids), 0, -1):
                 blk = tail_ids[:bsz]

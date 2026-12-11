@@ -33,12 +33,21 @@ from pathlib import Path
 from typing import Any, Callable
 
 from robosched.backends.base import EvalBackend
-from robosched.backends.command import build_task_episode_items, load_items_jsonl, parse_task_list
+from robosched.backends.command import (
+    build_task_episode_items,
+    format_shell_cmd,
+    load_items_jsonl,
+    parse_task_list,
+)
 from robosched.core.types import WorkItemSpec
 
 
+def _safe_cancel_filename(item_id: str) -> str:
+    return "".join(c if (c.isalnum() or c in "-_.") else "_" for c in item_id) + ".cancel"
+
+
 class _PersistentWorkerSlot:
-    """Manages one long-lived worker subprocess bound to a GPU slot."""
+    """Manages one long-lived worker subprocess bound to a GPU slot with crash auto-respawn."""
 
     def __init__(
         self,
@@ -50,25 +59,34 @@ class _PersistentWorkerSlot:
         cwd: Path | None,
         timeout_s: float | None,
         set_cuda_visible_devices: bool,
+        max_restarts: int = 2,
     ) -> None:
         self.worker_id = int(worker_id)
         self.cmd_template = cmd_template
         self.gpu_device = str(gpu_device)
         self.scratch_dir = Path(scratch_dir)
+        self.cancel_dir = self.scratch_dir / ".cancel"
         self.cwd = cwd
         self.timeout_s = timeout_s
         self.set_cuda_visible_devices = set_cuda_visible_devices
+        self.max_restarts = max(0, int(max_restarts))
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._active_checkpoint: str | None = None
+        self._active_checkpoint_path: str | None = None
+        self.restarts = 0
 
     def start(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
             return
-        cmd = self.cmd_template.format(
-            gpu=self.gpu_device,
-            worker_id=self.worker_id,
-            scratch=str(self.scratch_dir),
+        self.cancel_dir.mkdir(parents=True, exist_ok=True)
+        cmd = format_shell_cmd(
+            self.cmd_template,
+            {
+                "gpu": self.gpu_device,
+                "worker_id": self.worker_id,
+                "scratch": str(self.scratch_dir),
+            },
         )
         env = os.environ.copy()
         if self.set_cuda_visible_devices and self.gpu_device.lower() not in ("", "cpu", "none"):
@@ -76,6 +94,7 @@ class _PersistentWorkerSlot:
         env["ROBOSCHED_GPU"] = self.gpu_device
         env["ROBOSCHED_WORKER_ID"] = str(self.worker_id)
         env["ROBOSCHED_SCRATCH_DIR"] = str(self.scratch_dir)
+        env["ROBOSCHED_CANCEL_DIR"] = str(self.cancel_dir)
         self._proc = subprocess.Popen(
             cmd,
             shell=True,
@@ -136,9 +155,86 @@ class _PersistentWorkerSlot:
                 msg = self._read_json_line()
                 if msg.get("type") in ("switch_ack", "ack", "ok"):
                     self._active_checkpoint = checkpoint_id
+                    self._active_checkpoint_path = checkpoint_path
                     return float(msg.get("reload_s", time.monotonic() - t0))
                 if msg.get("type") == "error":
                     raise RuntimeError(f"Worker switch_checkpoint error: {msg.get('error')}")
+
+    def _run_item_once(
+        self,
+        item: WorkItemSpec,
+        *,
+        checkpoint_path: str | None = None,
+        progress_cb: Callable[[str, int, int | None], None] | None = None,
+    ) -> dict[str, Any]:
+        self.start()
+        t0 = time.monotonic()
+        self._send(
+            {
+                "cmd": "run",
+                "item_id": item.item_id,
+                "group_id": item.group_id,
+                "ordinal": item.ordinal,
+                "checkpoint_id": item.checkpoint_id,
+                "checkpoint": checkpoint_path,
+                "suite_id": item.suite_id,
+                "policy_seed": item.effective_policy_seed(),
+                "deterministic": item.deterministic,
+                "max_steps": item.max_steps,
+                "payload": dict(item.payload),
+            }
+        )
+        while True:
+            if self.timeout_s is not None and (time.monotonic() - t0) > self.timeout_s:
+                self.stop(force=True)
+                raise RuntimeError(
+                    f"Persistent worker {self.worker_id} timed out after {self.timeout_s}s "
+                    f"on item {item.item_id}"
+                )
+            msg = self._read_json_line()
+            mtype = msg.get("type", "result")
+            if mtype == "progress":
+                if progress_cb is not None:
+                    step = int(msg.get("step", 0))
+                    raw_max = msg.get("max_steps", item.max_steps)
+                    max_s = int(raw_max) if raw_max is not None else None
+                    progress_cb(item.item_id, step, max_s)
+                continue
+            if mtype == "error":
+                raise RuntimeError(
+                    f"Persistent worker {self.worker_id} error on {item.item_id}: {msg.get('error')}"
+                )
+            # Terminal result!
+            elapsed = time.monotonic() - t0
+            if "records" in msg and isinstance(msg["records"], list):
+                return {
+                    "item_id": item.item_id,
+                    "group_id": item.group_id,
+                    "checkpoint_id": item.checkpoint_id,
+                    "worker_id": self.worker_id,
+                    "records": msg["records"],
+                }
+            rec: dict[str, Any] = {
+                "record_id": str(msg.get("record_id") or f"{item.item_id}-r0"),
+                "group_id": item.group_id,
+                "success": bool(msg.get("success", False)),
+                "steps": max(1, int(msg.get("steps", 1))),
+                "elapsed_s": float(msg.get("elapsed_s", elapsed)),
+                "metrics": dict(msg.get("metrics") or {}),
+            }
+            if msg.get("progress") is not None:
+                rec["progress"] = float(msg["progress"])
+            if msg.get("max_steps") is not None or item.max_steps is not None:
+                rec["max_steps"] = int(msg.get("max_steps") or item.max_steps or 0)
+            if msg.get("cancelled"):
+                rec["cancelled"] = True
+            return {
+                "item_id": item.item_id,
+                "group_id": item.group_id,
+                "checkpoint_id": item.checkpoint_id,
+                "worker_id": self.worker_id,
+                "records": [rec],
+            }
 
     def run_item(
         self,
@@ -148,72 +244,40 @@ class _PersistentWorkerSlot:
         progress_cb: Callable[[str, int, int | None], None] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
-            self.start()
-            t0 = time.monotonic()
-            self._send(
-                {
-                    "cmd": "run",
-                    "item_id": item.item_id,
-                    "group_id": item.group_id,
-                    "ordinal": item.ordinal,
-                    "checkpoint_id": item.checkpoint_id,
-                    "checkpoint": checkpoint_path,
-                    "suite_id": item.suite_id,
-                    "policy_seed": item.effective_policy_seed(),
-                    "deterministic": item.deterministic,
-                    "max_steps": item.max_steps,
-                    "payload": dict(item.payload),
-                }
-            )
+            attempts = 0
             while True:
-                if self.timeout_s is not None and (time.monotonic() - t0) > self.timeout_s:
+                try:
+                    return self._run_item_once(
+                        item,
+                        checkpoint_path=checkpoint_path,
+                        progress_cb=progress_cb,
+                    )
+                except (RuntimeError, BrokenPipeError, OSError) as exc:
+                    crashed = self._proc is None or self._proc.poll() is not None
+                    if not crashed or attempts >= self.max_restarts:
+                        raise
+                    attempts += 1
+                    self.restarts += 1
                     self.stop(force=True)
-                    raise RuntimeError(
-                        f"Persistent worker {self.worker_id} timed out after {self.timeout_s}s "
-                        f"on item {item.item_id}"
-                    )
-                msg = self._read_json_line()
-                mtype = msg.get("type", "result")
-                if mtype == "progress":
-                    if progress_cb is not None:
-                        step = int(msg.get("step", 0))
-                        raw_max = msg.get("max_steps", item.max_steps)
-                        max_s = int(raw_max) if raw_max is not None else None
-                        progress_cb(item.item_id, step, max_s)
-                    continue
-                if mtype == "error":
-                    raise RuntimeError(
-                        f"Persistent worker {self.worker_id} error on {item.item_id}: {msg.get('error')}"
-                    )
-                # Terminal result!
-                elapsed = time.monotonic() - t0
-                if "records" in msg and isinstance(msg["records"], list):
-                    return {
-                        "item_id": item.item_id,
-                        "group_id": item.group_id,
-                        "checkpoint_id": item.checkpoint_id,
-                        "worker_id": self.worker_id,
-                        "records": msg["records"],
-                    }
-                rec: dict[str, Any] = {
-                    "record_id": str(msg.get("record_id") or f"{item.item_id}-r0"),
-                    "group_id": item.group_id,
-                    "success": bool(msg.get("success", False)),
-                    "steps": max(1, int(msg.get("steps", 1))),
-                    "elapsed_s": float(msg.get("elapsed_s", elapsed)),
-                    "metrics": dict(msg.get("metrics") or {}),
-                }
-                if msg.get("progress") is not None:
-                    rec["progress"] = float(msg["progress"])
-                if msg.get("max_steps") is not None or item.max_steps is not None:
-                    rec["max_steps"] = int(msg.get("max_steps") or item.max_steps or 0)
-                return {
-                    "item_id": item.item_id,
-                    "group_id": item.group_id,
-                    "checkpoint_id": item.checkpoint_id,
-                    "worker_id": self.worker_id,
-                    "records": [rec],
-                }
+                    self.start()
+                    if self._active_checkpoint is not None:
+                        prev_ck = self._active_checkpoint
+                        prev_path = self._active_checkpoint_path
+                        self._active_checkpoint = None
+                        self._send(
+                            {
+                                "cmd": "switch_checkpoint",
+                                "checkpoint_id": prev_ck,
+                                "checkpoint": prev_path,
+                            }
+                        )
+                        while True:
+                            ack = self._read_json_line()
+                            if ack.get("type") in ("switch_ack", "ack", "ok"):
+                                self._active_checkpoint = prev_ck
+                                break
+                            if ack.get("type") == "error":
+                                raise exc
 
     def stop(self, *, force: bool = False) -> None:
         proc = self._proc
@@ -273,6 +337,7 @@ class PersistentCommandBackend(EvalBackend):
         self._slots: dict[int, _PersistentWorkerSlot] = {}
         self._checkpoint_paths: dict[str, str] = {}
         self._progress_cb: Callable[[str, int, int | None], None] | None = None
+        self._cancel_dir: Path | None = None
 
     @classmethod
     def from_args(
@@ -319,6 +384,8 @@ class PersistentCommandBackend(EvalBackend):
         scratch_dir: Path,
     ) -> None:
         scratch_dir.mkdir(parents=True, exist_ok=True)
+        self._cancel_dir = scratch_dir / ".cancel"
+        self._cancel_dir.mkdir(parents=True, exist_ok=True)
         for wid in range(concurrency):
             slot = _PersistentWorkerSlot(
                 worker_id=wid,
@@ -331,6 +398,17 @@ class PersistentCommandBackend(EvalBackend):
             )
             slot.start()
             self._slots[wid] = slot
+
+    def cancel_item(self, item_id: str) -> bool:
+        """Signal cooperative cancellation to persistent workers via lock-free flag file."""
+        if self._cancel_dir is None:
+            return False
+        try:
+            self._cancel_dir.mkdir(parents=True, exist_ok=True)
+            (self._cancel_dir / _safe_cancel_filename(item_id)).write_text("1", encoding="utf-8")
+            return True
+        except OSError:
+            return False
 
     def switch_checkpoint(self, checkpoint_id: str, checkpoint_path: str | None = None) -> float:
         if checkpoint_path is not None:

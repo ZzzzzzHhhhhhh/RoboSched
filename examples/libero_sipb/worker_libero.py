@@ -1,0 +1,460 @@
+"""RoboSched persistent-cmd LIBERO-Goal worker talking to GrootSIPB SHM server."""
+
+from __future__ import annotations
+
+import functools
+import hashlib
+import os
+import struct
+import time
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any
+
+os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("LP_NUM_THREADS", "2")
+
+if os.environ.get("MUJOCO_GL", "egl") == "egl" and "ROBOSCHED_GPU" in os.environ:
+    os.environ["MUJOCO_EGL_DEVICE_ID"] = os.environ["ROBOSCHED_GPU"]
+
+
+import numpy as np
+from libero.libero import benchmark, get_libero_path
+from libero.libero.envs import OffScreenRenderEnv
+
+from robosched.backends.libero_boot import (
+    _snapshot_writable_model_arrays,
+    install_model_template,
+)
+from robosched.serving.microbatch import MicroBatchPolicyClient
+from robosched.worker import EpisodeContext, run_worker_loop
+
+
+def _quat_xyzw_to_axisangle(quat: np.ndarray) -> np.ndarray:
+    q = np.asarray(quat, dtype=np.float64).ravel()
+    w = float(np.clip(q[3], -1.0, 1.0))
+    den = float(np.sqrt(max(0.0, 1.0 - w * w)))
+    if den < 1e-8:
+        return np.zeros(3, dtype=np.float32)
+    return ((q[:3] * 2.0 * np.arccos(w)) / den).astype(np.float32)
+
+
+class _CameraGate:
+    """Skip offscreen camera rendering on non-replan physics substeps (0-pixel diff).
+
+    Re-attaches after `env.reset()` because robosuite recreates `_observables` on hard resets.
+    Preserves exact IEEE-754 `_time_since_last_sample` timing and `__modality__` via `functools.wraps`.
+    """
+
+    def __init__(self, image_size: int) -> None:
+        self.enabled = True
+        self._dummy = np.zeros((image_size, image_size, 3), dtype=np.uint8)
+        self._wrapped_ids: set[int] = set()
+
+    def attach(self, inner_env: Any) -> None:
+        obs_map = getattr(inner_env, "_observables", {})
+        for cam_key in ("agentview_image", "robot0_eye_in_hand_image"):
+            ob = obs_map.get(cam_key)
+            if ob is None or not hasattr(ob, "_sensor"):
+                continue
+            oid = id(ob)
+            if oid in self._wrapped_ids and getattr(
+                ob._sensor, "_robosched_gated", False
+            ):
+                continue
+            orig_sensor = ob._sensor
+
+            def _make_wrapped(fn):
+                @functools.wraps(fn)
+                def _wrapped(obs_cache):
+                    if not self.enabled:
+                        return self._dummy
+                    return fn(obs_cache)
+
+                _wrapped._robosched_gated = True  # type: ignore[attr-defined]
+                return _wrapped
+
+            ob._sensor = _make_wrapped(orig_sensor)
+            self._wrapped_ids.add(oid)
+
+
+class _TaskSlot:
+    def __init__(
+        self,
+        task_id: int,
+        env: Any,
+        init_states: Any,
+        lang: str,
+        clean_soft_reset: bool,
+        chunk_camera: bool,
+        image_size: int,
+    ) -> None:
+        self.task_id = task_id
+        self.env = env
+        self.init_states = init_states
+        self.lang = lang
+        self.clean_soft_reset = clean_soft_reset
+        self.gate = _CameraGate(image_size) if chunk_camera else None
+        self.model_snap: dict[str, Any] | None = None
+        self.init_gripper: np.ndarray | None = None
+
+        if clean_soft_reset:
+            env.seed(0)
+            env.reset()
+            inner = env.env
+            self.model_snap = _snapshot_writable_model_arrays(inner.sim.model._model)
+            self.init_gripper = inner.robots[0].gripper.current_action.copy()
+            inner.hard_reset = False
+            if self.gate is not None:
+                self.gate.attach(inner)
+
+    def reset_for_episode(self, ep_idx: int) -> dict[str, Any]:
+        if self.gate is not None:
+            # No policy consumes reset frames when the settling phase
+            # produces the first observation. Never skip an actual query.
+            self.gate.enabled = _STATE["settle_steps"] == 0 or _STATE["reset_frames"]
+        if self.clean_soft_reset:
+            inner = self.env.env
+            model = inner.sim.model._model
+            assert self.model_snap is not None and self.init_gripper is not None
+            for k, orig in self.model_snap.items():
+                cur = getattr(model, k, None)
+                if not isinstance(cur, np.ndarray) or not cur.flags.writeable:
+                    raise RuntimeError(f"Cannot restore {k} on reset")
+                if not np.array_equal(cur, orig):
+                    np.copyto(cur, orig)
+            inner.robots[0].gripper.current_action = self.init_gripper.copy()
+            inner.sim.data.qacc_warmstart[:] = 0.0
+            inner.sim.data.ctrl[:] = 0.0
+            inner.hard_reset = False
+        self.env.seed(ep_idx)
+        self.env.reset()
+        obs = self.env.set_init_state(self.init_states[ep_idx])
+        if self.gate is not None:
+            self.gate.attach(self.env.env)
+        return obs
+
+    def close(self) -> None:
+        self.env.close()
+
+
+_STATE: dict[str, Any] = {}
+
+
+def _setup() -> None:
+    suite_name = os.environ.get("EXP_SUITE", "libero_goal")
+    sock_dir = Path(os.environ["EXP_SOCK_DIR"])
+    gpu_id = os.environ.get("ROBOSCHED_GPU", "0")
+    replicas = int(os.environ.get("EXP_REPLICAS", "1"))
+    lane = int(os.environ["ROBOSCHED_WORKER_ID"]) % replicas
+    sock_path = sock_dir / f"groot_gpu{gpu_id}_r{lane}.sock"
+    if suite_name != "libero_goal":
+        raise ValueError("This adapter is restricted to LIBERO-Goal")
+    if os.environ.get("ROBOSCHED_LIBERO_MJCF_CACHE") == "1":
+        _STATE["mjcf"] = install_model_template()
+    suite_obj = benchmark.get_benchmark_dict()[suite_name]()
+    bddl_root = Path(get_libero_path("bddl_files"))
+    name_to_tid = {suite_obj.get_task(i).name: i for i in range(suite_obj.n_tasks)}
+    init_states_cache = {
+        i: suite_obj.get_task_init_states(i) for i in range(suite_obj.n_tasks)
+    }
+
+    clean_soft_reset = os.environ.get("EXP_CLEAN_SOFT_RESET", "1") == "1"
+    chunk_camera = os.environ.get("EXP_CHUNK_CAMERA", "1") == "1"
+    cache_size = int(
+        os.environ.get("EXP_ENV_CACHE_SIZE", "10" if clean_soft_reset else "1")
+    )
+    image_size = int(os.environ.get("EXP_IMAGE_SIZE", "224"))
+    replan_steps = int(os.environ.get("EXP_REPLAN_STEPS", "8"))
+    max_steps = int(os.environ.get("EXP_MAX_STEPS", "300"))
+    settle_steps = int(os.environ.get("EXP_SETTLE_STEPS", "10"))
+
+    _STATE.update(
+        suite_name=suite_name,
+        suite_obj=suite_obj,
+        bddl_root=bddl_root,
+        name_to_tid=name_to_tid,
+        init_states_cache=init_states_cache,
+        client=None,
+        socket_path=sock_path,
+        clean_soft_reset=clean_soft_reset,
+        chunk_camera=chunk_camera,
+        cache_size=max(1, cache_size),
+        image_size=image_size,
+        replan_steps=replan_steps,
+        max_steps=max_steps,
+        settle_steps=settle_steps,
+        reset_frames=os.environ.get("EXP_RESET_FRAMES") == "1",
+        env_lru=OrderedDict(),
+        active_ckpt_path=None,
+    )
+
+
+def _teardown() -> None:
+    lru = _STATE.get("env_lru")
+    if lru:
+        for slot in lru.values():
+            slot.close()
+        lru.clear()
+    client = _STATE.get("client")
+    if client is not None:
+        client.close()
+
+
+def _connect() -> MicroBatchPolicyClient:
+    client = _STATE["client"]
+    if client is None:
+        deadline = time.monotonic() + 180.0
+        path = _STATE["socket_path"]
+        while True:
+            try:
+                client = MicroBatchPolicyClient(path, timeout_s=180.0)
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                if (path.parent / "failed").exists():
+                    raise RuntimeError("Policy server exited during startup")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Policy socket not ready: {path}") from None
+                time.sleep(0.025)
+        _STATE["client"] = client
+    return client
+
+
+def _load_ckpt(checkpoint_id: str, checkpoint_path: str | None) -> None:
+    if not checkpoint_path:
+        return
+    if checkpoint_path == _STATE.get("active_ckpt_path"):
+        return
+    if _STATE["client"] is None:
+        # Imports, scene construction and settling can overlap the first
+        # model load. Only this adapter's *initial* path may be deferred.
+        if checkpoint_path == os.environ.get("EXP_INITIAL_CHECKPOINT"):
+            _STATE["active_ckpt_path"] = checkpoint_path
+            return
+        _connect()
+    resp = _STATE["client"].reload_checkpoint(checkpoint_path)
+    if not resp.get("ok"):
+        raise RuntimeError(f"Policy reload failed for {checkpoint_id}: {resp}")
+    _STATE["active_ckpt_path"] = checkpoint_path
+
+
+def _resolve_tid(task_str: str) -> int:
+    s = str(task_str).strip()
+    if s.startswith("task-"):
+        return int(s.split("-", 1)[1])
+    if s.isdigit():
+        return int(s)
+    name_to_tid = _STATE["name_to_tid"]
+    if s in name_to_tid:
+        return int(name_to_tid[s])
+    raise ValueError(f"Unknown LIBERO task identifier: {task_str!r}")
+
+
+def _get_slot(tid: int) -> tuple[_TaskSlot, bool]:
+    lru: OrderedDict[int, _TaskSlot] = _STATE["env_lru"]
+    if tid in lru:
+        lru.move_to_end(tid)
+        return lru[tid], False
+    while len(lru) >= _STATE["cache_size"]:
+        _, old = lru.popitem(last=False)
+        old.close()
+    task = _STATE["suite_obj"].get_task(tid)
+    bddl_file = str(_STATE["bddl_root"] / task.problem_folder / task.bddl_file)
+    img_sz = _STATE["image_size"]
+    env = OffScreenRenderEnv(
+        bddl_file_name=bddl_file,
+        camera_heights=img_sz,
+        camera_widths=img_sz,
+    )
+    lang = str(getattr(env, "language_instruction", "") or task.language)
+    slot = _TaskSlot(
+        tid,
+        env,
+        _STATE["init_states_cache"][tid],
+        lang,
+        clean_soft_reset=_STATE["clean_soft_reset"],
+        chunk_camera=_STATE["chunk_camera"],
+        image_size=img_sz,
+    )
+    lru[tid] = slot
+    return slot, True
+
+
+_OBS_HASH_FIELDS = (
+    "agentview_image",
+    "robot0_eye_in_hand_image",
+    "robot0_eef_pos",
+    "robot0_eef_quat",
+    "robot0_gripper_qpos",
+    "robot0_joint_pos",
+)
+
+
+def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
+    if not ctx.checkpoint or ctx.checkpoint != _STATE.get("active_ckpt_path"):
+        raise RuntimeError("Episode checkpoint differs from the worker's active lease")
+
+    t_ep0 = time.perf_counter()
+    tid = _resolve_tid(ctx.task)
+    ep_idx = int(ctx.episode)
+    suite_name = _STATE["suite_name"]
+    replan_steps = _STATE["replan_steps"]
+    max_steps = int(ctx.max_steps) if ctx.max_steps is not None else _STATE["max_steps"]
+    settle_steps = _STATE["settle_steps"]
+
+    t_rst0 = time.perf_counter()
+    slot, env_created = _get_slot(tid)
+    slot.group = ctx.group_id
+    build_s = (time.perf_counter() - t_rst0) if env_created else 0.0
+    obs = slot.reset_for_episode(ep_idx)
+    t_reset_s = time.perf_counter() - t_rst0
+
+    h_in = hashlib.sha256()
+    h_act = hashlib.sha256()
+    h_st = hashlib.sha256()
+    h_st.update(np.ascontiguousarray(slot.env.get_sim_state()).tobytes())
+
+    t_settle0 = time.perf_counter()
+    dummy_action = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0]
+    for s_i in range(settle_steps):
+        if slot.gate is not None:
+            slot.gate.enabled = s_i == settle_steps - 1
+        obs, rew, done, _ = slot.env.step(dummy_action)
+        h_st.update(np.ascontiguousarray(slot.env.get_sim_state()).tobytes())
+        h_st.update(struct.pack("<dd", float(rew), float(done)))
+    t_settle_s = time.perf_counter() - t_settle0
+
+    client = _connect()
+    episode_key = f"{suite_name}/{tid:02d}/{ep_idx:04d}"
+    action_queue: list[np.ndarray] = []
+    success = False
+    cancelled = False
+    steps = 0
+    queries = 0
+    t_policy_s = 0.0
+    waits = []
+    t_sim_s = 0.0
+
+    for step_i in range(max_steps):
+        if not action_queue:
+            if ctx.is_cancelled():
+                cancelled = True
+                break
+            ctx.report_progress(step_i, max_steps=max_steps)
+
+            h_in.update(struct.pack("<Q", step_i))
+            h_in.update(hashlib.sha256(slot.lang.encode("utf-8")).digest())
+            for fname in _OBS_HASH_FIELDS:
+                h_in.update(
+                    hashlib.sha256(np.ascontiguousarray(obs[fname]).tobytes()).digest()
+                )
+
+            av = np.ascontiguousarray(
+                obs["agentview_image"][::-1, ::-1], dtype=np.uint8
+            )
+            wr = np.ascontiguousarray(
+                obs["robot0_eye_in_hand_image"][::-1, ::-1], dtype=np.uint8
+            )
+            st = np.concatenate(
+                [
+                    np.asarray(obs["robot0_eef_pos"], dtype=np.float32).ravel(),
+                    _quat_xyzw_to_axisangle(obs["robot0_eef_quat"]),
+                    np.asarray(obs["robot0_gripper_qpos"], dtype=np.float32).ravel()[
+                        :2
+                    ],
+                ]
+            )
+
+            tp0 = time.perf_counter()
+            resp = client.act(
+                {
+                    "state": st.tolist(),
+                    "quat": np.asarray(obs["robot0_eef_quat"]).tolist(),
+                    "prompt": slot.lang,
+                    "episode_key": episode_key,
+                    "step": step_i,
+                },
+                frames={"agentview": av, "wrist": wr},
+                expected_checkpoint=ctx.checkpoint,
+            )
+            waits.append(time.perf_counter() - tp0)
+            t_policy_s += waits[-1]
+            queries += 1
+            chunk = np.asarray(resp["action"], dtype=np.float32)
+            action_queue = [chunk[k] for k in range(min(replan_steps, len(chunk)))]
+
+        act = action_queue.pop(0)
+        h_act.update(np.ascontiguousarray(act, dtype=np.float32).tobytes())
+        if slot.gate is not None:
+            slot.gate.enabled = len(action_queue) == 0
+
+        ts0 = time.perf_counter()
+        obs, rew, done, _ = slot.env.step(act.tolist())
+        t_sim_s += time.perf_counter() - ts0
+        h_st.update(np.ascontiguousarray(slot.env.get_sim_state()).tobytes())
+        h_st.update(struct.pack("<dd", float(rew), float(done)))
+        steps += 1
+        if done:
+            success = True
+            break
+
+    elapsed_s = time.perf_counter() - t_ep0
+    record_id = f"{ctx.item_id}-r0"
+    # Feed the same accounting as the native worker to the v8 estimator.
+    out: dict[str, Any] = {
+        "record_id": record_id,
+        "success": bool(success),
+        "steps": max(1, steps),
+        "max_steps": max_steps,
+        "elapsed_s": round(elapsed_s, 4),
+        "progress": 1.0 if success else round(steps / max(1, max_steps), 4),
+        "metrics": {
+            "queries": queries,
+            "env_created": int(env_created),
+            "build_s": round(build_s, 5),
+            "reset_s": round(t_reset_s, 4),
+            "settle_s": round(t_settle_s, 4),
+            "policy_s": round(t_policy_s, 4),
+            "sim_s": round(t_sim_s, 4),
+        },
+        "metadata": {
+            "robosched_env_cache_v1": [
+                s.group for s in reversed(_STATE["env_lru"].values())
+            ],
+            "elapsed_s": elapsed_s - build_s,
+            "inference_wait_s": t_policy_s,
+            "robosched_service": {
+                "p10_s": sorted(waits)[(len(waits) - 1) // 10] if waits else 0,
+                "queries": queries,
+            },
+            "robosched_sim": {
+                "build_s": build_s,
+                "reset_s": t_reset_s - build_s,
+                "set_init_state_s": 0.0,
+                "step_s": t_sim_s + t_settle_s,
+                "step_calls": steps + settle_steps,
+            },
+            "robosched_trajectory_v1": {
+                record_id: {
+                    "inputs": h_in.hexdigest(),
+                    "actions": h_act.hexdigest(),
+                    "states": h_st.hexdigest(),
+                }
+            },
+        },
+    }
+    if cancelled:
+        out["cancelled"] = True
+    return out
+
+
+if __name__ == "__main__":
+    run_worker_loop(
+        _evaluate,
+        load_ckpt_fn=_load_ckpt,
+        setup_fn=_setup,
+        teardown_fn=_teardown,
+    )

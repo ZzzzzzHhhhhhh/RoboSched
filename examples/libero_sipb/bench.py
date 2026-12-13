@@ -1,0 +1,315 @@
+"""Single-GPU measured exact sweep. The outer timer includes launch and teardown."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def protocol(args):
+    # The socket, parallelism and scheduling knobs are execution details.
+    # Stamp the evaluator and checkpoint metadata separately from them.
+    files = [
+        HERE / "worker_libero.py",
+        HERE / (args.adapter + "_server.py"),
+        HERE.parents[1] / "src/robosched/serving/sipb.py",
+        HERE.parents[1] / "src/robosched/serving/microbatch.py",
+    ]
+    if args.adapter == "native":
+        files.append(HERE.parent / "groot_libero_sipb_policy.py")
+    return {
+        "suite": "libero_goal",
+        "rendering": "osmesa",
+        "horizon": 8,
+        "settle": 10,
+        "max_steps": 300,
+        "size": 224,
+        "seed": args.seed,
+        "adapter": args.adapter,
+        "B": args.batch,
+        "L": args.length,
+        "soft_reset": True,
+        "chunk_camera": True,
+        "data_revision": args.revision,
+        "code": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--adapter", choices=["native", "head"], required=True)
+    parser.add_argument("--policy-python", required=True)
+    parser.add_argument("--checkpoints", type=Path, nargs="+", required=True)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--gpu", type=int, required=True)
+    parser.add_argument("--workers", type=int, default=10)
+    parser.add_argument("--episodes", type=int, default=4)
+    parser.add_argument("--tasks", default="0-9")
+    parser.add_argument("--replicas", type=int, default=1)
+    parser.add_argument("--replica-peak-gib", type=float, default=0.0)
+    parser.add_argument("--cost-cache", type=Path)
+    parser.add_argument("--seed", type=int, default=97)
+    parser.add_argument("--batch", type=int, default=8)
+    parser.add_argument("--length", type=int, default=180)
+    parser.add_argument("--wait-ms", type=float, default=15)
+    parser.add_argument("--lp-threads", type=int, default=1)
+    parser.add_argument("--cache", type=int, default=2)
+    parser.add_argument(
+        "--scheduler", choices=["fifo", "split", "adaptive", "wait"], required=True
+    )
+    parser.add_argument("--adaptive-wait", action="store_true")
+    parser.add_argument(
+        "--reference-runtime",
+        action="store_true",
+        help="Load policy before workers, keep reset images, use fixed coalescing",
+    )
+    args = parser.parse_args()
+    if args.reference_runtime and args.adaptive_wait:
+        parser.error("The reference runtime uses a fixed wait window")
+    if min(args.workers, args.cache, args.batch, args.length, args.lp_threads) <= 0:
+        parser.error("Resource limits and canonical dimensions must be positive")
+    if args.adapter == "native" and len(args.checkpoints) != 1:
+        parser.error("native mode needs one checkpoint")
+    if not 1 <= args.replicas <= args.workers:
+        parser.error("replicas must be between 1 and workers")
+    checkpoints = [str(p.resolve(strict=True)) for p in args.checkpoints]
+    out = args.out.absolute()
+    out.mkdir(parents=True, exist_ok=False)
+    proto = protocol(args)
+    digest = hashlib.sha256(json.dumps(proto, sort_keys=True).encode()).hexdigest()
+    root = HERE.parents[1]
+    env = os.environ.copy()
+    env.update(
+        PYTHONPATH=os.pathsep.join(
+            [str(root / "src"), str(root / "examples"), env.get("PYTHONPATH", "")]
+        ),
+        MKL_NUM_THREADS="1",
+        OPENBLAS_NUM_THREADS="1",
+        OMP_NUM_THREADS="1",
+        NUMEXPR_NUM_THREADS="1",
+        PYTHONUNBUFFERED="1",
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    record = {
+        "args": vars(args),
+        "protocol": proto,
+        "cpus": sorted(os.sched_getaffinity(0)),
+    }
+    (out / "settings.json").write_text(json.dumps(record, default=str, indent=2))
+    fifo = args.scheduler == "fifo"
+    with tempfile.TemporaryDirectory(prefix="rs_sipb_") as temp, ExitStack() as files:
+        sim_env = dict(
+            env,
+            MUJOCO_GL="osmesa",
+            PYOPENGL_PLATFORM="osmesa",
+            LP_NUM_THREADS=str(args.lp_threads),
+            EXP_SUITE="libero_goal",
+            EXP_INITIAL_CHECKPOINT=checkpoints[0],
+            EXP_ENV_CACHE_SIZE=str(args.cache),
+            EXP_SOCK_DIR=temp,
+            EXP_REPLICAS=str(args.replicas),
+            EXP_RESET_FRAMES="1" if args.reference_runtime else "0",
+            EXP_CHUNK_CAMERA="1",
+            EXP_CLEAN_SOFT_RESET="1",
+            EXP_IMAGE_SIZE="224",
+            EXP_SETTLE_STEPS="10",
+            EXP_REPLAN_STEPS="8",
+            EXP_MAX_STEPS="300",
+            TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1",
+        )
+        worker = shlex.join([sys.executable, "-u", str(HERE / "worker_libero.py")])
+        cmd = [
+            sys.executable,
+            "-m",
+            "robosched.cli.main",
+            "sweep",
+            "--continuous",
+            "--backend",
+            "persistent-cmd",
+            "--cmd",
+            worker,
+            "--tasks",
+            args.tasks,
+            "--episodes",
+            str(args.episodes),
+            "--suite",
+            "libero_goal",
+            "--benchmark",
+            "libero",
+            "--budget-mode",
+            "exact",
+            "--speculative-mode",
+            "off",
+            "--start-mode",
+            "barrier",
+            "--policy",
+            "central_fifo" if fifo else "worker_affinity",
+            "--affinity-tail",
+            "split" if fifo else args.scheduler,
+            "--pilot-episodes-per-task",
+            "0",
+            "--savi-seed",
+            "17023",
+            "--protocol-id",
+            digest,
+            "--cmd-timeout-s",
+            "300",
+            "--lease-timeout-s",
+            "360",
+            "--status-interval-s",
+            "15",
+            "--node",
+            f"gpu{args.gpu}:{args.gpu}:{args.workers}:{args.replicas}",
+            "--output-root",
+            str(out / "eval"),
+            "--checkpoints",
+            *checkpoints,
+        ]
+        if args.cost_cache:
+            cmd += ["--cost-cache", str(args.cost_cache.resolve(strict=True))]
+        # Overlap imports and settling with model loads. Bound simultaneous
+        # cold loads by the same transient VRAM test used for Kit replicas.
+        t0 = time.monotonic()
+        from robosched.backends.replica_start import startup_width
+
+        width = startup_width(str(args.gpu), args.replicas, args.replica_peak_gib)
+        # On consecutive sweeps, utilization may still reflect the previous
+        # process. Recheck once, retaining all the original VRAM/idle gates.
+        if width == 1 and args.replicas > 1 and args.replica_peak_gib > 0:
+            time.sleep(1.1)
+            width = startup_width(str(args.gpu), args.replicas, args.replica_peak_gib)
+        print(f"Replica startup width {width}")
+        paths = []
+        processes = []
+        sockets = []
+        try:
+            for lane in range(args.replicas):
+                if lane >= width:
+                    until = time.monotonic() + 180
+                    while not sockets[lane - width].exists():
+                        if time.monotonic() >= until or any(
+                            p.poll() is not None for p in processes
+                        ):
+                            raise RuntimeError("Replica failed to start")
+                        time.sleep(0.05)
+                sockets.append(Path(temp) / f"groot_gpu{args.gpu}_r{lane}.sock")
+                paths.append(
+                    out / ("stats.json" if args.replicas == 1 else f"stats_{lane}.json")
+                )
+                command = [
+                    args.policy_python,
+                    "-u",
+                    str(HERE / (args.adapter + "_server.py")),
+                    "--initial-checkpoint",
+                    checkpoints[0],
+                    "--sock",
+                    str(sockets[-1]),
+                    "--canonical-b",
+                    str(args.batch),
+                    "--canonical-l",
+                    str(args.length),
+                    "--base-seed",
+                    str(args.seed),
+                    "--wait-ms",
+                    str(args.wait_ms),
+                    "--stats-out",
+                    str(paths[-1]),
+                ]
+                if args.adaptive_wait:
+                    command.append("--adaptive-wait")
+                log = files.enter_context(
+                    (out / ("server.log" if not lane else f"server_{lane}.log")).open(
+                        "w"
+                    )
+                )
+                processes.append(
+                    subprocess.Popen(
+                        command,
+                        env=dict(env, CUDA_VISIBLE_DEVICES=str(args.gpu)),
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                    )
+                )
+            if args.reference_runtime:
+                until = time.monotonic() + 180
+                while not all(path.exists() for path in sockets):
+                    if time.monotonic() >= until or any(
+                        p.poll() is not None for p in processes
+                    ):
+                        raise RuntimeError("Reference server failed to start")
+                    time.sleep(0.05)
+            with subprocess.Popen(cmd, env=sim_env) as sweep:
+                while sweep.poll() is None:
+                    if any(p.poll() is not None for p in processes):
+                        (Path(temp) / "failed").touch()
+                    try:
+                        sweep.wait(timeout=0.25)
+                    except subprocess.TimeoutExpired:
+                        continue
+                if sweep.returncode:
+                    raise subprocess.CalledProcessError(sweep.returncode, cmd)
+            if any(p.poll() is not None for p in processes):
+                raise RuntimeError("Unexpected policy exit")
+        finally:
+            for server in processes:
+                server.terminate()
+            for server in processes:
+                try:
+                    server.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+        elapsed = time.monotonic() - t0
+        if any(p.returncode for p in processes):
+            raise RuntimeError("Failed policy teardown")
+        if args.replicas > 1:
+            stats = [json.loads(path.read_text()) for path in paths]
+            counts = {
+                k: sum(r["engine"][k] for r in stats)
+                for k in (
+                    "real_queries",
+                    "padded_slots",
+                    "calls",
+                    "gpu_ms_total",
+                    "prep_ms_total",
+                )
+            }
+            counts["avg_real_b"] = round(
+                counts["real_queries"] / max(1, counts["calls"]), 3
+            )
+            counts["canonical_b"] = args.batch
+            counts["canonical_l"] = args.length
+            (out / "stats.json").write_text(
+                json.dumps({"engine": counts, "replicas": stats}, indent=2)
+            )
+    summary = json.loads(
+        (out / "eval/continuous__libero_goal/summary.json").read_text()
+    )
+    stats = json.loads((out / "stats.json").read_text())["engine"]
+    timing = {
+        "total_s": round(elapsed, 4),
+        "startup_width": width,
+        "makespan_s": summary["makespan_s"],
+        "successes": summary["successes"],
+        "steps": summary["total_steps"],
+        "queries": stats["real_queries"],
+        "avg_real_b": stats["avg_real_b"],
+    }
+    (out / "timing.json").write_text(json.dumps(timing, indent=2))
+    print(json.dumps(timing))
+
+
+if __name__ == "__main__":
+    main()

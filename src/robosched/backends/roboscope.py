@@ -2,15 +2,76 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from robosched.core.types import WorkItemSpec
 
 from .base import EvalBackend
+from .replica_start import startup_pool
+
+
+def _libero_worker_spec(spec: Any, contract: Any) -> Any:
+    """Opt in to independent fast-mode changes for Kit's native LIBERO worker."""
+    if getattr(contract, "benchmark", None) != "libero" or getattr(contract, "eval_mode", None) != "fast":
+        return spec
+    command = spec.command
+    reuse = os.environ.get("ROBOSCHED_LIBERO_SESSION") == "1"
+    rgb = os.environ.get("ROBOSCHED_LIBERO_RGB") == "1"
+    camera = (
+        os.environ.get("ROBOSCHED_LIBERO_CHUNK_CAMERA") == "1"
+        and not getattr(contract, "step_observation_updates", True)
+        and getattr(contract, "observation_stride", 1) > 1
+        and not any(flag in command for flag in ("--trace-dir", "--video-dir", "--chunk-camera-rendering"))
+    )
+    if not (camera or reuse or rgb):
+        return spec
+    module = "roboscope_kit.runtime.benchmarks.libero.worker"
+    if module not in command:
+        raise RuntimeError("Native acceleration needs the RoboScope Kit LIBERO worker")
+    if reuse or rgb:
+        pos = command.index(module)
+        if pos < 1 or command[pos - 1] != "-m":
+            raise RuntimeError("Expected python -m for the Kit LIBERO worker")
+        script = str(Path(__file__).resolve().with_name("libero_session.py"))
+        mode = "both" if reuse and rgb else ("rgb" if rgb else "session")
+        command = (*command[:pos - 1], script, mode, *command[pos + 1:])
+    if camera:
+        command = (*command, "--chunk-camera-rendering")
+    return replace(spec, command=command)
+
+
+class WorkerQueues:
+    """One native Kit queue per simulator. Atomically publish each lease to its owner."""
+
+    def __init__(self, root, width, factory):
+        self.slots = [factory(root / f"worker-{wid:03d}") for wid in range(width)]
+
+    def initialize(self, items):
+        if items:
+            raise ValueError("Per-worker queues must start empty")
+        for slot in self.slots:
+            slot.initialize([])
+
+    def start(self):
+        for slot in self.slots:
+            slot.start()
+
+    def request_stop(self):
+        for slot in self.slots:
+            slot.request_stop()
+
+    def is_drained(self):
+        return all(slot.is_drained() for slot in self.slots)
+
+    def for_worker(self, wid):
+        if type(wid) is not int or not 0 <= wid < len(self.slots):
+            raise ValueError("Invalid simulator worker ID")
+        return self.slots[wid]
 
 
 @dataclass
@@ -59,12 +120,6 @@ class RoboScopeNodePoolHandle:
             return 0.0
 
         t0 = time.monotonic()
-        try:
-            self.pool.stop()
-        except Exception:
-            pass
-
-        self.backend.checkpoint_path = new_ckpt
         bname = BenchmarkName(self.backend.benchmark)
         spec = get_benchmark_spec(bname, self.backend.suite)
         cmd_tuple = tuple(shlex.split(self.policy_cmd))
@@ -78,17 +133,22 @@ class RoboScopeNodePoolHandle:
             load_timeout_s=self.ready_timeout_s,
             eval_mode=self.eval_mode,
         )
-        new_pool = InferencePool(
+        new_pool = startup_pool(InferencePool)(
             adapter=inference,
             gpu_devices=(self.gpu_device,),
             base_port=self.base_port,
             output_dir=self.scratch_dir / "servers",
             ready_timeout_s=self.ready_timeout_s,
         )
-        new_pool.scale(self.replicas, ready_timeout_s=self.ready_timeout_s)
-        new_pool.ensure_healthy(ready_timeout_s=self.ready_timeout_s)
+        self.pool.stop()
+        try:
+            new_pool.scale(self.replicas, ready_timeout_s=self.ready_timeout_s)
+            new_pool.ensure_healthy(ready_timeout_s=self.ready_timeout_s)
+        except BaseException:
+            new_pool.stop()
+            raise
         self.pool = new_pool
-        RoboScopeBackend._write_child_pids(self.scratch_dir, self.pool, self.workers)
+        self.backend.checkpoint_path = new_ckpt
         return time.monotonic() - t0
 
     def stop(self) -> None:
@@ -96,15 +156,17 @@ class RoboScopeNodePoolHandle:
             self.queue.request_stop()
         except Exception:
             pass
+        deadline = time.monotonic() + 15
         for mp in self.workers.values():
             try:
                 if mp.process.poll() is None:
-                    mp.process.wait(timeout=15)
+                    mp.process.wait(timeout=max(0, deadline - time.monotonic()))
             except Exception:
-                try:
-                    mp.stop()
-                except Exception:
-                    pass
+                pass
+            try:
+                mp.stop()  # Also releases the log file and reaper registration.
+            except Exception:
+                pass
         try:
             self.pool.stop()
         except Exception:
@@ -184,6 +246,8 @@ class RoboScopeBackend(EvalBackend):
                 group_id=str(w.group_id),
                 payload=dict(w.payload),
                 expected_results=int(w.expected_results),
+                # Kit controls policy noise internally. A replica cannot claim bitwise parity.
+                deterministic=False,
             )
             for w in raw_items
         ]
@@ -233,6 +297,8 @@ class RoboScopeBackend(EvalBackend):
         scratch_dir: Path,
         ready_timeout_s: float = 600.0,
         eval_mode: str | None = None,
+        worker_affinity: bool = False,
+        adaptive_affinity: bool = False,
     ) -> RoboScopeNodePoolHandle:
         """Launch native RoboScope Kit InferencePool + Simulator Workers in `scratch_dir`."""
         from roboscope_kit.benchmark_specs import BenchmarkName, get_benchmark_spec
@@ -247,9 +313,17 @@ class RoboScopeBackend(EvalBackend):
         adapter = self._ensure_adapter()
 
         scratch_dir.mkdir(parents=True, exist_ok=True)
-        queue = WorkQueue(scratch_dir / "queue")
+        queue = (
+            WorkerQueues(scratch_dir / "queue", concurrency, WorkQueue)
+            if worker_affinity else WorkQueue(scratch_dir / "queue")
+        )
         state_dir = scratch_dir / "worker-state"
         state_dir.mkdir(parents=True, exist_ok=True)
+        # Readiness and progress must belong to this launch, including on resume.
+        for stale in state_dir.glob("worker-*.json"):
+            stale.rename(stale.with_name(f".previous-{time.time_ns()}-{stale.name}"))
+        for stale in state_dir.glob("robosched-progress-*.json"):
+            stale.unlink(missing_ok=True)
         queue.initialize([])
 
         bname = BenchmarkName(self.benchmark)
@@ -266,7 +340,7 @@ class RoboScopeBackend(EvalBackend):
             load_timeout_s=ready_timeout_s,
             eval_mode=resolved_eval_mode,
         )
-        pool = InferencePool(
+        pool = startup_pool(InferencePool)(
             adapter=inference,
             gpu_devices=(gpu_device,),
             base_port=base_port,
@@ -274,51 +348,128 @@ class RoboScopeBackend(EvalBackend):
             ready_timeout_s=ready_timeout_s,
         )
 
+        from . import libero_boot
+
+        native_fast = self.benchmark == "libero" and resolved_eval_mode == "fast"
+        reseed = self.benchmark == "libero" and (
+            worker_affinity or os.environ.get("ROBOSCHED_LIBERO_RESEED") == "1"
+        )
+        if (
+            self.benchmark == "libero"
+            and os.environ.get("ROBOSCHED_LIBERO_MJCF_CACHE") == "1"
+            and (not native_fast or os.environ.get("ROBOSCHED_LIBERO_REUSE_MODEL") == "1")
+        ):
+            raise ValueError("LIBERO MJCF cache requires fast mode and hard resets")
+        audit = self.benchmark == "libero" and os.environ.get("ROBOSCHED_LIBERO_AUDIT") == "1"
+        preload = native_fast and os.environ.get("ROBOSCHED_LIBERO_PRELOAD") == "1"
+        wrap = native_fast and any(
+            os.environ.get(key) == "1"
+            for key in (
+                "ROBOSCHED_LIBERO_EGL_MATCH", "ROBOSCHED_LIBERO_REUSE_MODEL",
+                "ROBOSCHED_LIBERO_CLEAN_SOFT_RESET",
+                "ROBOSCHED_LIBERO_MJCF_CACHE", "ROBOSCHED_LIBERO_PROFILE",
+            )
+        )
+
+        def make_spec(wid, contract, socket):
+            rid = wid % replicas
+            ctx = WorkerContext(
+                worker_id=wid,
+                gpu_slot=0,
+                gpu_device=gpu_device,
+                replica_id=rid,
+                replica_port=base_port + rid,
+                replica_socket=socket,
+                queue_dir=queue.for_worker(wid).root if worker_affinity else queue.root,
+                state_dir=state_dir,
+                output_dir=scratch_dir,
+                execution_contract=contract,
+            )
+            process = adapter.worker_process(ctx)
+            if reseed:
+                process = replace(process, env={**process.env, "ROBOSCHED_LIBERO_RESEED": "1"})
+            if adaptive_affinity and reseed:
+                process = replace(process, env={
+                    **process.env, "ROBOSCHED_LIBERO_PROFILE": "1",
+                    "ROBOSCHED_PROGRESS_PATH": str((state_dir / f"robosched-progress-{wid:03d}.json").resolve()),
+                })
+            return process
+
+        def launch(wid, process_spec):
+            log_path = scratch_dir / "workers" / f"worker-{wid:03d}.log"
+            return start_process(process_spec, log_path, ready_timeout_s)
+
         workers: dict[int, Any] = {}
+        tickets = {}
         t0 = time.monotonic()
         try:
+            if preload:
+                from types import SimpleNamespace
+                from uuid import uuid4
+
+                # Only use the adapter's interpreter and environment. Generate all
+                # config files before the first child imports the LIBERO package.
+                placeholder = SimpleNamespace(action_representation="", image_sizes={})
+                provisional = [
+                    make_spec(wid, placeholder, scratch_dir / "unbound.sock")
+                    for wid in range(concurrency)
+                ]
+                for wid, spec0 in enumerate(provisional):
+                    ticket = (state_dir / f".preload-{uuid4().hex}.json").resolve()
+                    tickets[wid] = ticket
+                    workers[wid] = launch(
+                        wid, libero_boot.launch_spec(spec0, ticket, 3 * ready_timeout_s)
+                    )
+
             pool.scale(replicas, ready_timeout_s=ready_timeout_s)
             pool.ensure_healthy(ready_timeout_s=ready_timeout_s)
             policy_load_s = time.monotonic() - t0
             execution_contract = inference.execution_contract()
-            self._write_child_pids(scratch_dir, pool, workers)
 
             t1 = time.monotonic()
-            for wid in range(concurrency):
-                rid = wid % replicas
-                ctx = WorkerContext(
-                    worker_id=wid,
-                    gpu_slot=0,
-                    gpu_device=gpu_device,
-                    replica_id=rid,
-                    replica_port=base_port + rid,
-                    replica_socket=pool.contexts[rid].socket_path,
-                    queue_dir=queue.root,
-                    state_dir=state_dir,
-                    output_dir=scratch_dir,
-                    execution_contract=execution_contract,
+            if (preload or wrap) and (
+                execution_contract.benchmark != "libero" or execution_contract.eval_mode != "fast"
+            ):
+                raise RuntimeError("LIBERO acceleration requires a verified fast mode contract")
+            if preload:
+                # Do not rewrite Kit's shared config while it is still being read.
+                for wid, ticket in tickets.items():
+                    while not ticket.with_suffix(".ready").exists():
+                        mp = workers[wid]
+                        if mp.process.poll() is not None:
+                            raise RuntimeError(f"LIBERO preload {wid} failed: {mp.failure_detail()}")
+                        if time.monotonic() - t1 >= ready_timeout_s:
+                            raise TimeoutError(f"LIBERO preload {wid} timed out")
+                        time.sleep(0.02)
+            specs = (
+                _libero_worker_spec(
+                    make_spec(wid, execution_contract, pool.contexts[wid % replicas].socket_path),
+                    execution_contract,
                 )
-                pspec = adapter.worker_process(ctx)
-                log_path = scratch_dir / "workers" / f"worker-{wid:03d}.log"
-                workers[wid] = start_process(pspec, log_path, ready_timeout_s)
-            self._write_child_pids(scratch_dir, pool, workers)
+                for wid in range(concurrency)
+            )
+            # In preload mode finish writing all shared configs before releasing any worker.
+            for wid, pspec in enumerate(list(specs) if preload else specs):
+                if preload:
+                    libero_boot.release(provisional[wid], pspec, tickets[wid])
+                else:
+                    workers[wid] = launch(wid, libero_boot.launch_spec(pspec) if wrap or reseed or audit else pspec)
 
             deadline = time.monotonic() + ready_timeout_s
             while time.monotonic() < deadline:
-                if all((state_dir / f"worker-{wid:03d}.json").is_file() for wid in workers):
-                    break
                 for wid, mp in workers.items():
                     if mp.process.poll() is not None:
                         raise RuntimeError(
                             f"worker {wid} exited early rc={mp.process.returncode}\n"
                             f"{mp.failure_detail()}"
                         )
+                if all((state_dir / f"worker-{wid:03d}.json").is_file() for wid in workers):
+                    break
                 time.sleep(0.05)
             else:
                 raise TimeoutError("RoboScope workers did not become ready before timeout")
 
             worker_ready_s = time.monotonic() - t1
-            self._write_child_pids(scratch_dir, pool, workers)
             queue.start()
             return RoboScopeNodePoolHandle(
                 queue=queue,
@@ -347,18 +498,7 @@ class RoboScopeBackend(EvalBackend):
             except Exception:
                 pass
             raise
-
-    @staticmethod
-    def _write_child_pids(scratch_dir: Path, pool: Any, workers: dict[int, Any]) -> None:
-        try:
-            import json as _json
-            child_pids = [
-                int(mp.process.pid)
-                for mp in list(pool.processes.values()) + list(workers.values())
-                if getattr(mp, "process", None) is not None and mp.process.pid
-            ]
-            (scratch_dir / "child_pids.json").write_text(
-                _json.dumps({"pids": child_pids}) + "\n", encoding="utf-8"
-            )
-        except Exception:
-            pass
+        finally:
+            for ticket in tickets.values():
+                for suffix in (".ready", ".tmp", ".json"):
+                    ticket.with_suffix(suffix).unlink(missing_ok=True)

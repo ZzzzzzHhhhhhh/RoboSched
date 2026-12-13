@@ -109,6 +109,12 @@ def load_items_jsonl(path: Path) -> list[WorkItemSpec]:
                 payload=payload,
                 expected_results=expected_results,
                 cost_hint=cost_hint,
+                checkpoint_id=str(row.get("checkpoint_id", "default")),
+                suite_id=str(row.get("suite_id", "default")),
+                policy_seed=row.get("policy_seed"),
+                env_seed=row.get("env_seed"),
+                deterministic=row.get("deterministic", False),
+                max_steps=row.get("max_steps"),
             )
         )
     if not items:
@@ -243,6 +249,10 @@ class CommandBackend(EvalBackend):
                 "item_id": item.item_id,
                 "group_id": item.group_id,
                 "ordinal": item.ordinal,
+                "env_seed": item.effective_env_seed(),
+                "policy_seed": item.effective_policy_seed(),
+                "checkpoint_id": item.checkpoint_id,
+                "deterministic": item.deterministic,
                 "gpu": gpu_device,
                 "worker_id": worker_id,
                 "scratch": str(scratch_dir),
@@ -262,6 +272,9 @@ class CommandBackend(EvalBackend):
         env["ROBOSCHED_GPU"] = str(gpu_device)
         env["ROBOSCHED_WORKER_ID"] = str(worker_id)
         env["ROBOSCHED_ITEM_ID"] = item.item_id
+        env["ROBOSCHED_ENV_SEED"] = str(item.effective_env_seed())
+        env["ROBOSCHED_POLICY_SEED"] = str(item.effective_policy_seed())
+        env["ROBOSCHED_CHECKPOINT_ID"] = str(item.checkpoint_id)
         env["ROBOSCHED_GROUP_ID"] = item.group_id
         env["ROBOSCHED_RESULT_JSON"] = str(result_json)
         env["ROBOSCHED_SCRATCH_DIR"] = str(scratch_dir)
@@ -306,6 +319,8 @@ class CommandBackend(EvalBackend):
             )
 
         res = parsed or {"success": proc.returncode == 0, "steps": 1, "elapsed_s": elapsed}
+        if res.get("item_id", item.item_id) != item.item_id:
+            raise RuntimeError(f"Mismatched command result for {item.item_id}")
         if "records" in res and isinstance(res["records"], list):
             return {
                 "item_id": item.item_id,
@@ -321,7 +336,7 @@ class CommandBackend(EvalBackend):
                 {
                     "record_id": str(res.get("record_id") or f"{item.item_id}-r0"),
                     "group_id": item.group_id,
-                    "success": bool(res.get("success", proc.returncode == 0)),
+                    "success": res.get("success", proc.returncode == 0),
                     "steps": max(1, int(res.get("steps", 1))),
                     "elapsed_s": float(res.get("elapsed_s", elapsed)),
                     "metrics": dict(res.get("metrics") or {}),

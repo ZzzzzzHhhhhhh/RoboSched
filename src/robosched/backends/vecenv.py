@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from robosched.backends.base import EvalBackend
+from robosched.backends.overlap import SplitStep, check_step
+from robosched import profiling
 from robosched.core.types import WorkItemSpec
 
 
@@ -81,11 +83,17 @@ class AutoRefillVecEnvRunner:
         effective_slots_fn: Callable[[], int] | None = None,
         is_cancelled_fn: Callable[[str], bool] | None = None,
         has_more_work_fn: Callable[[], bool] | None = None,
+        report_many_fn: Callable[[list[dict[str, Any]]], None] | None = None,
+        overlap_min_batch: int = 0,
     ) -> None:
+        if type(overlap_min_batch) is not int or (overlap_min_batch != 0 and overlap_min_batch < 2):
+            raise ValueError("overlap_min_batch must be 0 or an integer >=2")
+        self.overlap_min_batch = overlap_min_batch
         self.env = env
         self.act_batch_fn = act_batch_fn
         self.pull_items_fn = pull_items_fn
         self.report_complete_fn = report_complete_fn
+        self.report_many_fn = report_many_fn
         self.progress_fn = progress_fn
         self.effective_slots_fn = effective_slots_fn
         self.is_cancelled_fn = is_cancelled_fn
@@ -99,6 +107,17 @@ class AutoRefillVecEnvRunner:
 
     def run_until_drained(self) -> dict[str, Any]:
         """Drive continuous auto-refill vectorized rollout until Coordinator drains all work."""
+        act = profiling.bind("vector.policy", self.act_batch_fn)
+        step = profiling.bind("vector.simulation", self.env.step_slots)
+        split = SplitStep(act, step, VecStepOutput, self.overlap_min_batch) if self.overlap_min_batch else None
+        try:
+            return self._drive(act, step, split)
+        finally:
+            if split is not None:
+                split.close()
+
+    def _drive(self, act, step, split: SplitStep | None) -> dict[str, Any]:
+        reset = profiling.bind("vector.reset", self.env.reset_slots)
         num_slots = int(self.env.num_envs)
         slot_item: list[WorkItemSpec | None] = [None] * num_slots
         slot_obs: list[Any] = [None] * num_slots
@@ -117,6 +136,8 @@ class AutoRefillVecEnvRunner:
                         slot_obs[slot_idx] = None
                         slot_steps[slot_idx] = 0
                         self.cancelled_episodes += 1
+                        if split is not None:
+                            split.invalidate()
 
             # 1. Refill all idle slots up to elastic target concurrency ceiling!
             cap = num_slots
@@ -129,8 +150,21 @@ class AutoRefillVecEnvRunner:
             if want > 0 and not no_more_work:
                 new_items = self.pull_items_fn(want)
                 if new_items:
+                    if len(new_items) > want:
+                        raise ValueError("more assigned items than requested slots")
+                    checkpoints = {it.checkpoint_id for it in slot_item if it is not None}
+                    checkpoints.update(it.checkpoint_id for it in new_items)
+                    if len(checkpoints) != 1:
+                        raise ValueError("cross-checkpoint vector batch")
+                    used = {it.item_id for it in slot_item if it is not None}
+                    if len(used | {it.item_id for it in new_items}) != active_now + len(new_items):
+                        raise ValueError("duplicate live vector item")
                     use_slots = free_slots[: len(new_items)]
-                    init_obs = self.env.reset_slots(use_slots, new_items)
+                    if split is not None:
+                        split.invalidate()
+                    init_obs = reset(use_slots, new_items)
+                    if len(init_obs) != len(new_items):
+                        raise ValueError("reset count does not match assigned slots")
                     now_t = time.monotonic()
                     for idx, item, ob in zip(use_slots, new_items, init_obs):
                         slot_item[idx] = item
@@ -153,10 +187,14 @@ class AutoRefillVecEnvRunner:
             # 2. Run one batched VLA forward pass over ONLY active slots!
             active_obs = [slot_obs[i] for i in active_indices]
             active_items = [slot_item[i] for i in active_indices]
-            actions = self.act_batch_fn(active_obs, active_items)  # type: ignore[arg-type]
-
-            # 3. Advance active vectorized simulator slots in lockstep.
-            out = self.env.step_slots(active_indices, actions)
+            if split is None:
+                actions = act(active_obs, active_items)
+                if len(actions) != len(active_indices):
+                    raise ValueError("action count does not match active slots")
+                out = check_step(step(active_indices, actions), len(active_indices))
+            else:
+                out = split.advance(active_indices, active_obs, active_items)
+            completed: list[dict[str, Any]] = []
             self.total_slot_steps_capacity += num_slots
             self.total_slot_steps_active += len(active_indices)
 
@@ -165,7 +203,9 @@ class AutoRefillVecEnvRunner:
             for pos, slot_idx in enumerate(active_indices):
                 item = slot_item[slot_idx]
                 assert item is not None
-                dt_steps = max(1, int(out.steps_delta[pos]))
+                dt_steps = int(out.steps_delta[pos])
+                if dt_steps < 1 or dt_steps != out.steps_delta[pos]:
+                    raise ValueError("steps_delta must be a positive integer")
                 slot_steps[slot_idx] += dt_steps
                 self.total_control_steps += dt_steps
                 slot_obs[slot_idx] = out.observations[pos]
@@ -189,7 +229,7 @@ class AutoRefillVecEnvRunner:
                     }
                     if item.max_steps is not None:
                         rec["max_steps"] = int(item.max_steps)
-                    self.report_complete_fn(
+                    completed.append(
                         {
                             "item_id": item.item_id,
                             "group_id": item.group_id,
@@ -205,10 +245,19 @@ class AutoRefillVecEnvRunner:
                 else:
                     progress_map[item.item_id] = (slot_steps[slot_idx], item.max_steps)
 
+            if completed:
+                if self.report_many_fn is not None:
+                    self.report_many_fn(completed)
+                else:
+                    for result in completed:
+                        self.report_complete_fn(result)
             if self.progress_fn is not None and progress_map:
                 self.progress_fn(progress_map)
 
         elapsed_total = max(1e-6, time.monotonic() - t_start)
+        profiling.count("slot_steps", self.total_slot_steps_active)
+        profiling.count("slot_capacity", self.total_slot_steps_capacity)
+        profiling.count("control_steps", self.total_control_steps)
         util = self.total_slot_steps_active / max(1, self.total_slot_steps_capacity)
         return {
             "completed_episodes": self.completed_episodes,
@@ -241,7 +290,9 @@ class VecEnvEvalBackend(EvalBackend):
         aggregate_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
         benchmark: str = "vecenv",
         suite: str = "default",
+        overlap_min_batch: int = 0,
     ) -> None:
+        self.overlap_min_batch = overlap_min_batch
         self._items = list(items)
         self._env_factory = env_factory
         self._policy_factory = policy_factory
@@ -263,8 +314,12 @@ class VecEnvEvalBackend(EvalBackend):
         scratch_dir: Path,
     ) -> None:
         scratch_dir.mkdir(parents=True, exist_ok=True)
-        self._env = self._env_factory(gpu_device, concurrency, scratch_dir)
-        self._act_batch_fn = self._policy_factory(gpu_device, concurrency)
+        self._env = profiling.call("vector.env_setup", self._env_factory, gpu_device, concurrency, scratch_dir)
+        try:
+            self._act_batch_fn = profiling.call("vector.policy_setup", self._policy_factory, gpu_device, concurrency)
+        except BaseException:
+            self.teardown_node()
+            raise
 
     def switch_checkpoint(self, checkpoint_id: str, checkpoint_path: str | None = None) -> float:
         if self._switch_ckpt_fn is not None:
@@ -289,6 +344,7 @@ class VecEnvEvalBackend(EvalBackend):
         effective_slots_fn: Callable[[], int] | None = None,
         is_cancelled_fn: Callable[[str], bool] | None = None,
         has_more_work_fn: Callable[[], bool] | None = None,
+        report_many_fn: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> AutoRefillVecEnvRunner:
         if self._env is None or self._act_batch_fn is None:
             raise RuntimeError("VecEnvEvalBackend.setup_node() must be called before create_runner()")
@@ -301,6 +357,8 @@ class VecEnvEvalBackend(EvalBackend):
             effective_slots_fn=effective_slots_fn,
             is_cancelled_fn=is_cancelled_fn,
             has_more_work_fn=has_more_work_fn,
+            report_many_fn=report_many_fn,
+            overlap_min_batch=self.overlap_min_batch,
         )
 
     def aggregate(self, completed_results: list[dict[str, Any]]) -> dict[str, Any]:

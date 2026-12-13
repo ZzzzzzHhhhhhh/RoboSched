@@ -29,9 +29,11 @@ import socket
 import struct
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from multiprocessing import shared_memory
 from pathlib import Path
+from statistics import median
 from typing import Any, Callable
 
 _HDR = struct.Struct("!I")
@@ -75,6 +77,59 @@ class _PendingRequest:
     event: threading.Event = field(default_factory=threading.Event)
     response: dict[str, Any] | None = None
     error: str | None = None
+    client: object = field(default_factory=object)
+    arrived: float = field(default_factory=time.monotonic)
+    expected_checkpoint: str | None = None
+
+
+class ReturnWindow:
+    """Predict the next request of each closed-loop client in the batch thread.
+
+    Learn time *outside* the server from response to next arrival. Keep the
+    oldest request's deadline fixed and bound waiting by a fraction of a
+    measured batch service time. Soft estimates never affect batch contents,
+    checkpoint identity or canonical tensor sizes.
+    """
+
+    def __init__(self):
+        self.service_s = None
+        self.gaps = deque(maxlen=64)
+        self.gap_samples = 0
+        self.replies = {}
+
+    def observe(self, batch, start, finish):
+        dt = max(0.0, finish - start)
+        self.service_s = dt if self.service_s is None else 0.8 * self.service_s + 0.2 * dt
+        # Bound memory on reconnects. Forgetting a hint merely disables waits.
+        self.replies = {k: v for k, v in self.replies.items() if finish - v[0] < 10.0}
+        for req in batch:
+            prev = self.replies.get(req.client)
+            episode = req.obs.get("episode_key")
+            cadence = None
+            if prev and prev[1] == episode:
+                gap = req.arrived - prev[0]
+                if 0 < gap < 10:
+                    self.gaps.append(gap)
+                    self.gap_samples += 1
+                    cadence = gap if prev[2] is None else 0.65 * prev[2] + 0.35 * gap
+            self.replies[req.client] = (finish, episode, cadence)
+
+    def deadline(self, batch, opened, limit):
+        hard = min(opened, batch[0].arrived) + limit
+        if self.service_s is None or len(self.gaps) < 3:
+            return min(hard, opened + 0.015)
+        occupied = {r.client for r in batch}
+        cap = min(hard, opened + self.service_s * 0.45)
+        typical = median(self.gaps)
+        margin = min(0.030, typical * 0.15)
+        deadline = min(cap, opened + 0.003)
+        for key, (sent, _, gap) in self.replies.items():
+            if key in occupied:
+                continue
+            eta = sent + (gap or typical)
+            if opened - margin <= eta <= cap + margin:
+                deadline = max(deadline, min(cap, max(eta, opened) + margin))
+        return deadline
 
 
 class MicroBatchPolicyServer:
@@ -88,28 +143,40 @@ class MicroBatchPolicyServer:
         max_batch_size: int = 12,
         max_wait_ms: float = 3.0,
         reload_fn: Callable[[str], None] | None = None,
+        canonical_batch: bool = False,
+        initial_checkpoint: str | None = None,
+        adaptive_wait: bool = False,
+        bucket_key_fn: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         self.act_batch_fn = act_batch_fn
         self.socket_path = Path(socket_path)
         self.max_batch_size = max(1, int(max_batch_size))
         self.max_wait_s = max(0.0001, float(max_wait_ms) / 1000.0)
         self.reload_fn = reload_fn
+        self.canonical_batch = bool(canonical_batch)
+        self.bucket_key_fn = bucket_key_fn
+        self._window = ReturnWindow() if adaptive_wait else None
+        self._collect_s = 0.0
+        self._prediction_batches = 0
 
         self._req_queue: queue.Queue[_PendingRequest | None] = queue.Queue()
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._shm_cache: dict[str, shared_memory.SharedMemory] = {}
         self._shm_lock = threading.Lock()
+        self._model_lock = threading.Lock()
 
         self._stats_lock = threading.Lock()
         self._active_clients = 0
         self._batches = 0
         self._requests = 0
+        self._padded_slots = 0
         self._max_seen_batch = 0
         self._batch_hist: dict[int, int] = {}
         self._infer_ms: list[float] = []
         self._reloads = 0
-        self._current_checkpoint: str | None = None
+        self._reload_ms_total = 0.0
+        self._current_checkpoint: str | None = initial_checkpoint
 
         self._batch_thread: threading.Thread | None = None
         self._accept_thread: threading.Thread | None = None
@@ -141,51 +208,116 @@ class MicroBatchPolicyServer:
         return obs
 
     def _batch_loop(self) -> None:
+        deferred: list[_PendingRequest] = []
         while not self._stop.is_set():
-            try:
-                first = self._req_queue.get(timeout=0.05)
-            except queue.Empty:
-                continue
+            if deferred:
+                first = deferred.pop(0)
+            else:
+                try:
+                    first = self._req_queue.get(timeout=0.05)
+                except queue.Empty:
+                    continue
             if first is None:
                 return
 
+            key_fn = self.bucket_key_fn
+            bucket_key = key_fn(first.obs) if key_fn is not None else None
             batch = [first]
             with self._stats_lock:
                 # Fire immediately once all currently connected clients (or max_batch_size) submit!
-                target_b = min(self.max_batch_size, max(1, self._active_clients))
-            deadline = time.monotonic() + self.max_wait_s
+                active_c = max(1, self._active_clients)
+                target_b = min(self.max_batch_size, active_c)
+
+            if key_fn is not None and deferred:
+                keep: list[_PendingRequest] = []
+                for item in deferred:
+                    if len(batch) < target_b and key_fn(item.obs) == bucket_key:
+                        batch.append(item)
+                    else:
+                        keep.append(item)
+                deferred = keep
+
+            opened = time.monotonic()
+            predicted = False
+            deadline = opened + self.max_wait_s
             while len(batch) < target_b:
+                if len(batch) + len(deferred) >= active_c:
+                    break
+                if self._window is not None:
+                    try:
+                        nxt = self._req_queue.get_nowait()
+                    except queue.Empty:
+                        predicted = len(self._window.gaps) >= 3
+                        deadline = self._window.deadline(batch, opened, self.max_wait_s)
+                    else:
+                        if nxt is None:
+                            self._stop.set()
+                            break
+                        if key_fn is not None and key_fn(nxt.obs) != bucket_key:
+                            deferred.append(nxt)
+                            continue
+                        batch.append(nxt)
+                        continue
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
                     break
                 try:
-                    nxt = self._req_queue.get(timeout=min(rem, 0.002))
+                    nxt = self._req_queue.get(timeout=min(rem, 0.005))
                 except queue.Empty:
-                    break
+                    continue
                 if nxt is None:
                     self._stop.set()
                     break
+                if key_fn is not None and key_fn(nxt.obs) != bucket_key:
+                    deferred.append(nxt)
+                    continue
                 batch.append(nxt)
 
-            t0 = time.perf_counter()
+            t0 = time.monotonic()
             try:
-                outputs = self.act_batch_fn([p.obs for p in batch])
-                if len(outputs) != len(batch):
+                real_b = len(batch)
+                obs_list = [p.obs for p in batch]
+                pad_n = (self.max_batch_size - real_b) if (self.canonical_batch and real_b < self.max_batch_size) else 0
+                if pad_n > 0:
+                    obs_list.extend([obs_list[0]] * pad_n)
+                with self._model_lock:
+                    # A request can wait in the queue across a model reload.
+                    # Validate at execution, not when the socket first receives it.
+                    if any(p.expected_checkpoint is not None and
+                           p.expected_checkpoint != self._current_checkpoint for p in batch):
+                        raise RuntimeError("Stale request for a different policy checkpoint")
+                    outputs = self.act_batch_fn(obs_list)
+                expected_n = real_b + pad_n
+                if len(outputs) != expected_n:
                     raise RuntimeError(
-                        f"act_batch_fn returned {len(outputs)} outputs for batch of {len(batch)}"
+                        f"act_batch_fn returned {len(outputs)} outputs for batch of {expected_n}"
                     )
-                dt_ms = (time.perf_counter() - t0) * 1000.0
-                b_len = len(batch)
+                outputs = outputs[:real_b]
+                finish = time.monotonic()
+                dt_ms = (finish - t0) * 1000.0
+                b_len = real_b
                 with self._stats_lock:
+                    # Update before releasing the waiting clients. The first
+                    # request of a new episode must never train its return gap.
+                    if self._window is not None:
+                        self._window.observe(batch, t0, finish)
+                        self._prediction_batches += int(predicted)
+                    self._collect_s += t0 - opened
                     self._batches += 1
                     self._requests += b_len
+                    self._padded_slots += pad_n
                     self._max_seen_batch = max(self._max_seen_batch, b_len)
                     self._batch_hist[b_len] = self._batch_hist.get(b_len, 0) + 1
                     self._infer_ms.append(dt_ms)
                     if len(self._infer_ms) > 2000:
                         self._infer_ms.pop(0)
                 for p, out in zip(batch, outputs):
-                    p.response = {"ok": True, "action": out, "batch_size": b_len}
+                    p.response = {
+                        "ok": True,
+                        "action": out,
+                        "batch_size": b_len,
+                        "canonical_batch_size": expected_n,
+                    }
                     p.event.set()
             except Exception as exc:
                 err_s = str(exc)
@@ -194,6 +326,7 @@ class MicroBatchPolicyServer:
                     p.event.set()
 
     def _handle_client(self, conn: socket.socket) -> None:
+        client = object()
         with self._stats_lock:
             self._active_clients += 1
         try:
@@ -205,7 +338,9 @@ class MicroBatchPolicyServer:
                 op = req.get("op", "act")
                 if op == "act":
                     obs = self._materialize_obs(req)
-                    pending = _PendingRequest(obs=obs)
+                    pending = _PendingRequest(
+                        obs=obs, client=client, expected_checkpoint=req.get("expected_checkpoint")
+                    )
                     self._req_queue.put(pending)
                     pending.event.wait()
                     if pending.error is not None:
@@ -214,16 +349,30 @@ class MicroBatchPolicyServer:
                         _send_msg(conn, pending.response or {"ok": True, "action": None})
                 elif op == "reload":
                     ckpt = str(req.get("checkpoint", ""))
-                    if self.reload_fn is not None:
-                        t0 = time.perf_counter()
-                        self.reload_fn(ckpt)
-                        dt_s = time.perf_counter() - t0
-                    else:
-                        dt_s = 0.0
-                    with self._stats_lock:
-                        self._reloads += 1
-                        self._current_checkpoint = ckpt
-                    _send_msg(conn, {"ok": True, "checkpoint": ckpt, "reload_s": round(dt_s, 4)})
+                    force = bool(req.get("force", False))
+                    skipped = False
+                    dt_s = 0.0
+                    with self._model_lock:
+                        if not force and ckpt == self._current_checkpoint:
+                            skipped = True
+                        else:
+                            if self.reload_fn is not None:
+                                t0 = time.perf_counter()
+                                self.reload_fn(ckpt)
+                                dt_s = time.perf_counter() - t0
+                            with self._stats_lock:
+                                self._reloads += 1
+                                self._reload_ms_total += dt_s * 1000.0
+                                self._current_checkpoint = ckpt
+                    _send_msg(
+                        conn,
+                        {
+                            "ok": True,
+                            "checkpoint": ckpt,
+                            "reload_s": round(dt_s, 4),
+                            "skipped": skipped,
+                        },
+                    )
                 elif op == "stats":
                     _send_msg(conn, {"ok": True, "stats": self.stats()})
                 elif op == "ping":
@@ -297,7 +446,14 @@ class MicroBatchPolicyServer:
             p95_ms = ms[int(0.95 * (len(ms) - 1))] if ms else 0.0
             return {
                 "batches": self._batches,
+                "adaptive_wait": self._window is not None,
+                "collect_s": round(self._collect_s, 5),
+                "gap_samples": self._window.gap_samples if self._window else 0,
+                "prediction_batches": self._prediction_batches,
+                "slot_utilization": round(self._requests / max(1, self._batches * self.max_batch_size), 5),
                 "requests": self._requests,
+                "padded_slots": self._padded_slots,
+                "canonical_batch": self.canonical_batch,
                 "avg_batch_size": round(self._requests / max(1, self._batches), 3),
                 "max_batch_size_seen": self._max_seen_batch,
                 "active_clients": self._active_clients,
@@ -305,6 +461,7 @@ class MicroBatchPolicyServer:
                 "mean_infer_ms": round(mean_ms, 3),
                 "p95_infer_ms": round(p95_ms, 3),
                 "reloads": self._reloads,
+                "reload_ms_total": round(self._reload_ms_total, 2),
                 "current_checkpoint": self._current_checkpoint,
             }
 
@@ -316,7 +473,11 @@ class MicroBatchPolicyClient:
         self.socket_path = Path(socket_path)
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.settimeout(float(timeout_s))
-        self._sock.connect(str(self.socket_path))
+        try:
+            self._sock.connect(str(self.socket_path))
+        except OSError:
+            self._sock.close()
+            raise
         self._shms: dict[str, tuple[shared_memory.SharedMemory, int]] = {}
         self._closed = False
 
@@ -339,6 +500,7 @@ class MicroBatchPolicyClient:
         obs: dict[str, Any] | None = None,
         *,
         frames: dict[str, Any] | None = None,
+        expected_checkpoint: str | Path | None = None,
     ) -> dict[str, Any]:
         """Submit one observation (optionally with zero-copy SHM image frames) for batched inference."""
         shm_meta: dict[str, dict[str, Any]] = {}
@@ -364,7 +526,10 @@ class MicroBatchPolicyClient:
                     "dtype": dtype,
                     "nbytes": nbytes,
                 }
-        _send_msg(self._sock, {"op": "act", "obs": dict(obs or {}), "shm_frames": shm_meta})
+        packet = {"op": "act", "obs": dict(obs or {}), "shm_frames": shm_meta}
+        if expected_checkpoint is not None:
+            packet["expected_checkpoint"] = str(expected_checkpoint)
+        _send_msg(self._sock, packet)
         resp = _recv_msg(self._sock)
         if not resp.get("ok"):
             raise RuntimeError(f"MicroBatchPolicyServer error: {resp.get('error')}")
@@ -411,6 +576,8 @@ def serve_policy(
     max_batch_size: int = 12,
     max_wait_ms: float = 3.0,
     reload_fn: Callable[[str], None] | None = None,
+    canonical_batch: bool = False,
+    adaptive_wait: bool = False,
     blocking: bool = False,
 ) -> MicroBatchPolicyServer:
     """Two-line helper to expose any batched VLA policy over local zero-copy SHM IPC."""
@@ -420,6 +587,8 @@ def serve_policy(
         max_batch_size=max_batch_size,
         max_wait_ms=max_wait_ms,
         reload_fn=reload_fn,
+        canonical_batch=canonical_batch,
+        adaptive_wait=adaptive_wait,
     )
     server.start()
     if blocking:

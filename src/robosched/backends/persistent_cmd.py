@@ -22,7 +22,6 @@ Protocol (worker -> stdout, one JSON object per line):
 
 from __future__ import annotations
 
-import json
 import os
 import signal
 import subprocess
@@ -39,6 +38,7 @@ from robosched.backends.command import (
     load_items_jsonl,
     parse_task_list,
 )
+from robosched.backends.worker_io import WorkerClosed, WorkerIO, WorkerTimeout
 from robosched.core.types import WorkItemSpec
 
 
@@ -71,7 +71,8 @@ class _PersistentWorkerSlot:
         self.set_cuda_visible_devices = set_cuda_visible_devices
         self.max_restarts = max(0, int(max_restarts))
         self._lock = threading.Lock()
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._io: WorkerIO | None = None
         self._active_checkpoint: str | None = None
         self._active_checkpoint_path: str | None = None
         self.restarts = 0
@@ -79,6 +80,7 @@ class _PersistentWorkerSlot:
     def start(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
             return
+        self.stop(force=True)
         self.cancel_dir.mkdir(parents=True, exist_ok=True)
         cmd = format_shell_cmd(
             self.cmd_template,
@@ -103,73 +105,54 @@ class _PersistentWorkerSlot:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            bufsize=0,
             start_new_session=True,
         )
+        self._io = WorkerIO(self._proc, self.worker_id)
+        self._active_checkpoint = None
+        self._active_checkpoint_path = None
 
-    def _send(self, msg: dict[str, Any]) -> None:
-        assert self._proc is not None and self._proc.stdin is not None
-        self._proc.stdin.write(json.dumps(msg) + "\n")
-        self._proc.stdin.flush()
+    def _deadline(self):
+        return None if self.timeout_s is None else time.monotonic() + self.timeout_s
 
-    def _read_json_line(self) -> dict[str, Any]:
-        assert self._proc is not None and self._proc.stdout is not None
+    def _switch(self, checkpoint_id, checkpoint_path, deadline):
+        self.start()
+        if (self._active_checkpoint, self._active_checkpoint_path) == (checkpoint_id, checkpoint_path):
+            return 0.0
+        t0 = time.monotonic()
+        assert self._io is not None
+        self._io.send({"cmd": "switch_checkpoint", "checkpoint_id": checkpoint_id,
+                       "checkpoint": checkpoint_path}, deadline)
         while True:
-            line = self._proc.stdout.readline()
-            if not line:
-                rc = self._proc.poll()
-                err = ""
-                if self._proc.stderr is not None:
-                    try:
-                        err = self._proc.stderr.read()[-1000:]
-                    except Exception:
-                        pass
-                raise RuntimeError(
-                    f"Persistent worker {self.worker_id} exited unexpectedly (rc={rc}): {err.strip()}"
-                )
-            text = line.strip()
-            if not text.startswith("{"):
-                continue
-            try:
-                obj = json.loads(text)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(obj, dict):
-                return obj
+            msg = self._io.read(deadline)
+            if msg.get("type") in ("switch_ack", "ack", "ok"):
+                if msg.get("checkpoint_id", checkpoint_id) != checkpoint_id:
+                    raise RuntimeError("Mismatched checkpoint acknowledgement")
+                self._active_checkpoint = checkpoint_id
+                self._active_checkpoint_path = checkpoint_path
+                return float(msg.get("reload_s", time.monotonic() - t0))
+            if msg.get("type") == "error":
+                raise RuntimeError(f"Worker switch_checkpoint error: {msg.get('error')}")
 
     def switch_checkpoint(self, checkpoint_id: str, checkpoint_path: str | None) -> float:
         with self._lock:
-            self.start()
-            if self._active_checkpoint == checkpoint_id:
-                return 0.0
-            t0 = time.monotonic()
-            self._send(
-                {
-                    "cmd": "switch_checkpoint",
-                    "checkpoint_id": checkpoint_id,
-                    "checkpoint": checkpoint_path,
-                }
-            )
-            while True:
-                msg = self._read_json_line()
-                if msg.get("type") in ("switch_ack", "ack", "ok"):
-                    self._active_checkpoint = checkpoint_id
-                    self._active_checkpoint_path = checkpoint_path
-                    return float(msg.get("reload_s", time.monotonic() - t0))
-                if msg.get("type") == "error":
-                    raise RuntimeError(f"Worker switch_checkpoint error: {msg.get('error')}")
+            try:
+                return self._switch(checkpoint_id, checkpoint_path, self._deadline())
+            except BaseException:
+                self.stop(force=True)
+                raise
 
     def _run_item_once(
         self,
         item: WorkItemSpec,
         *,
+        deadline: float | None,
         checkpoint_path: str | None = None,
         progress_cb: Callable[[str, int, int | None], None] | None = None,
     ) -> dict[str, Any]:
-        self.start()
         t0 = time.monotonic()
-        self._send(
+        assert self._io is not None
+        self._io.send(
             {
                 "cmd": "run",
                 "item_id": item.item_id,
@@ -179,19 +162,17 @@ class _PersistentWorkerSlot:
                 "checkpoint": checkpoint_path,
                 "suite_id": item.suite_id,
                 "policy_seed": item.effective_policy_seed(),
+                "env_seed": item.effective_env_seed(),
                 "deterministic": item.deterministic,
                 "max_steps": item.max_steps,
                 "payload": dict(item.payload),
-            }
+            },
+            deadline,
         )
         while True:
-            if self.timeout_s is not None and (time.monotonic() - t0) > self.timeout_s:
-                self.stop(force=True)
-                raise RuntimeError(
-                    f"Persistent worker {self.worker_id} timed out after {self.timeout_s}s "
-                    f"on item {item.item_id}"
-                )
-            msg = self._read_json_line()
+            msg = self._io.read(deadline)
+            if msg.get("item_id", item.item_id) != item.item_id:
+                raise RuntimeError(f"Mismatched reply for {item.item_id}")
             mtype = msg.get("type", "result")
             if mtype == "progress":
                 if progress_cb is not None:
@@ -204,20 +185,25 @@ class _PersistentWorkerSlot:
                 raise RuntimeError(
                     f"Persistent worker {self.worker_id} error on {item.item_id}: {msg.get('error')}"
                 )
+            if mtype != "result":
+                raise RuntimeError(f"Unexpected persistent worker reply type: {mtype}")
             # Terminal result!
             elapsed = time.monotonic() - t0
             if "records" in msg and isinstance(msg["records"], list):
-                return {
+                out = {
                     "item_id": item.item_id,
                     "group_id": item.group_id,
                     "checkpoint_id": item.checkpoint_id,
                     "worker_id": self.worker_id,
                     "records": msg["records"],
                 }
+                if isinstance(msg.get("metadata"), dict):
+                    out["metadata"] = msg["metadata"]
+                return out
             rec: dict[str, Any] = {
                 "record_id": str(msg.get("record_id") or f"{item.item_id}-r0"),
                 "group_id": item.group_id,
-                "success": bool(msg.get("success", False)),
+                "success": msg.get("success", False),
                 "steps": max(1, int(msg.get("steps", 1))),
                 "elapsed_s": float(msg.get("elapsed_s", elapsed)),
                 "metrics": dict(msg.get("metrics") or {}),
@@ -228,13 +214,16 @@ class _PersistentWorkerSlot:
                 rec["max_steps"] = int(msg.get("max_steps") or item.max_steps or 0)
             if msg.get("cancelled"):
                 rec["cancelled"] = True
-            return {
+            out = {
                 "item_id": item.item_id,
                 "group_id": item.group_id,
                 "checkpoint_id": item.checkpoint_id,
                 "worker_id": self.worker_id,
                 "records": [rec],
             }
+            if isinstance(msg.get("metadata"), dict):
+                out["metadata"] = msg["metadata"]
+            return out
 
     def run_item(
         self,
@@ -244,63 +233,53 @@ class _PersistentWorkerSlot:
         progress_cb: Callable[[str, int, int | None], None] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
-            attempts = 0
-            while True:
+            deadline = self._deadline()
+            checkpoint = self._active_checkpoint
+            path = self._active_checkpoint_path
+            for attempt in range(self.max_restarts + 1):
                 try:
-                    return self._run_item_once(
-                        item,
-                        checkpoint_path=checkpoint_path,
-                        progress_cb=progress_cb,
-                    )
-                except (RuntimeError, BrokenPipeError, OSError) as exc:
-                    crashed = self._proc is None or self._proc.poll() is not None
-                    if not crashed or attempts >= self.max_restarts:
-                        raise
-                    attempts += 1
-                    self.restarts += 1
-                    self.stop(force=True)
                     self.start()
-                    if self._active_checkpoint is not None:
-                        prev_ck = self._active_checkpoint
-                        prev_path = self._active_checkpoint_path
-                        self._active_checkpoint = None
-                        self._send(
-                            {
-                                "cmd": "switch_checkpoint",
-                                "checkpoint_id": prev_ck,
-                                "checkpoint": prev_path,
-                            }
-                        )
-                        while True:
-                            ack = self._read_json_line()
-                            if ack.get("type") in ("switch_ack", "ack", "ok"):
-                                self._active_checkpoint = prev_ck
-                                break
-                            if ack.get("type") == "error":
-                                raise exc
+                    if checkpoint is not None and self._active_checkpoint is None:
+                        self._switch(checkpoint, path, deadline)
+                    return self._run_item_once(
+                        item, deadline=deadline, checkpoint_path=checkpoint_path, progress_cb=progress_cb,
+                    )
+                except WorkerTimeout as exc:
+                    self.stop(force=True)
+                    raise WorkerTimeout(f"{exc} after {self.timeout_s}s on item {item.item_id}") from exc
+                except (RuntimeError, OSError) as exc:
+                    crashed = (isinstance(exc, (WorkerClosed, BrokenPipeError))
+                               or self._proc is None or self._proc.poll() is not None)
+                    self.stop(force=True)
+                    if not crashed or attempt >= self.max_restarts:
+                        raise
+                    self.restarts += 1
 
     def stop(self, *, force: bool = False) -> None:
-        proc = self._proc
-        self._proc = None
+        proc, pipes = self._proc, self._io
+        self._proc = self._io = None
         if proc is None:
             return
-        if not force and proc.poll() is None and proc.stdin is not None:
+        if not force and proc.poll() is None and pipes is not None:
             try:
-                proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
-                proc.stdin.flush()
-                proc.wait(timeout=3.0)
-            except Exception:
+                deadline = time.monotonic() + 3.0
+                pipes.send({"cmd": "shutdown"}, deadline)
+                proc.wait(timeout=max(0, deadline - time.monotonic()))
+            except (OSError, RuntimeError, subprocess.TimeoutExpired):
                 pass
         if proc.poll() is None:
             try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                os.killpg(proc.pid, signal.SIGKILL if force else signal.SIGTERM)
                 proc.wait(timeout=2.0)
-            except Exception:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception:
-                    pass
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 proc.wait()
+        if pipes is not None:
+            pipes.close()
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 try:
@@ -386,18 +365,22 @@ class PersistentCommandBackend(EvalBackend):
         scratch_dir.mkdir(parents=True, exist_ok=True)
         self._cancel_dir = scratch_dir / ".cancel"
         self._cancel_dir.mkdir(parents=True, exist_ok=True)
-        for wid in range(concurrency):
-            slot = _PersistentWorkerSlot(
-                worker_id=wid,
-                cmd_template=self.cmd_template,
-                gpu_device=gpu_device,
-                scratch_dir=scratch_dir,
-                cwd=self.cwd,
-                timeout_s=self.timeout_s,
-                set_cuda_visible_devices=self.set_cuda_visible_devices,
-            )
-            slot.start()
-            self._slots[wid] = slot
+        try:
+            for wid in range(concurrency):
+                slot = _PersistentWorkerSlot(
+                    worker_id=wid,
+                    cmd_template=self.cmd_template,
+                    gpu_device=gpu_device,
+                    scratch_dir=scratch_dir,
+                    cwd=self.cwd,
+                    timeout_s=self.timeout_s,
+                    set_cuda_visible_devices=self.set_cuda_visible_devices,
+                )
+                self._slots[wid] = slot
+                slot.start()
+        except BaseException:
+            self.teardown_node()
+            raise
 
     def cancel_item(self, item_id: str) -> bool:
         """Signal cooperative cancellation to persistent workers via lock-free flag file."""
@@ -411,13 +394,15 @@ class PersistentCommandBackend(EvalBackend):
             return False
 
     def switch_checkpoint(self, checkpoint_id: str, checkpoint_path: str | None = None) -> float:
-        if checkpoint_path is not None:
-            self._checkpoint_paths[checkpoint_id] = checkpoint_path
+        started = time.monotonic()
         max_reload = 0.0
         for slot in self._slots.values():
             dt = slot.switch_checkpoint(checkpoint_id, checkpoint_path)
             max_reload = max(max_reload, dt)
-        return max_reload
+        if checkpoint_path is not None:
+            self._checkpoint_paths[checkpoint_id] = checkpoint_path
+        # Sequential loads take the sum of their actual wall times.
+        return max(max_reload, time.monotonic() - started)
 
     def teardown_node(self) -> None:
         for slot in list(self._slots.values()):

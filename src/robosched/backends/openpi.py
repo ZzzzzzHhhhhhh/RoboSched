@@ -3,7 +3,7 @@
 Directly connects RoboSched's distributed scheduler to any model server speaking the
 standard OpenPI / Physical Intelligence (`pi0`, `pi0.5`, `OpenVLA-OFT`, `vla-eval`)
 WebSocket + msgpack wire protocol—while adding:
-- Deterministic `policy_seed` propagation for unbiased speculative tail backups
+- Separate environment reset and policy noise seeds
 - Action-chunk stride stepping (skipping redundant frame transfers within a chunk)
 - Live per-step progress callbacks feeding Coordinator's Censored-Bimodal Survival ERT
 """
@@ -11,11 +11,13 @@ WebSocket + msgpack wire protocol—while adding:
 from __future__ import annotations
 
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
 from robosched.backends.base import EvalBackend
 from robosched.core.types import WorkItemSpec
+from robosched import profiling
 
 
 class OpenPIWebSocketClient:
@@ -48,24 +50,38 @@ class OpenPIWebSocketClient:
             self._packer = msgpack.packb
             self._unpacker = msgpack.unpackb
 
-        self._ws = ws_connect(self.uri, open_timeout=self.timeout_s, max_size=None)
-        # Standard OpenPI handshake: server immediately sends metadata msgpack frame.
-        raw_meta = self._ws.recv()
-        if isinstance(raw_meta, (bytes, bytearray)):
+        self.close()
+        self._ws = ws_connect(self.uri, open_timeout=self.timeout_s,
+                              close_timeout=min(10.0, self.timeout_s), max_size=None)
+        self.server_metadata = {}
+        try:
+            raw_meta = self._ws.recv(timeout=self.timeout_s)
+            if isinstance(raw_meta, str):
+                raise RuntimeError(f"OpenPI handshake error: {raw_meta}")
             meta = self._unpacker(raw_meta)
             if isinstance(meta, dict):
                 self.server_metadata = meta
-        return self.server_metadata
+            return self.server_metadata
+        except BaseException:
+            self.close()
+            raise
 
     def infer(self, obs: dict[str, Any]) -> dict[str, Any]:
         if self._ws is None:
-            self.connect()
-        payload = self._packer(obs)
-        self._ws.send(payload)
-        raw = self._ws.recv()
-        if isinstance(raw, str):
-            raise RuntimeError(f"OpenPI server error: {raw}")
-        resp = self._unpacker(raw)
+            profiling.call("openpi.connect", self.connect)
+        try:
+            payload = profiling.call("openpi.encode", self._packer, obs)
+            profiling.count("request_bytes", len(payload))
+            profiling.call("openpi.send", self._ws.send, payload)
+            raw = profiling.call("openpi.receive", self._ws.recv, timeout=self.timeout_s)
+            if isinstance(raw, str):
+                raise RuntimeError(f"OpenPI server error: {raw}")
+            profiling.count("response_bytes", len(raw))
+            resp = profiling.call("openpi.decode", self._unpacker, raw)
+        except BaseException:
+            # A late response must not be paired with the following observation.
+            self.close()
+            raise
         if not isinstance(resp, dict):
             return {"actions": resp}
         return resp
@@ -92,12 +108,17 @@ class OpenPIEpisodeBackend(EvalBackend):
         policy_client_factory: Callable[[str, int], Any],
         action_chunk_horizon: int = 8,
         progress_stride: int = 16,
+        reuse_policy_client: bool = False,
         benchmark: str = "openpi",
         suite: str = "default",
     ) -> None:
         self._items = list(items)
         self._env_factory = env_factory
         self._policy_client_factory = policy_client_factory
+        if type(reuse_policy_client) is not bool:
+            raise TypeError("reuse_policy_client must be boolean")
+        self.reuse_policy_client = reuse_policy_client
+        self._idle = {}
         self.action_chunk_horizon = max(1, int(action_chunk_horizon))
         self.progress_stride = max(1, int(progress_stride))
         self.benchmark = benchmark
@@ -110,6 +131,45 @@ class OpenPIEpisodeBackend(EvalBackend):
     def list_items(self) -> list[WorkItemSpec]:
         return list(self._items)
 
+    @contextmanager
+    def _client(self, gpu, worker_id, checkpoint):
+        # The agent never runs two episodes concurrently in one worker slot.
+        key = (gpu, worker_id)
+        cached = self._idle.pop(key, None)
+        if cached is not None and cached[0] != checkpoint:
+            self._close(cached[1])
+            cached = None
+        if cached is not None:
+            client = cached[1]
+            profiling.count("clients_reused")
+        else:
+            client = profiling.call("openpi.client", self._policy_client_factory, gpu, worker_id)
+        try:
+            yield client
+        except BaseException:
+            self._close(client)
+            raise
+        if self.reuse_policy_client:
+            self._idle[key] = (checkpoint, client)
+        else:
+            self._close(client)
+
+    @staticmethod
+    def _close(client):
+        if hasattr(client, "close"):
+            profiling.call("openpi.close", client.close)
+
+    def teardown_node(self):
+        with ExitStack() as stack:
+            while self._idle:
+                _, (_, client) = self._idle.popitem()
+                stack.callback(self._close, client)
+
+    def switch_checkpoint(self, checkpoint_id, checkpoint_path=None):
+        # The external endpoint is responsible for loading the weights.
+        self.teardown_node()
+        return 0.0
+
     def execute_item(
         self,
         item: WorkItemSpec,
@@ -119,27 +179,35 @@ class OpenPIEpisodeBackend(EvalBackend):
         scratch_dir: Path,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
-        env = self._env_factory(item, gpu_device)
-        client = self._policy_client_factory(gpu_device, worker_id)
-        max_steps = int(item.max_steps or getattr(env, "max_steps", 520))
-        seed = item.effective_policy_seed()
-        steps = 0
-        success = False
-        progress = 0.0
-        try:
-            obs = env.reset(seed=seed)
+        with ExitStack() as stack:
+            env = profiling.call("openpi.env", self._env_factory, item, gpu_device)
+            if hasattr(env, "close"):
+                stack.callback(env.close)
+            client = stack.enter_context(self._client(gpu_device, worker_id, item.checkpoint_id))
+            max_steps = int(item.max_steps or getattr(env, "max_steps", 520))
+            seed = item.effective_policy_seed()
+            steps = 0
+            success = False
+            progress = 0.0
+            obs = profiling.call("openpi.reset", env.reset, seed=item.effective_env_seed())
+            infer = profiling.bind("openpi.infer", client.infer)
+            step = profiling.bind("openpi.step", env.step)
             while steps < max_steps:
                 query = dict(obs) if isinstance(obs, dict) else {"observation": obs}
-                query.setdefault("policy_seed", seed)
+                query["policy_seed"] = seed
                 query.setdefault("step", steps)
-                resp = client.infer(query)
+                resp = infer(query)
                 actions = resp.get("actions", resp.get("action"))
+                if actions is None:
+                    raise ValueError("Missing action chunk")
                 if not isinstance(actions, (list, tuple)) and not hasattr(actions, "__len__"):
                     actions = [actions]
                 chunk = list(actions)[: self.action_chunk_horizon]
+                if not chunk:
+                    raise ValueError("Policy returned an empty action chunk")
                 done = False
                 for act in chunk:
-                    obs, _rew, done, info = env.step(act)
+                    obs, _rew, done, info = step(act)
                     steps += 1
                     info_d = info if isinstance(info, dict) else {}
                     if info_d.get("success"):
@@ -152,11 +220,6 @@ class OpenPIEpisodeBackend(EvalBackend):
                     self._progress_cb(item.item_id, steps, max_steps)
                 if done:
                     break
-        finally:
-            if hasattr(env, "close"):
-                env.close()
-            if hasattr(client, "close"):
-                client.close()
 
         elapsed_s = time.monotonic() - t0
         if success:

@@ -69,7 +69,9 @@ def empirical_bernstein_cs(
 
     xs = [min(1.0, max(0.0, float(v))) for v in values]
     mean = sum(xs) / n
-    a = min(0.5, max(1e-9, float(alpha)))
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must lie in (0,1)")
+    a = float(alpha)
     thresh = math.log(2.0 / a)
     c_cap = 0.75
 
@@ -172,7 +174,8 @@ def stratified_kl_mixture_cs(
     """Exact anytime-valid confidence sequence for G-task stratified rounds via
     Hoeffding/AM-GM + Beta(1/2, 1/2) Jeffreys-mixture supermartingale.
 
-    Valid simultaneously for ALL t >= 1 and arbitrary bounded X_{r,g} in [0, 1]
+    Requires conditional independence across groups and a stable conditional
+    suite mean across rounds. Allows bounded X_{r,g} in [0, 1]
     (binary success or continuous progress, heterogeneous per-task means).
     """
     t = len(round_means)
@@ -184,7 +187,9 @@ def stratified_kl_mixture_cs(
     n_eff = float(g * t)
     s_eff = min(n_eff, max(0.0, sum(xs) * g))
     mean = s_eff / n_eff
-    a = min(0.5, max(1e-9, float(alpha)))
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must lie in (0,1)")
+    a = float(alpha)
     thresh = math.log(1.0 / a)
     log_num = _log_beta(s_eff + 0.5, n_eff - s_eff + 0.5) - _log_beta(0.5, 0.5)
 
@@ -205,7 +210,7 @@ def stratified_kl_mixture_cs(
                 left = mid
             else:
                 right = mid
-        lo = right
+        lo = left
 
     hi = 1.0
     if mean < 1.0:
@@ -216,7 +221,7 @@ def stratified_kl_mixture_cs(
                 right = mid
             else:
                 left = mid
-        hi = left
+        hi = right
 
     return mean, max(0.0, min(1.0, lo)), max(0.0, min(1.0, hi))
 
@@ -236,7 +241,9 @@ def pairwise_stratified_betting_evalue(
         (rejected, max_log_evalue, log_threshold)
     """
     r_common = min(len(rounds_a), len(rounds_b))
-    a = min(0.5, max(1e-12, float(alpha_pair)))
+    if not 0 < alpha_pair < 1:
+        raise ValueError("alpha_pair must lie in (0,1)")
+    a = float(alpha_pair)
     log_thresh = math.log(1.0 / a)
     if r_common < max(1, int(min_rounds)):
         return False, 0.0, log_thresh
@@ -284,6 +291,9 @@ class CheckpointStats:
     total_items: int
     task_groups: list[str]
     item_round_index: dict[str, int] = field(default_factory=dict)
+    item_groups: dict[str, str] = field(default_factory=dict)
+    precision_reached: bool = False
+    selection_stopped: bool = False
     per_group_slots: dict[str, dict[int, float]] = field(default_factory=dict)
     per_group_scores: dict[str, list[float]] = field(default_factory=dict)
     completed_items: int = 0
@@ -302,7 +312,11 @@ class CheckpointStats:
         *,
         item_id: str | None = None,
     ) -> None:
-        val = min(1.0, max(0.0, float(score)))
+        val = float(score)
+        if not 0.0 <= val <= 1.0 or group_id not in self.task_groups:
+            raise ValueError("invalid group or score outside [0, 1]")
+        if item_id is not None and self.item_groups.get(item_id) != group_id:
+            raise ValueError(f"unknown or mismatched canonical item {item_id}")
         slots = self.per_group_slots.setdefault(group_id, {})
         if item_id is not None and item_id in self.item_round_index:
             r_idx = self.item_round_index[item_id]
@@ -310,6 +324,8 @@ class CheckpointStats:
             r_idx = 0
             while r_idx in slots:
                 r_idx += 1
+        if r_idx in slots:
+            raise ValueError(f"duplicate observation {item_id}")
         slots[r_idx] = val
         # Keep backward-compatible ordered score list up to the highest contiguous prefix.
         seq = self.per_group_scores.setdefault(group_id, [])
@@ -371,6 +387,9 @@ class CheckpointStats:
             "ci_low": round(self.ci_low, 4),
             "ci_high": round(self.ci_high, 4),
             "pruned": self.pruned,
+            "precision_reached": self.precision_reached,
+            "sampling_stopped": self.pruned or self.precision_reached or self.selection_stopped,
+            "selection_stopped": self.selection_stopped,
             "prune_reason": self.prune_reason,
             "pruned_items_saved": self.pruned_items_saved,
         }
@@ -398,7 +417,9 @@ class CheckpointSAVIController:
         margin: float = 0.0,
         target_half_width: float | None = None,
     ) -> None:
-        self.alpha = min(0.5, max(1e-6, float(alpha)))
+        if not 0 < alpha < 1 or not 1 <= top_k <= len(checkpoint_items) or min_rounds < 1:
+            raise ValueError("invalid alpha, top_k or minimum round count")
+        self.alpha = float(alpha)
         self.top_k = max(1, int(top_k))
         self.min_rounds = max(1, int(min_rounds))
         self.margin = max(0.0, float(margin))
@@ -416,6 +437,8 @@ class CheckpointSAVIController:
                 g = str(it["group_id"])
                 iid = str(it["item_id"])
                 idx = per_group_counter.get(g, 0)
+                if iid in round_map:
+                    raise ValueError(f"duplicate ID {iid}")
                 round_map[iid] = idx
                 per_group_counter[g] = idx + 1
             self.stats[ck_id] = CheckpointStats(
@@ -423,6 +446,7 @@ class CheckpointSAVIController:
                 total_items=len(items),
                 task_groups=groups,
                 item_round_index=round_map,
+                item_groups={str(it["item_id"]): str(it["group_id"]) for it in items},
             )
         m = max(1, len(self.stats))
         if m == 1:
@@ -444,9 +468,12 @@ class CheckpointSAVIController:
         """Record one completed episode score and return any newly triggered prune events."""
         st = self.stats.get(checkpoint_id)
         if st is None:
-            return []
+            raise ValueError(f"unknown checkpoint {checkpoint_id}")
         st.record_observation(group_id, score, item_id=item_id)
+        old_rounds = st.complete_rounds
         st.update_bounds(self.alpha_each)
+        if st.complete_rounds == old_rounds:
+            return []
         return self._evaluate_stopping()
 
     def _evaluate_stopping(self) -> list[dict[str, Any]]:
@@ -502,9 +529,10 @@ class CheckpointSAVIController:
 
             if (
                 self.target_half_width is not None
+                and not st.precision_reached
                 and ((st.ci_high - st.ci_low) * 0.5) <= self.target_half_width
             ):
-                st.pruned = True
+                st.precision_reached = True
                 st.prune_reason = (
                     f"precision_reached: half_width={(st.ci_high - st.ci_low)*0.5:.4f} "
                     f"<= {self.target_half_width:.4f}"
@@ -523,7 +551,13 @@ class CheckpointSAVIController:
             st.pruned_items_saved += max(0, int(count))
 
     def summary(self) -> dict[str, Any]:
+        retained = sorted(k for k, st in self.stats.items() if not st.pruned)
         return {
+            "target": "population_mean",
+            "decision": "identified" if len(retained) == self.top_k else "unresolved",
+            "retained": retained,
+            "eliminated": sorted(k for k, st in self.stats.items() if st.pruned),
+            "precision_stopped": sorted(k for k, st in self.stats.items() if st.precision_reached),
             "alpha": self.alpha,
             "alpha_each": round(self.alpha_each, 6),
             "alpha_pair": round(self.alpha_pair, 6),

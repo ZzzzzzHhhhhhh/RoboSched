@@ -1,0 +1,197 @@
+"""Worker-level reuse of a single resident task, with a shared unleased backlog."""
+
+from __future__ import annotations
+
+from collections import Counter, deque
+from typing import Any
+
+from .adaptive import Controller
+
+
+class AffinityQueue:
+    """Only call while holding the coordinator lock.
+
+    Each worker owns at most one lease and one hint, the last *completed* task.
+    An outstanding item never reserves the rest of its group. Idle workers
+    may split the tail if all remaining groups already have an active worker.
+    """
+
+    def __init__(self, items: dict[str, dict[str, Any]], *, tail="split"):
+        if tail not in ("split", "wait", "adaptive"):
+            raise ValueError("affinity tail must be split, wait or adaptive")
+        self.tail = tail
+        self.controller = Controller() if tail == "adaptive" else None
+        self.items = items
+        self.pending = {}
+        self.routes = {}
+        self.resident = {}
+        # Explicit simulator-only cache hints, never checkpoint or policy state.
+        self.sim_cache = {}
+
+    def key(self, item_id):
+        item = self.items[item_id]
+        return (
+            item.get("checkpoint_id", "default"),
+            item.get("suite_id", "default"),
+            item["group_id"],
+        )
+
+    def load(self, ids):
+        self.pending.clear()
+        for iid in ids:
+            self.pending.setdefault(self.key(iid), deque()).append(iid)
+
+    def forget_node(self, node_id):
+        if self.controller is not None:
+            self.controller.forget(node_id)
+        for slot in list(self.resident):
+            if slot[0] == node_id:
+                del self.resident[slot]
+        for slot in list(self.sim_cache):
+            if slot[0] == node_id:
+                del self.sim_cache[slot]
+
+    def reclaim(self, ids):
+        for iid in reversed(ids):
+            if self.controller is not None:
+                self.controller.cold.discard(iid)
+            slot = self.routes.pop(iid, None)
+            if slot:
+                self.resident.pop(slot, None)
+                self.sim_cache.pop(slot, None)
+            self.pending.setdefault(self.key(iid), deque()).appendleft(iid)
+
+    def prune(self, ids):
+        for key, queue in list(self.pending.items()):
+            self.pending[key] = deque(iid for iid in queue if iid not in ids)
+            if not self.pending[key]:
+                del self.pending[key]
+
+    def validate(self, node_id, iid, worker_id):
+        if type(worker_id) is not int or self.routes.get(iid) != (node_id, worker_id):
+            raise ValueError(f"Affinity completion from unexpected worker for {iid}")
+
+    def complete(self, iid, metadata=None):
+        slot = self.routes.pop(iid)
+        key = self.key(iid)
+        self.resident[slot] = key
+        self.sim_cache.pop(slot, None)
+        cached = metadata.get("robosched_env_cache_v1") if isinstance(metadata, dict) else None
+        if (isinstance(cached, list) and 0 < len(cached) <= 128
+                and all(isinstance(g, str) for g in cached) and key[2] in cached):
+            self.sim_cache[slot] = (key[1], tuple(cached))
+
+    def _match_cached(self, idle, groups, checkpoint):
+        """Pick an actual warm task, including on a drained checkpoint change.
+
+        Start with slots having fewer choices. Prefer disjoint tasks on the
+        first pass, then allow repeat owners of a large group. A hint cannot
+        bypass a lease, modify its checkpoint, or change the task payload.
+        """
+        choices = {}
+        for slot in idle:
+            if slot not in self.sim_cache:
+                continue
+            suite, names = self.sim_cache[slot]
+            keys = [(checkpoint, suite, g) for g in names]
+            choices[slot] = [key for key in keys if key in groups]
+        covered = set()
+        for slot in sorted(choices, key=lambda w: len(choices[w])):
+            if choices[slot]:
+                key = min(choices[slot], key=lambda k: (k in covered, -len(self.pending[k])))
+                self.resident[slot] = key
+                covered.add(key)
+
+    def reserve(
+        self,
+        node_id,
+        width,
+        want,
+        checkpoint,
+        *,
+        node=None,
+        estimator=None,
+        now=0.0,
+        emit=None,
+    ):
+        """Return (worker, item, locality) assignments for one checkpoint."""
+        if not self.pending or want <= 0:
+            return []
+        occupied = set(self.routes.values())
+        idle = [(node_id, i) for i in range(width) if (node_id, i) not in occupied]
+        if not idle:
+            return []
+        active = Counter(self.key(iid) for iid in self.routes)
+        groups = {key for key in self.pending if key[0] == checkpoint}
+        if not groups:
+            # Avoid swapping out weights under another running worker.
+            if len(idle) != width:
+                return []
+            checkpoint = next(iter(self.pending))[0]
+            groups = {key for key in self.pending if key[0] == checkpoint}
+        if self.sim_cache:
+            self._match_cached(idle, groups, checkpoint)
+        pairs = []
+
+        def bind(slot, key, reason):
+            iid = self.pending[key].popleft()
+            if not self.pending[key]:
+                del self.pending[key]
+                groups.remove(key)
+            self.resident.pop(slot, None)
+            self.sim_cache.pop(slot, None)
+            self.routes[iid] = slot
+            active[key] += 1
+            pairs.append((slot[1], iid, reason))
+
+        # Bound coordinator lock time for large manifests. Use the existing
+        # linear-time rule outside the planning window and learn throughout.
+        if (
+            self.controller is not None
+            and node is not None
+            and estimator is not None
+            and width <= 16
+            and sum(len(self.pending[k]) for k in groups) <= 64
+        ):
+            self.controller.dispatch(
+                self, node, estimator, now, idle, groups, want, bind, emit
+            )
+            return pairs
+
+        # Match the whole idle set first. A cold slot must never take the last
+        # item of a task that could have been served by another idle warm slot.
+        cold = []
+        for slot in idle:
+            key = self.resident.get(slot)
+            if key in groups:
+                bind(slot, key, "hit")
+                if len(pairs) == want:
+                    return pairs
+            else:
+                cold.append(slot)
+
+        if self.tail == "wait":
+            # Preserve ownership across the interval between an acknowledged
+            # completion and the owner's next pull. Drain and failure release it.
+            groups.difference_update(active)
+            groups.difference_update(self.resident.values())
+
+        # Keep busy tasks on their owners while untouched work exists. When
+        # splitting becomes necessary, favor the least replicated group, then
+        # the largest backlog, then original manifest order.
+        for slot in cold:
+            if not groups or len(pairs) == want:
+                break
+            key = min(
+                groups,
+                key=lambda k: (
+                    active[k],
+                    -len(self.pending[k]),
+                    self.items[self.pending[k][0]]["ordinal"],
+                    self.pending[k][0],
+                ),
+            )
+            bind(slot, key, "split" if active[key] else "cold")
+            if self.tail == "wait":
+                groups.discard(key)
+        return pairs

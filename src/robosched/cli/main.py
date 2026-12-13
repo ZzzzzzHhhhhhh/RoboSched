@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from robosched import __version__
-from robosched.cli.analyze import format_gantt, print_analysis
+from robosched.cli.pairs import audit_pairs
+from robosched.cli.analyze import format_gantt, format_profile, print_analysis
 from robosched.cli.doctor import run_doctor
 from robosched.cli.launcher import parse_slowdown_spec, resolve_nodes, run_distributed
 from robosched.cli.replay import run_replay_suite
@@ -88,6 +89,8 @@ def _add_common_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-gpus", type=int, default=None)
     p.add_argument("--model-vram-gib", type=float, default=None)
     p.add_argument("--reserve-vram-gib", type=float, default=None)
+    p.add_argument("--tune-concurrency", action="store_true", default=None,
+                   help="Compare two live lease caps on long, exact, single-model RoboScope runs")
     p.add_argument("--elastic-gpu", action="store_true", default=None)
     p.add_argument("--port", type=int, default=None)
     # Scheduler, statistical & resilience options
@@ -97,10 +100,16 @@ def _add_common_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cost-cache", type=Path, default=None)
     p.add_argument("--min-steal-gain-s", type=float, default=None)
     p.add_argument("--locality-block-size", type=int, default=None)
+    p.add_argument("--affinity-tail", choices=("split","wait","adaptive"), default=None,
+                   help="worker_affinity only: split, wait for the owner, or compare predicted finish times")
     p.add_argument("--rebalance-interval-s", type=float, default=None)
     p.add_argument("--speculative-tail", action="store_true", default=None)
     p.add_argument("--speculative-mode", choices=SPECULATIVE_MODES, default=None)
-    p.add_argument("--budget-mode", choices=("exact", "adaptive-savi"), default=None)
+    p.add_argument("--budget-mode", choices=("exact", "adaptive-savi", "finite-paired", "finite-logical"), default=None)
+    p.add_argument("--max-flips", type=int, default=None, help="Worst-case binary disagreements per checkpoint for finite-logical")
+    p.add_argument("--selection-only", action="store_true", default=None, help="Drain existing leases after identifying top-k")
+    p.add_argument("--savi-seed", type=int, default=None, help="Randomization seed for fixed tables")
+    p.add_argument("--protocol-id", default=None, help="Immutable model/data/code revision or content digest")
     p.add_argument("--savi-alpha", type=float, default=None)
     p.add_argument("--savi-top-k", type=int, default=None)
     p.add_argument("--savi-min-rounds", type=int, default=None)
@@ -111,6 +120,7 @@ def _add_common_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--local-scratch", type=Path, default=None)
     p.add_argument("--slowdown", action="append", default=[], help="node_id:after_s:target_K")
     p.add_argument("--allow-node-crash", action="store_true", default=None)
+    p.add_argument("--profile", action="store_true", default=None, help="Write profile.json with per-process stage timings")
     p.add_argument("--resume", action="store_true", default=None)
     p.add_argument("--status-interval-s", type=float, default=None)
 
@@ -156,21 +166,28 @@ def _resolve_run_kwargs(args: argparse.Namespace, cfg: dict[str, Any]) -> dict[s
         "start_mode": _pick(args.start_mode, cfg, "start_mode", "barrier"),
         "cost_cache": _pick_path(args.cost_cache, cfg, "cost_cache"),
         "min_steal_gain_s": float(_pick(args.min_steal_gain_s, cfg, "min_steal_gain_s", 0.5)),
+        "affinity_tail": _pick(args.affinity_tail, cfg, "affinity_tail", "split"),
         "locality_block_size": int(_pick(args.locality_block_size, cfg, "locality_block_size", 2)),
         "rebalance_interval_s": float(_pick(args.rebalance_interval_s, cfg, "rebalance_interval_s", 15.0)),
         "speculative_tail": bool(_pick(args.speculative_tail, cfg, "speculative_tail", False)),
         "speculative_mode": _pick(args.speculative_mode, cfg, "speculative_mode", None),
         "budget_mode": _pick(args.budget_mode, cfg, "budget_mode", "exact"),
+        "max_flips": int(_pick(args.max_flips, cfg, "max_flips", 0)),
+        "selection_only": bool(_pick(args.selection_only, cfg, "selection_only", False)),
+        "savi_seed": _pick(args.savi_seed, cfg, "savi_seed", None),
+        "protocol_id": _pick(args.protocol_id, cfg, "protocol_id", ""),
         "savi_alpha": float(_pick(args.savi_alpha, cfg, "savi_alpha", 0.05)),
         "savi_top_k": int(_pick(args.savi_top_k, cfg, "savi_top_k", 1)),
         "savi_min_rounds": int(_pick(args.savi_min_rounds, cfg, "savi_min_rounds", 4)),
         "savi_target_half_width": _pick(args.savi_target_half_width, cfg, "savi_target_half_width", None),
+        "tune_concurrency": bool(_pick(args.tune_concurrency, cfg, "tune_concurrency", False)),
         "elastic_gpu": bool(_pick(args.elastic_gpu, cfg, "elastic_gpu", False)),
         "reserve_vram_gib": float(_pick(args.reserve_vram_gib, cfg, "reserve_vram_gib", 4.0)),
         "stage_checkpoint_shm": bool(_pick(args.stage_checkpoint_shm, cfg, "stage_checkpoint_shm", False)),
         "lease_timeout_s": float(_pick(args.lease_timeout_s, cfg, "lease_timeout_s", 60.0)),
         "heartbeat_interval_s": float(_pick(args.heartbeat_interval_s, cfg, "heartbeat_interval_s", 2.0)),
         "resume": bool(_pick(args.resume, cfg, "resume", False)),
+        "profile": bool(_pick(args.profile, cfg, "profile", False)),
         "local_scratch_root": _pick_path(args.local_scratch, cfg, "local_scratch"),
         "slowdowns": slow_map,
         "allow_node_crash": bool(_pick(args.allow_node_crash, cfg, "allow_node_crash", False)),
@@ -246,10 +263,18 @@ def main(argv: list[str] | None = None) -> None:
         help="Run all checkpoints inside one barrier-free Coordinator with warm worker pools & SAVI support",
     )
 
+    p_pairs = sub.add_parser("audit-pairs", help="Check paired terminal outcomes against a full reference")
+    p_pairs.add_argument("reference", type=Path)
+    p_pairs.add_argument("candidate", type=Path)
+    p_pairs.add_argument("--out", type=Path)
+    p_pairs.add_argument("--require-trajectory", action="store_true",
+                         help="Exit nonzero unless all audited inputs, actions, states and outcomes match")
+
     # 4. analyze
     p_ana = sub.add_parser("analyze", help="Compare completed runs and audit integrity/agreement")
     p_ana.add_argument("run_dirs", nargs="+", type=Path)
     p_ana.add_argument("--baseline", type=Path, default=None)
+    p_ana.add_argument("--profile", action="store_true", help="Read per-process timings from profile.json")
 
     # 5. gantt
     p_gan = sub.add_parser("gantt", help="Render ASCII Gantt timeline for one or more runs")
@@ -311,7 +336,7 @@ def main(argv: list[str] | None = None) -> None:
     p_sl.add_argument("--runtime", default=None)
     p_sl.add_argument("--checkpoint", default=None)
     p_sl.add_argument("--policy-cmd", default=None)
-    p_sl.add_argument("--budget-mode", choices=("exact", "adaptive-savi"), default="exact")
+    p_sl.add_argument("--budget-mode", choices=("exact", "adaptive-savi", "finite-paired", "finite-logical"), default="exact")
     p_sl.add_argument("--speculative-mode", choices=SPECULATIVE_MODES, default="seed_coupled")
     p_sl.add_argument("--no-elastic-gpu", action="store_true")
     p_sl.add_argument("--python-exec", default="python3")
@@ -359,6 +384,8 @@ def main(argv: list[str] | None = None) -> None:
         base_kwargs = _resolve_run_kwargs(args, cfg)
         suites = args.suites or [base_kwargs["suite"]]
         labels = _unique_checkpoint_labels(list(args.checkpoints))
+        if (base_kwargs["budget_mode"].startswith("finite-") or base_kwargs["selection_only"]) and not args.continuous:
+            parser.error("fixed-table screening requires --continuous")
         if args.continuous:
             ck_map = {lbl: str(c) for lbl, c in zip(labels, args.checkpoints)}
             for s in suites:
@@ -389,8 +416,20 @@ def main(argv: list[str] | None = None) -> None:
                     kw["cost_cache"] = cache_by_suite.get(s)
                     run_distributed(output_dir=out_dir, nodes=nodes, **kw)
                     cache_by_suite[s] = out_dir / "cost_cache.json"
+    elif args.command == "audit-pairs":
+        paired = audit_pairs(args.reference, args.candidate)
+        if args.out:
+            args.out.write_text(json.dumps(paired, indent=2) + "\n", encoding="utf-8")
+            paired.pop("groups")
+        print(json.dumps(paired, indent=2))
+        if args.require_trajectory and not paired["trajectory_verified"]:
+            raise SystemExit(1)
     elif args.command == "analyze":
-        print_analysis(args.run_dirs, baseline_dir=args.baseline)
+        if args.profile:
+            for run_dir in args.run_dirs:
+                print(format_profile(run_dir))
+        else:
+            print_analysis(args.run_dirs, baseline_dir=args.baseline)
     elif args.command == "gantt":
         for d in args.run_dirs:
             print(format_gantt(d, width=args.width))

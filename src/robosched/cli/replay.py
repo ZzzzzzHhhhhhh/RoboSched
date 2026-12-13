@@ -7,8 +7,7 @@ synthetic workloads), supporting:
    `heft`, `work_stealing`, `late_speculative`, `cost_aware_rebalance`, `oracle`.
 2. Censored-bimodal success/timeout step trajectories with live step progress.
 3. Nonlinear micro-batch GPU throughput curve R_m(k) modeling tail batch collapse.
-4. Empirical Speculative Selection-Bias Audit (quantifying LATE's positive SR bias
-   on stochastic policies vs RoboSched's 0.00% bias under seed-coupled speculation).
+4. Synthetic sensitivity analysis of first-to-finish selection bias.
 5. Multi-checkpoint Serial Sweep vs Barrier-Free Continuous Sweep (Exact & SAVI).
 6. Large-scale 4 -> 256 heterogeneous GPU scaling studies with JSON & LaTeX export.
 """
@@ -34,8 +33,9 @@ from robosched.core.planner import (
     select_tail_steal,
     select_unguarded_steal,
 )
-from robosched.core.savi import CheckpointSAVIController
-from robosched.core.types import NodeState
+from robosched.cli.trace_sweep import replay_coordinated
+from robosched.core.service import Job, Service
+from robosched.core.types import NodeState, WorkItemSpec, derive_canonical_seed
 
 
 @dataclass
@@ -116,7 +116,7 @@ def generate_bimodal_workload(
                     "payload": {"task": gid, "ep": ep},
                     "expected_results": 1,
                     "max_steps": horizon,
-                    "policy_seed": abs(hash((checkpoint_id, iid))) & 0x7FFFFFFF,
+                    "policy_seed": derive_canonical_seed(f"{gid}-ep-{ep:04d}", "default"),
                     "deterministic": True,
                 }
             )
@@ -167,7 +167,10 @@ def compute_oracle_lower_bound(
 
     # Single-longest-episode lower bound on fastest node.
     max_item = float(max(true_steps.values()))
-    fastest_single = max(sp.rate_at(1, sp.startup_delay_s) for sp in node_specs)
+    fastest_single = max(
+        max(sp.rate_at(1, sp.startup_delay_s), sp.rate_at(1, sp.drift_at_s or 0.0))
+        for sp in node_specs
+    )
     return max(t_fluid, max_item / max(0.5, fastest_single))
 
 
@@ -205,7 +208,6 @@ def simulate_policy(
             spec_mode = "off"
 
     nodes: dict[str, NodeState] = {}
-    spec_by_id = {s.node_id: s for s in node_specs}
     first_ck = str(items[0].get("checkpoint_id", "default")) if items else "default"
     for s in node_specs:
         n = NodeState(
@@ -250,8 +252,17 @@ def simulate_policy(
         if policy in ("modulo", "work_stealing"):
             for nid, lst in plan_modulo(canonical_ids, sorted(nodes)).items():
                 nodes[nid].assigned_backlog = list(lst)
-        elif policy == "central_fifo":
+        elif policy in ("central_fifo", "central_lpt"):
             central_queue = list(canonical_ids)
+        else:
+            if policy == "speed_weighted":
+                initial = plan_speed_weighted(canonical_ids, nodes)
+            elif policy == "heft":
+                initial = plan_heft(canonical_ids, items_by_id, nodes, estimator, now_ts=0.0)
+            else:
+                initial = plan_cost_aware_lpt(canonical_ids, items_by_id, nodes, estimator, now_ts=0.0)
+            for nid, ids in initial.items():
+                nodes[nid].assigned_backlog = list(ids)
 
     # Event heap: (t_s, seq, ev_type, payload)
     heap: list[tuple[float, int, str, Any]] = []
@@ -277,18 +288,16 @@ def simulate_policy(
             seq += 1
             heapq.heappush(heap, (ready_t, seq, "node_ready", s.node_id))
 
+    service = Service(node_specs)
+    reload_until = dict.fromkeys(nodes, 0.0)
     def update_live_progress(t_s: float) -> None:
-        """Synthesize live intra-episode step progress for all in-flight items."""
-        for nid, n in nodes.items():
-            sp = spec_by_id[nid]
-            k_cur = max(1, len(n.leased_items))
-            r_cur = sp.rate_at(k_cur, t_s)
-            for iid, lts in n.leased_items.items():
-                st_now = min(true_steps[iid], int(max(0.0, t_s - lts) * r_cur))
-                n.inflight_progress[iid] = (st_now, items_by_id[iid].get("max_steps"))
+        for nid, jobs in service.running.items():
+            for iid, job in jobs.items():
+                step = max(0, int(true_steps[iid] - job.remaining))
+                nodes[nid].inflight_progress[iid] = (step, items_by_id[iid].get("max_steps"))
 
     def dispatch_one(nid: str, t_s: float) -> bool:
-        nonlocal seq, steals, spec_launches
+        nonlocal steals, spec_launches
         node = nodes[nid]
         if not node.ready or not free_workers[nid]:
             return False
@@ -379,16 +388,10 @@ def simulate_policy(
             node.checkpoint_switches += 1
             ck_pen = checkpoint_switch_s
 
-        steps = true_steps[iid]
-        k_active = len(node.leased_items) + 1
-        rate = spec_by_id[nid].rate_at(k_active, t_s)
-        elapsed_s = (steps / rate) + (switch_overhead_s if was_sw else 0.0) + ck_pen
+        reload_until[nid] = max(reload_until[nid], t_s + ck_pen)
+        ready = reload_until[nid] + (switch_overhead_s if was_sw else 0.0)
         node.leased_items[iid] = t_s
-        seq += 1
-        heapq.heappush(
-            heap,
-            (t_s + elapsed_s, seq, "complete", (nid, wid, iid, elapsed_s, was_sw, k_active, is_spec)),
-        )
+        service.add(Job(nid, wid, iid, t_s, ready, float(true_steps[iid]), was_sw, is_spec))
         return True
 
     def try_dispatch_all(t_s: float) -> None:
@@ -398,10 +401,13 @@ def simulate_policy(
 
     try_dispatch_all(0.0)
     now_s = 0.0
-    while heap:
-        now_s, _, ev_type, ev_payload = heapq.heappop(heap)
-        if ev_type == "node_ready":
-            nid = ev_payload
+    while heap or service.running:
+        done = service.advance(heap[0][0] if heap else math.inf)
+        now_s = service.now
+        refill = set()
+        while heap and heap[0][0] <= now_s:
+            _, _, _, nid = heapq.heappop(heap)
+            refill.update(nodes)
             nodes[nid].ready = True
             nodes[nid].active_started_ts = now_s
             if phase == "main" and policy == "cost_aware_rebalance":
@@ -415,79 +421,86 @@ def simulate_policy(
                         unstarted, items_by_id, ready_nodes, estimator, now_ts=now_s, block_size=block_size
                     ).items():
                         ready_nodes[k].assigned_backlog = list(lst)
-            try_dispatch_all(now_s)
-            continue
 
-        nid, wid, iid, elapsed_s, was_sw, k_active, is_spec = ev_payload
-        node = nodes[nid]
-        node.leased_items.pop(iid, None)
-        node.inflight_progress.pop(iid, None)
-        free_workers[nid].append(wid)
+        for job, _ in done:
+            node = nodes[job.node]
+            node.leased_items.pop(job.item, None)
+            node.inflight_progress.pop(job.item, None)
+            free_workers[job.node].append(job.worker)
+            refill.add(job.node)
+        for job, k_active in done:
+            nid, iid = job.node, job.item
+            node = nodes[nid]
+            elapsed_s, was_sw, is_spec = now_s - job.start, job.switched, job.backup
+            if iid in spec_inflight:
+                for other in nodes.values():
+                    if iid in other.leased_items:
+                        cancelled = service.remove(other.node_id, iid)
+                        del other.leased_items[iid]
+                        other.inflight_progress.pop(iid, None)
+                        free_workers[other.node_id].append(cancelled.worker)
+                        refill.add(other.node_id)
+            if iid not in completed:
+                if is_spec and spec_inflight.get(iid) == nid:
+                    spec_wins += 1
+                spec_inflight.pop(iid, None)
+                completed.add(iid)
+                it = items_by_id[iid]
+                estimator.observe_completion(
+                    node,
+                    group_id=it["group_id"],
+                    work_units=float(true_steps[iid]),
+                    worker_elapsed_s=elapsed_s,
+                    now_ts=now_s,
+                    item_expected_results=1,
+                    was_task_switch=was_sw,
+                    success=succ_map.get(iid),
+                    max_steps=it.get("max_steps"),
+                    checkpoint_id=str(it.get("checkpoint_id", "default")),
+                    active_concurrency=k_active,
+                )
 
-        if iid not in completed:
-            if is_spec and spec_inflight.get(iid) == nid:
-                spec_wins += 1
-            spec_inflight.pop(iid, None)
-            completed.add(iid)
-            it = items_by_id[iid]
-            estimator.observe_completion(
-                node,
-                group_id=it["group_id"],
-                work_units=float(true_steps[iid]),
-                worker_elapsed_s=elapsed_s,
-                now_ts=now_s,
-                item_expected_results=1,
-                was_task_switch=was_sw,
-                success=succ_map.get(iid),
-                max_steps=it.get("max_steps"),
-                checkpoint_id=str(it.get("checkpoint_id", "default")),
-                active_concurrency=k_active,
-            )
-
-            if phase == "pilot" and pilot_ids.issubset(completed):
-                phase = "main"
-                pilot_end_s = now_s
-                last_rebal_s = now_s
-                leased_all = {x for n in nodes.values() for x in n.leased_items}
-                rem = [x for x in canonical_ids if x not in completed and x not in leased_all]
-                provisional_queue.clear()
-                ready_nodes = {k: v for k, v in nodes.items() if v.ready}
-                if policy == "speed_weighted":
-                    for k, lst in plan_speed_weighted(rem, ready_nodes).items():
-                        nodes[k].assigned_backlog = list(lst)
-                elif policy == "heft":
-                    for k, lst in plan_heft(rem, items_by_id, ready_nodes, estimator, now_ts=now_s).items():
-                        nodes[k].assigned_backlog = list(lst)
-                elif policy in ("cost_aware_static", "cost_aware_rebalance", "late_speculative"):
-                    for k, lst in plan_cost_aware_lpt(
-                        rem, items_by_id, ready_nodes, estimator, now_ts=now_s, block_size=block_size
-                    ).items():
-                        nodes[k].assigned_backlog = list(lst)
-                elif policy == "central_lpt":
-                    central_queue = sorted(
-                        rem,
-                        key=lambda x: (-estimator.task_priority_score(items_by_id[x]["group_id"]), x),
-                    )
-            elif (
-                phase == "main"
-                and policy == "cost_aware_rebalance"
-                and rebalance_interval_s > 0.0
-                and (now_s - last_rebal_s) >= rebalance_interval_s
-            ):
-                last_rebal_s = now_s
-                update_live_progress(now_s)
-                ready_nodes = {k: v for k, v in nodes.items() if v.ready}
-                moves = rebalance_mid_run_blocks(ready_nodes, items_by_id, estimator, now_s)
-                mid_rebal_items += sum(int(m["count"]) for m in moves)
-                for mv in moves:
-                    while dispatch_one(mv["receiver"], now_s):
-                        pass
-
+                if phase == "pilot" and pilot_ids.issubset(completed):
+                    phase = "main"
+                    pilot_end_s = now_s
+                    last_rebal_s = now_s
+                    leased_all = {x for n in nodes.values() for x in n.leased_items}
+                    rem = [x for x in canonical_ids if x not in completed and x not in leased_all]
+                    provisional_queue.clear()
+                    ready_nodes = {k: v for k, v in nodes.items() if v.ready}
+                    if policy == "speed_weighted":
+                        for k, lst in plan_speed_weighted(rem, ready_nodes).items():
+                            nodes[k].assigned_backlog = list(lst)
+                    elif policy == "heft":
+                        for k, lst in plan_heft(rem, items_by_id, ready_nodes, estimator, now_ts=now_s).items():
+                            nodes[k].assigned_backlog = list(lst)
+                    elif policy in ("cost_aware_static", "cost_aware_rebalance", "late_speculative"):
+                        for k, lst in plan_cost_aware_lpt(
+                            rem, items_by_id, ready_nodes, estimator, now_ts=now_s, block_size=block_size
+                        ).items():
+                            nodes[k].assigned_backlog = list(lst)
+                    elif policy == "central_lpt":
+                        central_queue = sorted(
+                            rem,
+                            key=lambda x: (-estimator.task_priority_score(items_by_id[x]["group_id"]), x),
+                        )
+                elif (
+                    phase == "main"
+                    and policy == "cost_aware_rebalance"
+                    and rebalance_interval_s > 0.0
+                    and (now_s - last_rebal_s) >= rebalance_interval_s
+                ):
+                    last_rebal_s = now_s
+                    update_live_progress(now_s)
+                    ready_nodes = {k: v for k, v in nodes.items() if v.ready}
+                    moves = rebalance_mid_run_blocks(ready_nodes, items_by_id, estimator, now_s)
+                    mid_rebal_items += sum(int(m["count"]) for m in moves)
+                    refill.update(mv["receiver"] for mv in moves)
         if len(completed) == len(canonical_ids):
             break
         if phase == "main" and pilot_end_s == now_s:
-            try_dispatch_all(now_s)
-        else:
+            refill.update(nodes)
+        for nid in sorted(refill):
             while dispatch_one(nid, now_s):
                 pass
 
@@ -523,18 +536,15 @@ def simulate_speculative_bias_audit(
     succ_std_steps: float = 25.0,
     horizon: int = 520,
     fast_ratio: float = 3.0,
+    redraw_prob: float = 0.12,
     num_trials: int = 4000,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Empirical proof of Selection Bias under naive speculative racing vs Seed-Coupled zero bias.
-
-    Models a stochastic VLA policy (e.g., diffusion/flow-matching with random noise)
-    where a slow GPU starts an episode and a fast GPU speculatively launches a backup:
-    - Naive LATE / unsafe_race: backup draws an independent random seed and first-to-finish
-      commits -> whenever slow fails (520 steps) and fast succeeds (150 steps), fast wins!
-    - RoboSched seed_coupled: primary & backup share canonical `policy_seed` -> identical
-      trajectory outcome, fast GPU simply finishes the same trajectory earlier -> 0.00% bias!
-    """
+    """Synthetic sensitivity to independent noise and imperfectly matched copies."""
+    if not 0 <= redraw_prob <= 1 or not num_trials > 0 or fast_ratio <= 0:
+        raise ValueError("invalid mismatch model")
+    sensitivity_rng = random.Random(seed + 7)
+    flips = imperfect_succ = 0
     rng = random.Random(seed)
     primary_succ = 0
     unsafe_race_succ = 0
@@ -556,8 +566,13 @@ def simulate_speculative_bias_audit(
         winner_unsafe = b_ok_indep if t_backup_indep < t_primary else p_ok
         unsafe_race_succ += int(winner_unsafe)
 
-        # Seed-coupled backup runs the identical trajectory (p_ok, p_steps) at fast_ratio.
-        seed_coupled_succ += int(p_ok)
+        def race(ok: bool, steps: float) -> bool:
+            return ok if 80.0 + steps / fast_ratio < t_primary else p_ok
+
+        seed_coupled_succ += int(race(p_ok, p_steps))
+        backup = (b_ok_indep, b_steps_indep) if sensitivity_rng.random() < redraw_prob else (p_ok, p_steps)
+        imperfect_succ += int(race(*backup))
+        flips += int(backup[0] != p_ok)
 
     obs_true = primary_succ / num_trials
     obs_unsafe = unsafe_race_succ / num_trials
@@ -567,6 +582,10 @@ def simulate_speculative_bias_audit(
         "true_sr": round(obs_true, 4),
         "unsafe_race_sr": round(obs_unsafe, 4),
         "unsafe_race_bias": round(obs_unsafe - obs_true, 4),
+        "seed_coupled_assumption": "identical copies by construction",
+        "redraw_probability": redraw_prob,
+        "redraw_disagreement": flips / num_trials,
+        "redraw_race_bias": imperfect_succ / num_trials - obs_true,
         "seed_coupled_sr": round(obs_coupled, 4),
         "seed_coupled_bias": round(obs_coupled - obs_true, 4),
     }
@@ -601,7 +620,6 @@ def simulate_continuous_sweep(
     all_items: list[dict[str, Any]] = []
     all_steps: dict[str, int] = {}
     all_succ: dict[str, bool] = {}
-    per_ck_items: dict[str, list[dict[str, Any]]] = {}
     true_ck_sr: dict[str, float] = {}
 
     serial_makespan = 0.0
@@ -615,7 +633,6 @@ def simulate_continuous_sweep(
             checkpoint_id=ck_id,
             base_success_offset=off,
         )
-        per_ck_items[ck_id] = its
         true_ck_sr[ck_id] = sum(1 for v in sucs.values() if v) / len(sucs)
         all_items.extend(its)
         all_steps.update(sts)
@@ -641,63 +658,21 @@ def simulate_continuous_sweep(
         )
         serial_makespan += cold_sim_startup_s + r_ser["makespan_s"]
 
-    # Continuous Exact sweep: 1x cold startup + warm sim pool + cross-checkpoint bubble filling.
-    cont_exact = simulate_policy(
-        policy="cost_aware_rebalance",
-        items=all_items,
-        true_steps=all_steps,
-        true_success=all_succ,
-        node_specs=specs,
-        checkpoint_switch_s=checkpoint_reload_s,
-        start_mode="async",
-    )
+    work = [WorkItemSpec.from_dict(it) for it in all_items]
+    sweeps = [
+        replay_coordinated(work, all_steps, all_succ, specs, budget_mode=mode,
+                          alpha=savi_alpha, top_k=savi_top_k, checkpoint_reload_s=checkpoint_reload_s,
+                          pilot=1)
+        for mode in ("exact", "adaptive-savi")
+    ]
+    cont_exact, cont_savi = sweeps
     cont_exact_total_s = cold_sim_startup_s + cont_exact["makespan_s"]
-
-    # Continuous SAVI adaptive sweep: prune dominated checkpoints round-by-round.
-    savi = CheckpointSAVIController(
-        checkpoint_items=per_ck_items,
-        alpha=savi_alpha,
-        top_k=savi_top_k,
-        min_rounds=4,
-    )
-    kept_items: list[dict[str, Any]] = []
-    # Simulate interleaved round-level progression across active checkpoints.
-    by_ck_round: dict[str, dict[int, list[dict[str, Any]]]] = {}
-    for ck_id, its in per_ck_items.items():
-        rmap: dict[int, list[dict[str, Any]]] = {}
-        for it in its:
-            ep = int(it["payload"]["ep"])
-            rmap.setdefault(ep, []).append(it)
-        by_ck_round[ck_id] = rmap
-
-    kept_set: set[str] = set()
-    for r in range(episodes_per_task):
-        for ck_id in sorted(per_ck_items):
-            if savi.is_pruned(ck_id):
-                continue
-            for it in by_ck_round[ck_id].get(r, ()):
-                kept_set.add(it["item_id"])
-                savi.observe(ck_id, it["group_id"], 1.0 if all_succ[it["item_id"]] else 0.0)
-
-    # Preserve exact canonical item ordering for clean apples-to-apples comparison with exact mode!
-    kept_items = [it for it in all_items if it["item_id"] in kept_set]
-
-    kept_steps = {it["item_id"]: all_steps[it["item_id"]] for it in kept_items}
-    kept_succ = {it["item_id"]: all_succ[it["item_id"]] for it in kept_items}
-    cont_savi = simulate_policy(
-        policy="cost_aware_rebalance",
-        items=kept_items,
-        true_steps=kept_steps,
-        true_success=kept_succ,
-        node_specs=specs,
-        checkpoint_switch_s=checkpoint_reload_s,
-        start_mode="async",
-    )
     cont_savi_total_s = cold_sim_startup_s + cont_savi["makespan_s"]
+    savi = cont_savi["screening"]
 
     true_best = max(true_ck_sr, key=lambda k: true_ck_sr[k])
-    savi_survivors = [ck for ck in sorted(per_ck_items) if not savi.is_pruned(ck)]
-    savi_picked = max(savi_survivors, key=lambda ck: savi.stats[ck].mean)
+    savi_survivors = savi["retained"]
+    savi_picked = max(savi_survivors, key=lambda ck: savi["checkpoints"][ck]["mean"])
     return {
         "num_checkpoints": num_checkpoints,
         "total_planned_episodes": len(all_items),
@@ -707,8 +682,11 @@ def simulate_continuous_sweep(
         "continuous_exact_speedup_vs_modulo": round(serial_modulo_makespan / max(1e-6, cont_exact_total_s), 2),
         "continuous_savi_s": round(cont_savi_total_s, 1),
         "continuous_savi_speedup_vs_modulo": round(serial_modulo_makespan / max(1e-6, cont_savi_total_s), 2),
-        "savi_episodes_executed": len(kept_items),
-        "savi_episodes_saved_pct": round((1.0 - len(kept_items) / len(all_items)) * 100.0, 1),
+        "savi_in_flight_after_stop": cont_savi["drained"],
+        "savi_switches": cont_savi["switches"],
+        "savi_decision": savi["decision"],
+        "savi_episodes_executed": cont_savi["completed"],
+        "savi_episodes_saved_pct": round((1.0 - cont_savi["completed"] / len(all_items)) * 100.0, 1),
         "true_best_checkpoint": true_best,
         "savi_selected_checkpoint": savi_picked,
         "savi_top1_correct": savi_picked == true_best,
@@ -897,8 +875,10 @@ def run_replay_suite(
             f"  True SR:                {audit['true_sr']*100:.2f}%\n"
             f"  LATE / unsafe_race SR:  {audit['unsafe_race_sr']*100:.2f}% "
             f"(bias = {audit['unsafe_race_bias']*100:+.2f}%)\n"
-            f"  RoboSched seed_coupled: {audit['seed_coupled_sr']*100:.2f}% "
-            f"(bias = {audit['seed_coupled_bias']*100:+.2f}%)"
+            f"  Identical copies (assumed): {audit['seed_coupled_sr']*100:.2f}% "
+            f"(bias = {audit['seed_coupled_bias']*100:+.2f}%)\n"
+            f"  Redraw probability {audit['redraw_probability']:.2f}   "
+            f"disagreement={audit['redraw_disagreement']:.3f}   bias={audit['redraw_race_bias']:+.4f}"
         )
 
     if run_sweep_sim:

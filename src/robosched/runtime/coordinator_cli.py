@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
+from robosched import profiling
 from robosched.backends.base import EvalBackend, load_python_backend
 from robosched.backends.command import CommandBackend
 from robosched.backends.persistent_cmd import PersistentCommandBackend
@@ -37,7 +38,8 @@ def _expand_items_for_checkpoints(
                     checkpoint_id=ck_id,
                     suite_id=it.suite_id,
                     max_steps=it.max_steps,
-                    policy_seed=it.policy_seed,
+                    policy_seed=it.effective_policy_seed(),
+                    env_seed=it.effective_env_seed(),
                     deterministic=it.deterministic,
                 )
             )
@@ -77,10 +79,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cost-cache", type=Path, default=None)
     parser.add_argument("--min-steal-gain-s", type=float, default=0.5)
     parser.add_argument("--locality-block-size", type=int, default=2)
+    parser.add_argument("--affinity-tail", choices=("split", "wait", "adaptive"), default="split")
     parser.add_argument("--rebalance-interval-s", type=float, default=15.0)
     parser.add_argument("--speculative-tail", action="store_true")
     parser.add_argument("--speculative-mode", choices=SPECULATIVE_MODES, default=None)
-    parser.add_argument("--budget-mode", choices=("exact", "adaptive-savi"), default="exact")
+    parser.add_argument("--budget-mode", choices=("exact", "adaptive-savi", "finite-paired", "finite-logical"), default="exact")
+    parser.add_argument("--max-flips", type=int, default=0)
+    parser.add_argument("--selection-only", action="store_true")
+    parser.add_argument("--savi-seed", type=int, default=None)
+    parser.add_argument("--protocol-id", default="")
     parser.add_argument("--savi-alpha", type=float, default=0.05)
     parser.add_argument("--savi-top-k", type=int, default=1)
     parser.add_argument("--savi-min-rounds", type=int, default=4)
@@ -88,6 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--checkpoints-json", default="{}")
     parser.add_argument("--lease-timeout-s", type=float, default=60.0)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--profile", action="store_true", help="Log bounded host-side stage timings")
     parser.add_argument("--auth-token", default=None)
     return parser
 
@@ -95,7 +103,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
+    with profiling.process(args.profile):
+        _main(args)
 
+
+def _main(args: argparse.Namespace) -> None:
+
+    if args.policy == "worker_affinity" and args.backend not in ("roboscope", "persistent-cmd"):
+        raise ValueError("worker_affinity requires RoboScope Kit or persistent-cmd workers")
+    if args.affinity_tail != "split" and args.policy != "worker_affinity":
+        raise ValueError("--affinity-tail other than split requires worker_affinity")
     backend: EvalBackend
     if args.backend == "roboscope":
         if args.runtime is None:
@@ -144,7 +161,7 @@ def main(argv: list[str] | None = None) -> None:
     base_items = backend.list_items()
     items = _expand_items_for_checkpoints(base_items, checkpoints_map)
 
-    state = CoordinatorState(
+    state = profiling.call("coordinator.init", CoordinatorState,
         policy=args.policy,
         items=items,
         expected_nodes=args.expected_nodes,
@@ -156,11 +173,16 @@ def main(argv: list[str] | None = None) -> None:
         cost_cache_path=args.cost_cache,
         min_steal_gain_s=args.min_steal_gain_s,
         locality_block_size=args.locality_block_size,
+        affinity_tail=args.affinity_tail,
         rebalance_interval_s=args.rebalance_interval_s,
         speculative_tail=args.speculative_tail,
         speculative_mode=args.speculative_mode,
         budget_mode=args.budget_mode,
         savi_alpha=args.savi_alpha,
+        savi_seed=args.savi_seed,
+        selection_only=args.selection_only,
+        max_flips=args.max_flips,
+        protocol_id=args.protocol_id,
         savi_top_k=args.savi_top_k,
         savi_min_rounds=args.savi_min_rounds,
         savi_target_half_width=args.savi_target_half_width,

@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import threading
 from pathlib import Path
 from typing import Any
+
+from robosched import profiling
+
+
+def _await_writes(q: queue.Queue, writer: threading.Thread | None) -> None:
+    # Queue.join() waits forever if an fsync or write fails mid-batch.
+    with q.all_tasks_done:
+        while q.unfinished_tasks and writer and writer.is_alive():
+            q.all_tasks_done.wait(timeout=0.1)
 
 
 class AsyncLineLogger:
@@ -31,7 +41,7 @@ class AsyncLineLogger:
                     if item is None:
                         fh.flush()
                         if self.fsync_each_batch:
-                            os.fsync(fh.fileno())
+                            profiling.call("disk.fsync", os.fsync, fh.fileno())
                         self._queue.task_done()
                         return
                     batch = [item]
@@ -39,10 +49,10 @@ class AsyncLineLogger:
                         while len(batch) < 128:
                             nxt = self._queue.get_nowait()
                             if nxt is None:
-                                fh.writelines(batch)
+                                profiling.call("disk.write", fh.writelines, batch)
                                 fh.flush()
                                 if self.fsync_each_batch:
-                                    os.fsync(fh.fileno())
+                                    profiling.call("disk.fsync", os.fsync, fh.fileno())
                                 for _ in batch:
                                     self._queue.task_done()
                                 self._queue.task_done()
@@ -50,10 +60,10 @@ class AsyncLineLogger:
                             batch.append(nxt)
                     except queue.Empty:
                         pass
-                    fh.writelines(batch)
+                    profiling.call("disk.write", fh.writelines, batch)
                     fh.flush()
                     if self.fsync_each_batch:
-                        os.fsync(fh.fileno())
+                        profiling.call("disk.fsync", os.fsync, fh.fileno())
                     for _ in batch:
                         self._queue.task_done()
         except BaseException as exc:
@@ -72,7 +82,7 @@ class AsyncLineLogger:
 
     def flush(self) -> None:
         if not self._closed:
-            self._queue.join()
+            _await_writes(self._queue, self._thread)
         if self._error is not None:
             raise RuntimeError(f"AsyncLineLogger failed for {self.path}") from self._error
 
@@ -113,7 +123,7 @@ class CompletionWAL:
                     item = self._queue.get()
                     if item is None:
                         fh.flush()
-                        os.fsync(fh.fileno())
+                        profiling.call("disk.fsync", os.fsync, fh.fileno())
                         self._queue.task_done()
                         return
                     batch = [item]
@@ -121,9 +131,9 @@ class CompletionWAL:
                         while len(batch) < 64:
                             nxt = self._queue.get_nowait()
                             if nxt is None:
-                                fh.writelines(batch)
+                                profiling.call("disk.write", fh.writelines, batch)
                                 fh.flush()
-                                os.fsync(fh.fileno())
+                                profiling.call("disk.fsync", os.fsync, fh.fileno())
                                 for _ in batch:
                                     self._queue.task_done()
                                 self._queue.task_done()
@@ -131,9 +141,9 @@ class CompletionWAL:
                             batch.append(nxt)
                     except queue.Empty:
                         pass
-                    fh.writelines(batch)
+                    profiling.call("disk.write", fh.writelines, batch)
                     fh.flush()
-                    os.fsync(fh.fileno())
+                    profiling.call("disk.fsync", os.fsync, fh.fileno())
                     for _ in batch:
                         self._queue.task_done()
         except BaseException as exc:
@@ -144,22 +154,27 @@ class CompletionWAL:
         entries: dict[str, dict[str, Any]] = {}
         if not self.path.is_file():
             return entries
-        with self.path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                raw = line.strip()
-                if not raw:
+        # Only an unterminated tail can be a torn write. Repair it before appending.
+        with self.path.open("r+b") as fh:
+            while line := fh.readline():
+                if not line.strip():
                     continue
                 try:
-                    entry = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                item_id = entry.get("item_id")
-                result = entry.get("result")
-                if not isinstance(item_id, str) or not isinstance(result, dict):
-                    continue
-                if item_id in entries and entries[item_id]["result"] != result:
+                    entry = json.loads(line)
+                except (ValueError, UnicodeDecodeError) as exc:
+                    if line.endswith(b"\n"):
+                        raise RuntimeError(f"corrupt WAL at byte {fh.tell() - len(line)}") from exc
+                    fh.truncate(fh.tell() - len(line))
+                    break
+                if not isinstance(entry, dict) or not isinstance(entry.get("item_id"), str) or not isinstance(entry.get("result"), dict):
+                    raise RuntimeError("invalid WAL entry")
+                item_id = entry["item_id"]
+                if item_id in entries and entries[item_id]["result"] != entry["result"]:
                     raise RuntimeError(f"WAL conflict detected for item_id={item_id}")
                 entries[item_id] = entry
+                if not line.endswith(b"\n"):
+                    fh.write(b"\n")
+                    break
         return entries
 
     def append(
@@ -187,11 +202,11 @@ class CompletionWAL:
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(line)
                 fh.flush()
-                os.fsync(fh.fileno())
+                profiling.call("disk.fsync", os.fsync, fh.fileno())
 
     def flush(self) -> None:
         if self.async_commit and not self._closed:
-            self._queue.join()
+            _await_writes(self._queue, self._thread)
         if self._writer_error is not None:
             raise RuntimeError("WAL background writer failed") from self._writer_error
 
@@ -205,12 +220,39 @@ class CompletionWAL:
             raise RuntimeError("WAL background writer failed") from self._writer_error
 
 
+def validate_result(meta: dict[str, Any], result: dict[str, Any]) -> None:
+    """Check the canonical envelope before accepting a completion or replaying the WAL."""
+    for key in ("item_id", "group_id", "checkpoint_id", "suite_id"):
+        if key in result and str(meta.get(key, "default")) != str(result[key]):
+            raise ValueError(f"unexpected {key} for {meta['item_id']}")
+    records = result.get("records")
+    if not isinstance(records, list) or not records or len(records) != int(meta.get("expected_results", 1)):
+        raise ValueError(f"invalid record count for {meta['item_id']}")
+    for rec in records:
+        if not isinstance(rec, dict) or rec.get("cancelled"):
+            raise ValueError("a completed item needs terminal records")
+        if type(rec.get("success")) not in (int, bool) or rec["success"] not in (0, 1):
+            raise ValueError("expected binary success")
+        for name in ("steps", "elapsed_s"):
+            if name in rec:
+                val = float(rec[name])
+                if not math.isfinite(val) or val < 0 or (name == "steps" and not val.is_integer()):
+                    raise ValueError(f"invalid {name}")
+        if "group_id" in rec and "group_id" in meta and str(rec["group_id"]) != str(meta["group_id"]):
+            raise ValueError("record group mismatch")
+        if "record_id" not in rec and len(records) > 1:
+            raise ValueError("multi-record results need explicit record IDs")
+        if "record_id" in rec and (rec["record_id"] is None or not str(rec["record_id"]).strip()):
+            raise ValueError("empty record ID")
+
+
 def verify_canonical_integrity(
     *,
     canonical_item_ids: list[str],
     completed_results: dict[str, dict[str, Any]],
     expected_total_records: int,
     pruned_item_ids: set[str] | None = None,
+    items_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Verify exact 100% canonical item coverage (accounting for any SAVI-pruned items)
     and strict record_id uniqueness."""
@@ -222,29 +264,30 @@ def verify_canonical_integrity(
     extra_items = sorted(completed_ids - expected_ids)
     overlap_pruned = sorted(completed_ids & pruned)
 
-    all_records: list[dict[str, Any]] = []
-    scoped_record_ids: list[str] = []
-    for iid in canonical_item_ids:
-        res = completed_results.get(iid)
-        if res is not None:
-            ck_prefix = iid.split("::", 1)[0] if "::" in iid else ""
-            for idx, r in enumerate(res.get("records") or []):
-                all_records.append(r)
-                raw_rid = str(r.get("record_id", f"{iid}-idx-{idx}"))
-                scoped_record_ids.append(f"{ck_prefix}::{raw_rid}" if ck_prefix else raw_rid)
+    invalid = []
+    scoped_record_ids = []
+    declarations = items_by_id or {iid: {"item_id": iid} for iid in expected_ids}
+    counts = {iid: int(it.get("expected_results", 1)) for iid, it in declarations.items()}
+    active_expected = sum(counts.get(iid, 0) for iid in active_expected_ids)
+    for iid, res in completed_results.items():
+        if iid not in declarations:
+            continue
+        try:
+            validate_result(declarations[iid], res)
+        except (ValueError, TypeError, OverflowError):
+            invalid.append(iid)
+            continue
+        ck = declarations[iid].get("checkpoint_id", iid.split("::", 1)[0] if "::" in iid else "")
+        for idx, rec in enumerate(res["records"]):
+            rid = str(rec.get("record_id", f"{iid}-idx-{idx}"))
+            scoped_record_ids.append((ck, rid))
 
     unique_count = len(set(scoped_record_ids))
-    if not pruned:
-        uniqueness_verified = (
-            len(all_records) == unique_count == int(expected_total_records)
-        )
-    else:
-        uniqueness_verified = len(all_records) == unique_count
-
-    coverage_verified = (
-        (not missing_items)
-        and (not extra_items)
-        and (not overlap_pruned)
+    uniqueness_verified = len(scoped_record_ids) == unique_count == active_expected
+    coverage_verified = bool(
+        not (invalid or missing_items or extra_items or overlap_pruned or pruned - expected_ids)
+        and set(declarations) == expected_ids and len(expected_ids) == len(canonical_item_ids)
+        and sum(counts.values()) == int(expected_total_records)
         and uniqueness_verified
     )
     return {
@@ -257,7 +300,9 @@ def verify_canonical_integrity(
         "missing_items": len(missing_items),
         "extra_items": len(extra_items),
         "expected_records": int(expected_total_records),
-        "actual_records": len(all_records),
+        "actual_records": len(scoped_record_ids),
+        "invalid_items": invalid,
+        "active_expected_records": active_expected,
         "unique_records": unique_count,
     }
 
@@ -270,9 +315,11 @@ def audit_speculative_parity(
     if total == 0:
         return {
             "paired_observations": 0,
-            "outcome_agreement_rate": 1.0,
-            "step_exact_agreement_rate": 1.0,
-            "mean_sr_diff": 0.0,
+            "outcome_agreement_rate": None,
+            "step_exact_agreement_rate": None,
+            "mean_sr_diff": None,
+            "backup_only_successes": 0,
+            "primary_only_successes": 0,
         }
     outcome_matches = 0
     step_matches = 0
@@ -287,6 +334,8 @@ def audit_speculative_parity(
         sr_diffs.append((1.0 if b_ok else 0.0) - (1.0 if p_ok else 0.0))
     return {
         "paired_observations": total,
+        "backup_only_successes": sr_diffs.count(1.0),
+        "primary_only_successes": sr_diffs.count(-1.0),
         "outcome_agreement_rate": round(outcome_matches / total, 4),
         "step_exact_agreement_rate": round(step_matches / total, 4),
         "mean_sr_diff": round(sum(sr_diffs) / total, 4),

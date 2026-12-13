@@ -145,7 +145,8 @@ class CostEstimator:
             eff_units = max(1.0, float(worker_elapsed_s) * 20.0)
 
         per_ep_units = max(1.0, eff_units / max(1, int(item_expected_results)))
-        elapsed = max(0.05, float(worker_elapsed_s))
+        # Only missing or zero durations need a fallback.
+        elapsed = max(1e-6, float(worker_elapsed_s)) if worker_elapsed_s > 0 else 0.05
 
         self.task_unit_samples[group_id].append(per_ep_units)
         self.task_elapsed_samples[group_id].append(elapsed)
@@ -257,9 +258,13 @@ class CostEstimator:
             recent = self.node_recent[node.node_id]
             win_k = min(len(recent), max(4, k_eff + 2))
             sub = recent[-win_k:]
-            win_span = max(0.5, sub[-1][0] - sub[0][0])
+            win_span = sub[-1][0] - sub[0][0]
             win_units = sum(u for _, u, _, _ in sub[1:])
-            obs_pool_rate = max(0.5, win_units / win_span)
+            # An instantaneous reporting burst cannot measure steady-state pool rate.
+            if win_span < min(0.5, 0.25 * elapsed):
+                obs_pool_rate = est_from_workers
+            else:
+                obs_pool_rate = max(0.5, win_units / win_span)
             lo = 0.20 * est_from_workers
             hi = 1.15 * est_from_workers
             clamped_pool = min(hi, max(lo, obs_pool_rate))
@@ -366,19 +371,18 @@ class CostEstimator:
             rate1 = self.predict_pool_rate(node, 1)
             return (sum(remaining_costs) / rate1) + max(0.0, extra_switch_s)
 
-        # O(K) steady-state + tail batch-collapse decomposition (under LPT ordering,
-        # the bulk drains at full concurrency R_m(K_m) and the final K_m shortest
-        # items step down K_m -> K_m-1 -> ... -> 1).
-        work = [max(1.0, float(c)) for c in remaining_costs]
-        if n > k_max:
-            work.sort()
-            tail_k = work[:k_max]
-            bulk_units = sum(work[k_max:])
-            total_t = bulk_units / max(0.5, self.predict_pool_rate(node, k_max))
-        else:
-            tail_k = sorted(work)
-            total_t = 0.0
+        work = sorted(max(1.0, float(c)) for c in remaining_costs)
+        return self.drain_from_tail(node, work[:k_max], sum(work[k_max:]), extra_switch_s)
 
+    def drain_from_tail(
+        self, node: NodeState, tail_k: list[float], bulk_units: float, extra_switch_s: float,
+    ) -> float:
+        """Evaluate the same bulk + sorted shortest-K approximation from a prepared tail."""
+        k_max = node.effective_concurrency()
+        if not tail_k:
+            return 0.0
+        total_t = (bulk_units / max(0.5, self.predict_pool_rate(node, k_max))
+                   if bulk_units else 0.0)
         # Exact stair-step drain over the <= K_m tail items (O(K_m)).
         prev = 0.0
         m = len(tail_k)
@@ -391,7 +395,7 @@ class CostEstimator:
             prev = val
 
         # Amortize extra task-switch setup latency across active slots.
-        return total_t + (max(0.0, extra_switch_s) / min(k_max, n))
+        return total_t + (max(0.0, extra_switch_s) / m)
 
     def global_mean_units(self) -> float:
         if self.all_units:
@@ -410,7 +414,9 @@ class CostEstimator:
     def task_cost_units(self, group_id: str, checkpoint_id: str = "default") -> float:
         # Hierarchical shrinkage: checkpoint-specific -> pooled across checkpoints -> prior/global.
         pooled_samples = self.task_unit_samples.get(group_id)
-        prior = self.prior_task_units.get(group_id, self.global_mean_units())
+        prior = self.prior_task_units.get(group_id)
+        if prior is None:
+            prior = self.global_mean_units()
         lam = self.shrinkage_strength
         if pooled_samples:
             n_pool = len(pooled_samples)
@@ -427,7 +433,9 @@ class CostEstimator:
         return pooled_est
 
     def task_success_rate(self, group_id: str, checkpoint_id: str = "default") -> float:
-        prior_p = self.prior_task_success_rate.get(group_id, self.global_success_rate())
+        prior_p = self.prior_task_success_rate.get(group_id)
+        if prior_p is None:
+            prior_p = self.global_success_rate()
         lam_p = max(1.0, self.shrinkage_strength)
         pooled = self.task_outcomes.get(group_id)
         if pooled:

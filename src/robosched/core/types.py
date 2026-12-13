@@ -17,9 +17,7 @@ class NodeStatus(str, Enum):
 def derive_canonical_seed(item_id: str, checkpoint_id: str = "default") -> int:
     """Derive a reproducible 31-bit canonical RNG seed for an evaluation item.
 
-    Using a shared per-item seed across primary and speculative backup executions
-    guarantees statistically identical trajectories under deterministic seeding,
-    eliminating selection bias on stochastic policies.
+    Identical seeds alone do not guarantee identical trajectories across devices.
     """
     digest = hashlib.sha256(f"{checkpoint_id}:{item_id}".encode("utf-8")).digest()
     return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
@@ -38,10 +36,30 @@ class WorkItemSpec:
     # Multi-checkpoint & multi-suite continuous orchestration metadata.
     checkpoint_id: str = "default"
     suite_id: str = "default"
-    # Censored-bimodal survival & unbiased speculation metadata.
+    # Censored-bimodal survival and replication metadata.
     max_steps: int | None = None
     policy_seed: int | None = None
-    deterministic: bool = True
+    deterministic: bool = False
+    env_seed: int | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.deterministic) is not bool:
+            raise ValueError("deterministic must be a JSON boolean")
+        for name, value in (("policy_seed", self.policy_seed), ("env_seed", self.env_seed)):
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if self.expected_results < 1 or (self.max_steps is not None and self.max_steps < 1):
+            raise ValueError("expected_results and max_steps must be positive")
+
+    def effective_env_seed(self) -> int:
+        if self.env_seed is not None:
+            return self.env_seed
+        for key in ("env_seed", "seed"):
+            value = self.payload.get(key)
+            if type(value) is int and value >= 0:
+                return value
+        base_id = self.item_id.removeprefix(f"{self.checkpoint_id}::")
+        return derive_canonical_seed(base_id, "environment")
 
     def effective_policy_seed(self) -> int:
         if self.policy_seed is not None:
@@ -58,6 +76,7 @@ class WorkItemSpec:
             "checkpoint_id": str(self.checkpoint_id),
             "suite_id": str(self.suite_id),
             "policy_seed": self.effective_policy_seed(),
+            "env_seed": self.effective_env_seed(),
             "deterministic": bool(self.deterministic),
         }
         if self.cost_hint is not None:
@@ -81,12 +100,9 @@ class WorkItemSpec:
             checkpoint_id=checkpoint_id,
             suite_id=str(data.get("suite_id", "default")),
             max_steps=(int(data["max_steps"]) if data.get("max_steps") is not None else None),
-            policy_seed=(
-                int(raw_seed)
-                if raw_seed is not None
-                else derive_canonical_seed(item_id, checkpoint_id)
-            ),
-            deterministic=bool(data.get("deterministic", True)),
+            policy_seed=raw_seed,
+            env_seed=data.get("env_seed"),
+            deterministic=data.get("deterministic", False),
         )
 
 

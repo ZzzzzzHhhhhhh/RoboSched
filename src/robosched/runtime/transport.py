@@ -10,6 +10,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+import uuid
 from typing import Any
 
 
@@ -78,6 +79,9 @@ class HTTPJsonPool:
 
         t_out = self.default_timeout_s if timeout_s is None else float(timeout_s)
         method = "POST" if payload is not None else "GET"
+        # One nonce per logical pull, unchanged on broken keep-alive retries.
+        if payload is not None and path == "/pull" and "request_id" not in payload:
+            payload = {**payload, "request_id": uuid.uuid4().hex}
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers: dict[str, str] = {
             "Accept": "application/json",
@@ -100,6 +104,8 @@ class HTTPJsonPool:
                 conns[key] = conn
             else:
                 conn.timeout = t_out
+                if conn.sock is not None:
+                    conn.sock.settimeout(t_out)
             try:
                 conn.request(method, path, body=body, headers=headers)
                 resp = conn.getresponse()
@@ -117,6 +123,7 @@ class HTTPJsonPool:
             except (
                 http.client.RemoteDisconnected,
                 http.client.BadStatusLine,
+                http.client.IncompleteRead,
                 http.client.CannotSendRequest,
                 BrokenPipeError,
                 ConnectionResetError,

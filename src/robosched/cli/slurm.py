@@ -37,6 +37,8 @@ def generate_slurm_script(
     python_exec: str = "python3",
 ) -> str:
     """Return a ready-to-submit Slurm `sbatch` shell script string."""
+    if policy == "worker_affinity" and backend not in ("roboscope", "persistent-cmd"):
+        raise ValueError("worker_affinity requires RoboScope Kit or persistent-cmd workers")
     total_gpus = nodes * gpus_per_node
     cpus_per_node = gpus_per_node * cpus_per_gpu
     elastic_flag = "--elastic-gpu " if elastic_gpu else ""

@@ -1,10 +1,12 @@
 """Allocation, mid-run block rebalancing, bimodal ERT-guarded tail stealing,
-statistically unbiased speculative tail backups, and cross-checkpoint pipelining.
+conditional speculative tail backups, and cross-checkpoint pipelining.
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
+import math
+from bisect import bisect_left, insort
+from collections import defaultdict, deque
 from typing import Any
 
 from .estimator import CostEstimator
@@ -15,6 +17,8 @@ POLICIES = (
     "speed_weighted",
     "cost_aware_static",
     "central_fifo",
+    "worker_affinity",
+    "failure_first",
     "central_lpt",
     "heft",
     "work_stealing",
@@ -141,6 +145,66 @@ def estimate_node_ert_s(
     return max(drain_s, added_single_s)
 
 
+class _DrainSnapshot:
+    """Compare unstarted transfers against a single fixed set of costs and leases.
+
+    At most D deletions can bring the (K+D)-th smallest item into the K-item
+    tail. All remaining work contributes only its sum at full concurrency.
+    Rebuild after a move or any progress/rate change. Never cache across RPCs.
+    """
+
+    def __init__(self, node, items, estimator, now_ts, limit):
+        self.node = node
+        self.items = items
+        self.estimator = estimator
+        self.now_ts = now_ts
+        self.k = node.effective_concurrency()
+        self.limit = limit
+        costs = estimate_inflight_remaining_units(node, items, estimator, now_ts)
+        costs.extend(estimator.item_cost_units(items[i]) for i in node.assigned_backlog)
+        # The existing scalar fallback has a different rule for sub-unit costs.
+        self.fallback = any(c < 1.0 or not math.isfinite(c) for c in costs)
+        costs.sort()
+        self.prefix = costs[: self.k + limit]
+        self.bulk = math.fsum(costs[self.k + limit:]) if not self.fallback else 0.0
+
+    def score(self, *, remove=(), add=(), switch=0.0):
+        if len(remove) > self.limit:
+            raise ValueError("transfer exceeds prepared deletion limit")
+        est, node = self.estimator, self.node
+        def direct():
+            return estimate_node_ert_s(node, self.items, est, self.now_ts,
+                                       remove_item_ids=set(remove), add_item_ids=list(add),
+                                       extra_switch_s=switch)
+        if self.fallback:
+            return direct()
+        tail = self.prefix.copy()
+        removed_bulk = []
+        for iid in remove:
+            cost = est.item_cost_units(self.items[iid])
+            pos = bisect_left(tail, cost)
+            if pos < len(tail) and tail[pos] == cost:
+                tail.pop(pos)
+            else:
+                removed_bulk.append(cost)
+        # Avoid cancellation if the removed work dominates the entire bulk.
+        if removed_bulk and math.fsum(removed_bulk) > self.bulk / 2:
+            return direct()
+        largest = 0.0
+        for iid in add:
+            cost = est.item_cost_units(self.items[iid])
+            if cost < 1.0 or not math.isfinite(cost):
+                return direct()
+            insort(tail, cost)
+            largest = max(largest, cost)
+        bulk = math.fsum([self.bulk, *tail[self.k:], *(-v for v in removed_bulk)])
+        drain = est.drain_from_tail(node, tail[:self.k], bulk, switch)
+        if not add:
+            return drain
+        rate = max(0.5, min(node.est_worker_rate, est.predict_worker_rate(node, 1)))
+        return max(drain, largest / rate + max(0.0, switch))
+
+
 def plan_modulo(
     item_ids: list[str],
     node_ids: list[str],
@@ -246,11 +310,11 @@ def order_node_backlog(
     )
     if interleave_checkpoints and ck_order:
         stride = max(1, int(savi_switch_stride))
-        per_ck_tasks: dict[str, list[tuple[str, list[str]]]] = {}
+        per_ck_tasks: dict[str, list[tuple[str, deque[str]]]] = {}
         for ck in ck_order:
             g_buckets = ck_buckets[ck]
             per_ck_tasks[ck] = [
-                (g, list(g_buckets[g]))
+                (g, deque(sorted(g_buckets[g], key=lambda iid: items_by_id[iid].get("ordinal", 0))))
                 for g in sorted(
                     g_buckets,
                     key=lambda g: (-estimator.task_priority_score(g, checkpoint_id=ck), g),
@@ -268,7 +332,7 @@ def order_node_backlog(
                     round_hit = False
                     for _g, q in per_ck_tasks[ck]:
                         if q:
-                            ordered.append(q.pop(0))
+                            ordered.append(q.popleft())
                             round_hit = True
                             progressed = True
                     if not round_hit:
@@ -637,6 +701,8 @@ def rebalance_mid_run_blocks(
         donor = nodes[donor_id]
         recv = nodes[recv_id]
 
+        donor_view = _DrainSnapshot(donor, items_by_id, estimator, now_ts, max_block_size)
+        recv_view = _DrainSnapshot(recv, items_by_id, estimator, now_ts, 0)
         group_tails: dict[tuple[str, str], list[str]] = defaultdict(list)
         for iid in reversed(donor.assigned_backlog):
             it = items_by_id[iid]
@@ -645,6 +711,8 @@ def rebalance_mid_run_blocks(
                 continue
             if len(group_tails[key]) < max_block_size:
                 group_tails[key].append(iid)
+                if len(group_tails) == 6 and all(len(t) == max_block_size for t in group_tails.values()):
+                    break
 
         best: tuple[float, str, list[str]] | None = None
         cur_pair_max = max(donor_ert, recv_ert)
@@ -664,17 +732,8 @@ def rebalance_mid_run_blocks(
                 blk = tail_ids[:bsz]
                 is_local = g in recv_groups
                 extra_sw = (0.0 if is_local else eff_sw) + ck_sw
-                new_d = estimate_node_ert_s(
-                    donor, items_by_id, estimator, now_ts, remove_item_ids=set(blk)
-                )
-                new_r = estimate_node_ert_s(
-                    recv,
-                    items_by_id,
-                    estimator,
-                    now_ts,
-                    add_item_ids=blk,
-                    extra_switch_s=extra_sw,
-                )
+                new_d = donor_view.score(remove=blk)
+                new_r = recv_view.score(add=blk, switch=extra_sw)
                 gain = cur_pair_max - max(new_d, new_r)
                 if gain >= max(0.5, 0.25 * eff_min_gap):
                     score = gain + (0.6 if is_local else 0.0) + 0.15 * len(blk)
@@ -765,7 +824,8 @@ def select_tail_steal(
     # Inspect only the top-8 highest-ERT victims so scheduling remains O(1) even at 256+ GPUs.
     victims = victims[:8]
 
-    cur_thief_ert = estimate_node_ert_s(thief, items_by_id, estimator, now_ts)
+    thief_view = _DrainSnapshot(thief, items_by_id, estimator, now_ts, 0)
+    cur_thief_ert = thief_view.score()
     mean_ep = estimator.mean_episode_elapsed_s()
     eff_min_gain = min(min_gain_s, 0.20 * mean_ep) if mean_ep > 0.0 else min_gain_s
     eff_sw = estimator.effective_switch_overhead_s()
@@ -788,6 +848,9 @@ def select_tail_steal(
                 seen_keys.add(key)
                 candidates.append(iid)
 
+        if not candidates:
+            continue
+        victim_view = _DrainSnapshot(victim, items_by_id, estimator, now_ts, 1)
         best_choice: tuple[float, int, str] | None = None
         for iid in candidates:
             it = items_by_id[iid]
@@ -796,17 +859,8 @@ def select_tail_steal(
             is_local = g == thief.last_group_id or g in thief.recent_groups
             ck_sw = 0.0 if ck == thief.active_checkpoint else estimator.est_checkpoint_switch_s
             extra_sw = (0.0 if is_local else eff_sw) + ck_sw
-            new_thief_ert = estimate_node_ert_s(
-                thief,
-                items_by_id,
-                estimator,
-                now_ts,
-                add_item_id=iid,
-                extra_switch_s=extra_sw,
-            )
-            new_victim_ert = estimate_node_ert_s(
-                victim, items_by_id, estimator, now_ts, remove_item_id=iid
-            )
+            new_thief_ert = thief_view.score(add=[iid], switch=extra_sw)
+            new_victim_ert = victim_view.score(remove=[iid])
             new_pair_max = max(new_thief_ert, new_victim_ert)
             gain = cur_pair_max - new_pair_max
             if gain >= eff_min_gain:
@@ -832,13 +886,14 @@ def select_speculative_tail_backup(
     min_gain_s: float = 3.0,
     speculative_mode: str = "seed_coupled",
 ) -> tuple[str, str] | None:
-    """Statistically unbiased, survival-guarded speculative tail backup selector.
+    """Survival-guarded speculative tail backup selector.
 
     Soundness rule:
     - `off` / `failover_only`: never launches speculative race copies.
     - `seed_coupled` (default): only speculates items marked `deterministic=True`
-      so primary and backup share the exact canonical `policy_seed` and produce
-      identically distributed / identical trajectories (0.0% selection bias).
+      by a backend that has verified identical outcomes under replication.
+      Legacy raw planner dictionaries without this field retain their old behavior.
+      Coordinator items always have an explicit flag, which defaults to false.
     - `unsafe_race`: LATE-style baseline that ignores determinism (for ablation /
       empirical bias audits only).
 

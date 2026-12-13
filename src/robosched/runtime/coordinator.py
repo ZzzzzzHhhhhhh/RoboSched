@@ -6,7 +6,7 @@ Supports:
   `cost_aware_rebalance`)
 - Censored-Bimodal Survival ERT powered by live intra-episode step progress
 - Nonlinear micro-batch throughput modeling R_m(k) & elastic shared-GPU telemetry
-- Statistically unbiased Seed-Coupled Speculative Tail Backups + parity audit
+- Conditional Seed-Coupled Speculative Tail Backups + parity audit
 - Barrier-free Multi-Checkpoint Continuous Orchestration + optional SAVI pruning
 - Asynchronous group-commit WAL + asynchronous non-blocking timeline logger
 - Condition-variable long-polling `/pull` over HTTP/1.1 Keep-Alive
@@ -15,17 +15,22 @@ Supports:
 
 from __future__ import annotations
 
+from concurrent.futures import Future
+
+import hashlib
 import json
+import secrets
 import statistics
 import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from robosched.backends.base import EvalBackend
+from robosched.core.affinity import AffinityQueue
 from robosched.core.estimator import CostEstimator
 from robosched.core.planner import (
     POLICIES,
@@ -41,14 +46,25 @@ from robosched.core.planner import (
     select_tail_steal,
     select_unguarded_steal,
 )
+from robosched.core.failure_first import FailureFirst
+from robosched.core.finite import FinitePairController, paired_order
 from robosched.core.savi import CheckpointSAVIController
+from robosched import profiling
 from robosched.core.types import NodeState, NodeStatus, WorkItemSpec, WorkOutcome
 from robosched.core.wal import (
     AsyncLineLogger,
     CompletionWAL,
+    validate_result,
     audit_speculative_parity,
     verify_canonical_integrity,
 )
+
+
+def _publish(path: Path, text: str) -> None:
+    """Readers only see complete JSON, even when polling for startup or completion."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
 
 
 class CoordinatorState:
@@ -68,10 +84,16 @@ class CoordinatorState:
         cost_cache_path: Path | None = None,
         min_steal_gain_s: float = 0.5,
         locality_block_size: int = 2,
+        affinity_tail: str = "split",
         rebalance_interval_s: float = 15.0,
         speculative_tail: bool = False,
         speculative_mode: str | None = None,
         budget_mode: str = "exact",
+        selection_only: bool = False,
+        max_flips: int = 0,
+        savi_seed: int | None = None,
+        protocol_id: str = "",
+        clock: Callable[[], float] = time.monotonic,
         savi_alpha: float = 0.05,
         savi_top_k: int = 1,
         savi_min_rounds: int = 4,
@@ -88,8 +110,8 @@ class CoordinatorState:
             raise ValueError(f"unknown pilot_mode {pilot_mode!r}; expected streaming or blocking")
         if start_mode not in ("barrier", "async"):
             raise ValueError(f"unknown start_mode {start_mode!r}; expected barrier or async")
-        if budget_mode not in ("exact", "adaptive-savi"):
-            raise ValueError(f"unknown budget_mode {budget_mode!r}; expected exact or adaptive-savi")
+        if budget_mode not in ("exact", "adaptive-savi", "finite-paired", "finite-logical"):
+            raise ValueError(f"unknown budget_mode {budget_mode!r}")
 
         if speculative_mode is None:
             if policy == "late_speculative":
@@ -127,9 +149,39 @@ class CoordinatorState:
 
         self.lock = threading.RLock()
         self.work_cv = threading.Condition(self.lock)
+        # At most one outstanding logical pull per agent. A lost HTTP reply
+        # must not leave a second, invisible batch leased to a live agent.
+        self._last_pull: dict[str, tuple[str, Future]] = {}
         self.done_event = threading.Event()
-        self.created_ts = time.monotonic()
+        self.finalization_error: Exception | None = None
+        self.workers_exited = threading.Event()
+        self.clock = clock
+        self.created_ts = self.clock()
 
+        manifest_path = self.output_dir / "manifest.json"
+        wal_path = self.output_dir / "completed.jsonl"
+        has_wal = wal_path.is_file() and wal_path.stat().st_size > 0
+        if has_wal and not resume:
+            raise ValueError("nonempty WAL: specify --resume or choose a fresh output directory")
+        previous = json.loads(manifest_path.read_text()) if resume and manifest_path.is_file() else {}
+        finite = budget_mode in ("finite-paired", "finite-logical")
+        if max_flips and budget_mode != "finite-logical":
+            raise ValueError("--max-flips requires finite-logical")
+        if selection_only and not finite:
+            raise ValueError("--selection-only requires finite-paired or finite-logical")
+        if finite:
+            if self.speculative_tail:
+                raise ValueError("fixed-table screening requires speculation off or failover_only")
+            if resume and has_wal and previous.get("savi_seed") is None:
+                raise ValueError("finite resume needs the original randomization manifest")
+            if savi_seed is None:
+                savi_seed = previous.get("savi_seed")
+            if savi_seed is None:
+                savi_seed = secrets.randbits(63)
+            items = paired_order(items, savi_seed)
+        if not items or len({it.item_id for it in items}) != len(items):
+            raise ValueError("canonical work list must be nonempty with unique IDs")
+        self.savi_seed = savi_seed
         self.canonical_item_ids: list[str] = [it.item_id for it in items]
         self.items_by_id: dict[str, dict[str, Any]] = {it.item_id: it.to_dict() for it in items}
         self.total_records: int = sum(int(it.expected_results) for it in items)
@@ -145,21 +197,30 @@ class CoordinatorState:
                 self.items_by_checkpoint[ck] = []
             self.items_by_checkpoint[ck].append(it_dict)
 
-        (self.output_dir / "manifest.json").write_text(
-            json.dumps(
-                {
-                    "benchmark": self.backend.benchmark,
-                    "suite": self.backend.suite,
-                    "checkpoints": self.checkpoint_order,
-                    "total_items": len(self.canonical_item_ids),
-                    "total_records": self.total_records,
-                    "items": [self.items_by_id[iid] for iid in self.canonical_item_ids],
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        manifest = {
+            "format": 2, "benchmark": self.backend.benchmark, "suite": self.backend.suite,
+            "protocol_id": protocol_id, "checkpoints": self.checkpoint_order,
+            "checkpoint_paths": self.checkpoint_paths, "total_items": len(items),
+            "total_records": self.total_records, "items": list(self.items_by_id.values()),
+            "policy": self.policy, "pilot_episodes_per_task": self.pilot_episodes_per_task,
+            "max_flips": max_flips,
+            "budget_mode": budget_mode, "selection_only": selection_only, "score": "success_rate",
+            "speculative_mode": self.speculative_mode, "savi_seed": savi_seed,
+            "alpha": savi_alpha, "top_k": savi_top_k, "min_rounds": savi_min_rounds,
+            "target_half_width": savi_target_half_width,
+        }
+        if self.policy == "worker_affinity":
+            manifest["affinity_tail"] = affinity_tail
+        def digest(data: dict[str, Any]) -> str:
+            return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+        self.manifest_hash = digest(manifest)
+        if previous:
+            prior_hash = previous.pop("sha256", None)
+            if prior_hash != self.manifest_hash or digest(previous) != self.manifest_hash:
+                raise ValueError("resume manifest mismatch: changed protocol, items, seeds or checkpoints")
+        self.legacy_resume = bool(has_wal and not previous)
+        manifest["sha256"] = self.manifest_hash
 
         # Load optional historical cost cache (supports schema v2, v3, and v4 bimodal priors).
         prior_task_units: dict[str, float] = {}
@@ -196,21 +257,23 @@ class CoordinatorState:
 
         # Optional Anytime-Valid Sequential Pruning controller for multi-checkpoint sweeps.
         self.savi: CheckpointSAVIController | None = None
-        if self.budget_mode == "adaptive-savi":
-            self.savi = CheckpointSAVIController(
+        if self.budget_mode != "exact":
+            controller = FinitePairController if finite else CheckpointSAVIController
+            self.savi = controller(
+                **({"logical_only": budget_mode == "finite-logical", "selection_only": selection_only, "max_flips": max_flips} if finite else {}),
                 checkpoint_items=self.items_by_checkpoint,
                 alpha=savi_alpha,
                 top_k=savi_top_k,
                 min_rounds=savi_min_rounds,
                 target_half_width=savi_target_half_width,
             )
+        self.failure_first = None
+        if self.policy == "failure_first":
+            if not isinstance(self.savi, FinitePairController):
+                raise ValueError("failure_first requires finite-logical or finite-paired")
+            self.failure_first = FailureFirst(self.items_by_id, self.savi, self.pilot_episodes_per_task)
         self.pruned_checkpoints: set[str] = set()
         self.pruned_item_ids: set[str] = set()
-
-        # Asynchronous group-commit WAL + asynchronous non-blocking timeline logger.
-        self.wal = CompletionWAL(self.output_dir / "completed.jsonl", async_commit=True)
-        self.timeline_path = self.output_dir / "timeline.jsonl"
-        self.timeline_logger = AsyncLineLogger(self.timeline_path, fsync_each_batch=False)
 
         self.completed_results: dict[str, dict[str, Any]] = {}
         self.item_owner: dict[str, str] = {}
@@ -218,11 +281,12 @@ class CoordinatorState:
         self.resumed_items_count = 0
 
         if self.resume:
-            wal_entries = self.wal.load_existing()
+            wal_entries = CompletionWAL(wal_path, async_commit=False).load_existing()
             for iid, entry in wal_entries.items():
                 if iid not in self.items_by_id:
-                    continue
+                    raise ValueError(f"unexpected WAL item {iid}")
                 res = entry["result"]
+                validate_result(self.items_by_id[iid], res)
                 self.completed_results[iid] = res
                 self.item_owner[iid] = str(entry.get("node_id", "resumed"))
                 self.item_source[iid] = "resumed_wal"
@@ -234,7 +298,7 @@ class CoordinatorState:
                     dummy,
                     group_id=outcome.group_id,
                     work_units=float(outcome.total_steps),
-                    worker_elapsed_s=max(0.05, outcome.total_elapsed_s),
+                    worker_elapsed_s=outcome.total_elapsed_s,
                     now_ts=0.0,
                     item_expected_results=max(1, len(outcome.records)),
                     update_node_rate=False,
@@ -243,15 +307,29 @@ class CoordinatorState:
                     checkpoint_id=ck,
                 )
                 if self.savi is not None:
-                    self.savi.observe(ck, outcome.group_id, outcome.mean_progress, item_id=iid)
+                    self.savi.observe(ck, outcome.group_id, outcome.success_rate, item_id=iid)
             self.resumed_items_count = len(self.completed_results)
 
+        tmp = manifest_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(manifest, separators=(",", ":")) + "\n", encoding="utf-8")
+        tmp.replace(manifest_path)
+        # Do not attribute an earlier launch's timings to a resumed job.
+        for name in ("profile", "summary"):
+            prior = self.output_dir / f"{name}.json"
+            if prior.is_file():
+                prior.rename(prior.with_name(f"{name}.{time.time_ns()}.previous.json"))
+        self.wal = CompletionWAL(wal_path, async_commit=True)
+        self.timeline_path = self.output_dir / "timeline.jsonl"
+        self.timeline_logger = AsyncLineLogger(self.timeline_path, fsync_each_batch=False)
         self.nodes: dict[str, NodeState] = {}
         self.phase: str = "waiting_ready"
         self.pilot_queue: list[str] = []
         self.pilot_item_ids: set[str] = set()
         self.provisional_queue: list[str] = []
         self.central_queue: list[str] = []
+        self.affinity = (
+            AffinityQueue(self.items_by_id, tail=affinity_tail) if policy == "worker_affinity" else None
+        )
 
         self.eval_start_ts: float | None = None
         self.pilot_start_ts: float | None = None
@@ -266,6 +344,7 @@ class CoordinatorState:
         self.speculative_in_flight: dict[str, str] = {}  # item_id -> backup_node_id
         self.speculative_ever: set[str] = set()
         self.speculative_parity_pairs: list[dict[str, Any]] = []
+        self.paired_ids: set[str] = set()
         self.speculative_launches = 0
         self.speculative_wins = 0
         self.speculative_cancellations_sent = 0
@@ -275,14 +354,26 @@ class CoordinatorState:
         self.rpc_count = 0
         self.rpc_durations_ms: list[float] = []
         self.final_summary: dict[str, Any] | None = None
+        self.live_records = sum(len(res["records"]) for res in self.completed_results.values())
+        self.live_successes = sum(
+            bool(r.get("success")) for res in self.completed_results.values() for r in res["records"]
+        )
 
+        if self.savi and self.resume:
+            for ck, st in self.savi.stats.items():
+                if st.pruned or st.precision_reached or st.selection_stopped:
+                    self.pruned_checkpoints.add(ck)
+                    self.savi_prune_events.append(st.to_dict())
+                    self._prune_checkpoint_unstarted_locked(ck, self.clock())
         if self._all_items_settled_locked():
-            now = time.monotonic()
+            now = self.clock()
             self.eval_start_ts = now
             self.eval_end_ts = now
-            self.phase = "complete"
-            self._finalize_locked()
-            self.done_event.set()
+            try:
+                self._finish_locked()
+            except BaseException:
+                self.close()
+                raise
 
     def _all_items_settled_locked(self) -> bool:
         return (len(self.completed_results) + len(self.pruned_item_ids)) >= len(
@@ -290,7 +381,7 @@ class CoordinatorState:
         )
 
     def _rel_t(self, ts: float | None = None) -> float:
-        now = time.monotonic() if ts is None else ts
+        now = self.clock() if ts is None else ts
         if self.eval_start_ts is None:
             return 0.0
         return round(max(0.0, now - self.eval_start_ts), 4)
@@ -303,7 +394,7 @@ class CoordinatorState:
     def _needs_pilot(self) -> bool:
         if self.pilot_episodes_per_task <= 0:
             return False
-        if self.policy in ("modulo", "central_fifo", "work_stealing"):
+        if self.policy in ("modulo", "central_fifo", "worker_affinity", "work_stealing", "failure_first"):
             return False
         if self.used_cost_cache and self.policy in ("cost_aware_rebalance", "central_lpt", "heft"):
             return False
@@ -346,6 +437,8 @@ class CoordinatorState:
         self.pilot_item_ids -= pruned_set
         self.provisional_queue = [x for x in self.provisional_queue if x not in pruned_set]
         self.central_queue = [x for x in self.central_queue if x not in pruned_set]
+        if self.affinity is not None:
+            self.affinity.prune(pruned_set)
         for n in self.nodes.values():
             n.assigned_backlog = [x for x in n.assigned_backlog if x not in pruned_set]
         if self.savi is not None:
@@ -362,7 +455,7 @@ class CoordinatorState:
         if (
             self.phase == "main"
             and self.policy == "cost_aware_rebalance"
-            and self.budget_mode == "adaptive-savi"
+            and self.savi is not None
             and len(self.checkpoint_order) > 1
         ):
             ready_nodes = self._ready_schedulable_nodes_locked()
@@ -371,7 +464,7 @@ class CoordinatorState:
                 unstarted.extend(rn.assigned_backlog)
                 rn.assigned_backlog.clear()
             if unstarted and ready_nodes:
-                plan = plan_savi_partitioned(
+                plan = profiling.call("plan.partition", plan_savi_partitioned,
                     unstarted,
                     self.items_by_id,
                     ready_nodes,
@@ -396,7 +489,7 @@ class CoordinatorState:
         return len(newly_pruned)
 
     def _start_evaluation_locked(self) -> None:
-        now = time.monotonic()
+        now = self.clock()
         self.eval_start_ts = now
         self.last_rebalance_ts = now
         for n in self.nodes.values():
@@ -406,10 +499,8 @@ class CoordinatorState:
 
         remaining = self._remaining_unstarted_canonical_locked()
         if not remaining:
-            self.phase = "complete"
             self.eval_end_ts = now
-            self._finalize_locked()
-            self.done_event.set()
+            self._finish_locked()
             self.work_cv.notify_all()
             return
 
@@ -420,7 +511,7 @@ class CoordinatorState:
             first_ck = self.checkpoint_order[0] if self.checkpoint_order else "default"
             # Under multi-checkpoint partitioned SAVI, pilot each GPU's already-loaded checkpoint
             # so GPUs never switch weights during pilot only to switch back in main!
-            savi_multi = self.budget_mode == "adaptive-savi" and len(self.checkpoint_order) > 1
+            savi_multi = self.savi is not None and len(self.checkpoint_order) > 1
             active_node_cks = {
                 n.active_checkpoint for n in self.nodes.values() if n.status != NodeStatus.DEAD
             }
@@ -514,8 +605,8 @@ class CoordinatorState:
             for nid, iids in plan.items():
                 self.nodes[nid].assigned_backlog = list(iids)
         elif self.policy in ("cost_aware_static", "cost_aware_rebalance", "late_speculative"):
-            if self.budget_mode == "adaptive-savi" and len(self.checkpoint_order) > 1:
-                plan = plan_savi_partitioned(
+            if self.savi is not None and len(self.checkpoint_order) > 1:
+                plan = profiling.call("plan.partition", plan_savi_partitioned,
                     remaining,
                     self.items_by_id,
                     sched_nodes,
@@ -524,17 +615,21 @@ class CoordinatorState:
                     block_size=self.locality_block_size,
                 )
             else:
-                plan = plan_cost_aware_lpt(
+                plan = profiling.call("plan.cost_aware", plan_cost_aware_lpt,
                     remaining,
                     self.items_by_id,
                     sched_nodes,
                     self.estimator,
                     now_ts=now,
                     block_size=self.locality_block_size,
-                    interleave_checkpoints=(self.budget_mode == "adaptive-savi"),
+                    interleave_checkpoints=(self.savi is not None),
                 )
             for nid, iids in plan.items():
                 self.nodes[nid].assigned_backlog = list(iids)
+        elif self.failure_first is not None:
+            self.central_queue = self.failure_first.initial_order(remaining)
+        elif self.affinity is not None:
+            self.affinity.load(remaining)
         elif self.policy == "central_fifo":
             self.central_queue = list(remaining)
         elif self.policy == "central_lpt":
@@ -563,7 +658,7 @@ class CoordinatorState:
                 "remaining_items": len(remaining),
                 "ready_nodes": alive_ids,
                 "backlog_sizes": {nid: len(n.assigned_backlog) for nid, n in sorted(self.nodes.items())},
-                "central_queue_size": len(self.central_queue),
+                "central_queue_size": len(remaining) if self.affinity is not None else len(self.central_queue),
                 "estimates": self.estimator.snapshot(self.nodes),
             },
             now,
@@ -582,12 +677,12 @@ class CoordinatorState:
         ready_nodes = self._ready_schedulable_nodes_locked()
         if len(ready_nodes) < 2:
             return
-        moves = rebalance_mid_run_blocks(
+        moves = profiling.call("plan.rebalance", rebalance_mid_run_blocks,
             ready_nodes,
             self.items_by_id,
             self.estimator,
             now,
-            interleave_checkpoints=(self.budget_mode == "adaptive-savi"),
+            interleave_checkpoints=(self.savi is not None),
         )
         if moves:
             self.mid_run_rebalance_events.extend(moves)
@@ -612,7 +707,12 @@ class CoordinatorState:
             self.work_cv.notify_all()
             return
 
-        if self.policy in ("central_fifo", "central_lpt"):
+        if self.affinity is not None:
+            self.affinity.reclaim(clean)
+            self.work_cv.notify_all()
+            return
+
+        if self.policy in ("central_fifo", "central_lpt", "failure_first"):
             self.central_queue = clean + self.central_queue
             if self.policy == "central_lpt":
                 self.central_queue.sort(
@@ -661,7 +761,7 @@ class CoordinatorState:
         with self.lock:
             if self.phase not in ("pilot", "main"):
                 return 0
-            now = time.monotonic()
+            now = self.clock()
             for nid, node in list(self.nodes.items()):
                 if node.status == NodeStatus.DEAD or not node.ready:
                     continue
@@ -670,6 +770,9 @@ class CoordinatorState:
                 age = now - node.last_heartbeat_ts
                 if age > self.lease_timeout_s:
                     node.status = NodeStatus.DEAD
+                    if self.affinity is not None:
+                        self.affinity.forget_node(nid)
+                    self._last_pull.pop(nid, None)
                     reclaimed = list(node.leased_items.keys()) + list(node.assigned_backlog)
                     node.leased_items.clear()
                     node.inflight_progress.clear()
@@ -690,13 +793,13 @@ class CoordinatorState:
 
     def register_node(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
-            now = time.monotonic()
+            now = self.clock()
             nid = str(payload["node_id"])
             joined_mid = self.phase in ("pilot", "main")
             first_ck = self.checkpoint_order[0] if self.checkpoint_order else "default"
             if payload.get("active_checkpoint"):
                 init_ck = str(payload["active_checkpoint"])
-            elif self.budget_mode == "adaptive-savi" and len(self.checkpoint_order) > 1:
+            elif self.savi is not None and not self.failure_first and len(self.checkpoint_order) > 1:
                 active_cks = [
                     ck for ck in self.checkpoint_order if ck not in self.pruned_checkpoints
                 ] or self.checkpoint_order
@@ -716,6 +819,11 @@ class CoordinatorState:
                 active_checkpoint=init_ck,
             )
             self.estimator.init_node(node)
+            if self.affinity is not None:
+                if nid in self.nodes and self.nodes[nid].leased_items:
+                    raise ValueError("Cannot replace an affinity node with live leases")
+                self.affinity.forget_node(nid)
+            self._last_pull.pop(nid, None)
             self.nodes[nid] = node
             self._log(
                 {
@@ -733,6 +841,7 @@ class CoordinatorState:
             return {
                 "ok": True,
                 "policy": self.policy,
+                "affinity_tail": self.affinity.tail if self.affinity is not None else None,
                 "pilot_mode": self.pilot_mode,
                 "start_mode": self.start_mode,
                 "speculative_mode": self.speculative_mode,
@@ -741,6 +850,8 @@ class CoordinatorState:
                 "checkpoint_paths": self.checkpoint_paths,
                 "initial_checkpoint": init_ck,
                 "initial_checkpoint_path": self.checkpoint_paths.get(init_ck),
+                "expected_nodes": self.expected_nodes,
+                "batch_complete": True,
                 "static_bulk_fetch": self._is_static_policy() and self.lease_timeout_s <= 0.0,
                 "total_items": len(self.canonical_item_ids),
                 "completed_items": len(self.completed_results),
@@ -750,7 +861,7 @@ class CoordinatorState:
 
     def mark_ready(self, node_id: str) -> dict[str, Any]:
         with self.lock:
-            now = time.monotonic()
+            now = self.clock()
             node = self.nodes[node_id]
             node.last_heartbeat_ts = now
             newly_ready = not node.ready
@@ -783,8 +894,8 @@ class CoordinatorState:
                         unstarted.extend(rn.assigned_backlog)
                         rn.assigned_backlog.clear()
                     if unstarted:
-                        if self.budget_mode == "adaptive-savi" and len(self.checkpoint_order) > 1:
-                            plan = plan_savi_partitioned(
+                        if self.savi is not None and len(self.checkpoint_order) > 1:
+                            plan = profiling.call("plan.partition", plan_savi_partitioned,
                                 unstarted,
                                 self.items_by_id,
                                 ready_nodes,
@@ -793,14 +904,14 @@ class CoordinatorState:
                                 block_size=self.locality_block_size,
                             )
                         else:
-                            plan = plan_cost_aware_lpt(
+                            plan = profiling.call("plan.cost_aware", plan_cost_aware_lpt,
                                 unstarted,
                                 self.items_by_id,
                                 ready_nodes,
                                 self.estimator,
                                 now_ts=now,
                                 block_size=self.locality_block_size,
-                                interleave_checkpoints=(self.budget_mode == "adaptive-savi"),
+                                interleave_checkpoints=(self.savi is not None),
                             )
                         for rnid, iids in plan.items():
                             ready_nodes[rnid].assigned_backlog = list(iids)
@@ -835,7 +946,7 @@ class CoordinatorState:
     ) -> dict[str, Any]:
         """Process node liveness, live intra-episode step progress, and GPU headroom telemetry."""
         with self.lock:
-            now = time.monotonic()
+            now = self.clock()
             node = self.nodes.get(node_id)
             if node is None:
                 return {"ok": False, "error": f"unknown node {node_id}"}
@@ -844,8 +955,11 @@ class CoordinatorState:
             node.last_heartbeat_ts = now
 
             trigger_rebalance = False
-            if active_checkpoint:
-                node.active_checkpoint = str(active_checkpoint)
+            # Do not overwrite `node.active_checkpoint` from async heartbeats: a heartbeat
+            # emitted while a node is draining in-flight items or reloading weights carries
+            # the previous checkpoint and would regress the Coordinator's authoritative state,
+            # suppressing the next `switch_checkpoint` barrier.
+            _ = active_checkpoint
 
             # Ingest live intra-episode step counts -> enables censored-bimodal hazard detection!
             if isinstance(progress, dict):
@@ -921,12 +1035,14 @@ class CoordinatorState:
 
     def drain_node(self, node_id: str) -> dict[str, Any]:
         with self.lock:
-            now = time.monotonic()
+            now = self.clock()
             node = self.nodes.get(node_id)
             if node is None:
                 return {"ok": False, "error": f"unknown node {node_id}"}
             if node.status == NodeStatus.ALIVE:
                 node.status = NodeStatus.DRAINING
+                if self.affinity is not None:
+                    self.affinity.forget_node(node_id)
                 reclaimed = list(node.assigned_backlog)
                 node.assigned_backlog.clear()
                 self._log(
@@ -953,7 +1069,7 @@ class CoordinatorState:
         # Under adaptive-savi multi-checkpoint sweeps, provisional_queue is already ordered in
         # canonical task-stratified rounds per checkpoint: pop the earliest round on active_checkpoint
         # so all G tasks advance evenly and SAVI reaches min_rounds with minimal wasted episodes!
-        if self.budget_mode == "adaptive-savi" and len(self.checkpoint_order) > 1:
+        if self.savi is not None and len(self.checkpoint_order) > 1:
             for idx, iid in enumerate(self.provisional_queue):
                 if str(self.items_by_id[iid].get("checkpoint_id", "default")) == node.active_checkpoint:
                     return self.provisional_queue.pop(idx)
@@ -1011,10 +1127,12 @@ class CoordinatorState:
             }
         return None
 
-    def _pull_once_locked(self, node_id: str, want: int, now: float) -> dict[str, Any]:
+    def _pull_once_locked(self, node_id: str, want: int, now: float, *, bounded: bool = False) -> dict[str, Any]:
         node = self.nodes[node_id]
         node.last_heartbeat_ts = now
 
+        if self.finalization_error is not None:
+            raise RuntimeError("Coordinator finalization failed") from self.finalization_error
         if node.status == NodeStatus.DEAD:
             return {"action": "done", "items": []}
         if node.status == NodeStatus.DRAINING:
@@ -1047,7 +1165,7 @@ class CoordinatorState:
                         p_idx = found_ck
                     elif assigned:
                         break
-                    elif self.budget_mode == "adaptive-savi" and len(self.checkpoint_order) > 1:
+                    elif self.savi is not None and len(self.checkpoint_order) > 1:
                         # Do NOT pull another checkpoint's pilot item (would force a 3B+ model reload!);
                         # fall through to streaming provisional items on our own active checkpoint instead.
                         if self.pilot_mode == "streaming" and self.provisional_queue:
@@ -1123,12 +1241,13 @@ class CoordinatorState:
         if self.phase == "main":
             if self._is_static_policy():
                 assigned = []
-                if self.lease_timeout_s <= 0.0:
-                    batch_ids = list(node.assigned_backlog)
-                    node.assigned_backlog.clear()
-                else:
-                    batch_ids = node.assigned_backlog[:want]
-                    del node.assigned_backlog[: len(batch_ids)]
+                count = len(node.assigned_backlog) if self.lease_timeout_s <= 0 and not bounded else want
+                batch_ids = []
+                for iid in node.assigned_backlog[:count]:
+                    if batch_ids and self.items_by_id[iid]["checkpoint_id"] != self.items_by_id[batch_ids[0]]["checkpoint_id"]:
+                        break
+                    batch_ids.append(iid)
+                del node.assigned_backlog[:len(batch_ids)]
                 for iid in batch_ids:
                     node.leased_items[iid] = now
                     self.item_source[iid] = f"static:{self.policy}"
@@ -1153,15 +1272,51 @@ class CoordinatorState:
                 node.finished = True
                 return {"action": "done", "items": []}
 
-            if self.policy in ("central_fifo", "central_lpt"):
+            if self.affinity is not None:
+                pairs = self.affinity.reserve(
+                    node_id, node.concurrency, want, node.active_checkpoint,
+                    node=node, estimator=self.estimator, now=now,
+                    emit=lambda row: self._log({"type": "affinity_decision", "node_id": node_id, **row}, now),
+                )
+                if not pairs:
+                    if self.affinity.pending or not self._all_items_settled_locked():
+                        return {"action": "wait", "items": []}
+                    node.finished = True
+                    return {"action": "done", "items": []}
+                assigned = []
+                for wid, iid, reason in pairs:
+                    node.leased_items[iid] = now
+                    self.item_source[iid] = self.policy
+                    # Worker IDs belong only to this lease. Do not mutate the manifest.
+                    item = {**self.items_by_id[iid], "worker_id": wid}
+                    assigned.append(item)
+                    self._log({
+                        "type": "assign", "source": self.policy, "node_id": node_id,
+                        "worker_id": wid, "item_id": iid, "group_id": item["group_id"],
+                        "affinity": reason,
+                    }, now)
+                out = {"action": "assign", "source": self.policy, "items": assigned}
+                sw = self._annotate_checkpoint_switch_locked(node, assigned, now)
+                if sw:
+                    out["switch_checkpoint"] = sw
+                return out
+
+            if self.policy in ("central_fifo", "central_lpt", "failure_first"):
                 assigned = []
                 while len(assigned) < want and self.central_queue:
+                    if self.failure_first is not None:
+                        primary = self.failure_first.prioritize(self.central_queue, self.completed_results)
+                        if primary is not None:
+                            self._log({"type": "checkpoint_priority", "checkpoint_id": primary,
+                                       "observed": len(self.completed_results)}, now)
                     pick_idx = 0
                     if self.policy == "central_lpt" and node.last_group_id is not None:
                         for idx, cand_id in enumerate(self.central_queue[:16]):
                             if self.items_by_id[cand_id]["group_id"] == node.last_group_id:
                                 pick_idx = idx
                                 break
+                    if assigned and self.items_by_id[self.central_queue[pick_idx]]["checkpoint_id"] != assigned[0]["checkpoint_id"]:
+                        break
                     iid = self.central_queue.pop(pick_idx)
                     node.leased_items[iid] = now
                     self.item_source[iid] = self.policy
@@ -1191,6 +1346,8 @@ class CoordinatorState:
                 assigned = []
                 while len(assigned) < want:
                     if node.assigned_backlog:
+                        if assigned and self.items_by_id[node.assigned_backlog[0]]["checkpoint_id"] != assigned[0]["checkpoint_id"]:
+                            break
                         iid = node.assigned_backlog.pop(0)
                         node.leased_items[iid] = now
                         self.item_source[iid] = "local"
@@ -1200,6 +1357,8 @@ class CoordinatorState:
                         if st is None:
                             break
                         victim_id, stolen_iid = st
+                        if assigned and self.items_by_id[stolen_iid]["checkpoint_id"] != assigned[0]["checkpoint_id"]:
+                            break
                         victim = self.nodes[victim_id]
                         victim.assigned_backlog.remove(stolen_iid)
                         victim.steals_given += 1
@@ -1217,14 +1376,18 @@ class CoordinatorState:
                         self.steal_events.append(ev)
                         self._log(ev, now)
                 if assigned:
-                    return {"action": "assign", "source": "work_stealing", "items": assigned}
+                    out = {"action": "assign", "source": "work_stealing", "items": assigned}
+                    sw = self._annotate_checkpoint_switch_locked(node, assigned, now)
+                    if sw:
+                        out["switch_checkpoint"] = sw
+                    return out
                 if self.lease_timeout_s > 0.0 and not self._all_items_settled_locked():
                     return {"action": "wait", "items": []}
                 node.finished = True
                 return {"action": "done", "items": []}
 
             # cost_aware_rebalance / late_speculative:
-            # local backlog (active checkpoint sticky) -> ERT-guarded tail steal -> unbiased speculation.
+            # local backlog (active checkpoint sticky) -> ERT-guarded tail steal -> optional speculation.
             assigned = []
             sources: list[str] = []
             target_ck = node.active_checkpoint
@@ -1246,7 +1409,20 @@ class CoordinatorState:
                                 break
                             pick_idx = found_same
                     else:
-                        if node.last_group_id is not None:
+                        if self.savi is not None:
+                            # Preserve warm checkpoint bursts. Within a burst close early
+                            # canonical gaps first, then run costly tasks while all slots are busy.
+                            stats = self.savi.stats[first_ck]
+                            candidates = []
+                            for pos, cand in enumerate(node.assigned_backlog[:32]):
+                                it = self.items_by_id[cand]
+                                if it["checkpoint_id"] != first_ck:
+                                    break
+                                candidates.append((stats.item_round_index[cand],
+                                                   -self.estimator.task_priority_score(it["group_id"], checkpoint_id=first_ck),
+                                                   pos))
+                            pick_idx = min(candidates)[-1]
+                        elif node.last_group_id is not None:
                             for idx, cand_id in enumerate(node.assigned_backlog[:8]):
                                 it = self.items_by_id[cand_id]
                                 if (
@@ -1274,7 +1450,7 @@ class CoordinatorState:
                 else:
                     # First attempt stealing within active checkpoint (avoids weight reload);
                     # if none beneficial, allow cross-checkpoint steal (barrier-free bubble filling!).
-                    steal = select_tail_steal(
+                    steal = profiling.call("plan.steal", select_tail_steal,
                         node_id,
                         self.nodes,
                         self.items_by_id,
@@ -1284,7 +1460,7 @@ class CoordinatorState:
                         prefer_checkpoint=target_ck if len(self.checkpoint_order) > 1 else None,
                     )
                     if steal is None and len(self.checkpoint_order) > 1:
-                        steal = select_tail_steal(
+                        steal = profiling.call("plan.steal", select_tail_steal,
                             node_id,
                             self.nodes,
                             self.items_by_id,
@@ -1376,18 +1552,53 @@ class CoordinatorState:
 
         return {"action": "done", "items": []}
 
-    def pull_work(self, node_id: str, want: int) -> dict[str, Any]:
+    def pull_work(self, node_id: str, want: int, *, block: bool = True,
+                  bounded: bool = False, request_id: str | None = None,
+                  progress: dict[str, Any] | None = None) -> dict[str, Any]:
+        if progress and self.affinity is not None and self.affinity.controller is not None:
+            with self.lock:
+                node = self.nodes[node_id]
+                for iid, value in progress.items():
+                    if (iid in node.leased_items and isinstance(value, list) and len(value) == 2
+                            and type(value[0]) is int and type(value[1]) is int
+                            and 0 < value[0] <= value[1]
+                            and value[0] >= node.inflight_progress.get(iid, (0,))[0]):
+                        node.inflight_progress[iid] = tuple(value)
+        if request_id is None:
+            return self._pull(node_id, want, block=block, bounded=bounded)
+        with self.lock:
+            if node_id not in self.nodes:
+                raise KeyError(node_id)
+            last = self._last_pull.get(node_id)
+            if last is None or last[0] != request_id:
+                ticket = Future()
+                self._last_pull[node_id] = (request_id, ticket)
+            else:
+                ticket = None
+        if ticket is None:
+            # Do not hold the coordinator lock while the original long-polls.
+            profiling.count("pull_replays")
+            return last[1].result()
+        try:
+            reply = self._pull(node_id, want, block=block, bounded=bounded)
+        except BaseException as exc:
+            ticket.set_exception(exc)
+            raise
+        ticket.set_result(reply)
+        return reply
+
+    def _pull(self, node_id: str, want: int, *, block: bool, bounded: bool) -> dict[str, Any]:
         want = max(1, int(want))
         with self.work_cv:
             t0 = time.perf_counter()
-            now = time.monotonic()
-            resp = self._pull_once_locked(node_id, want, now)
+            now = self.clock()
+            resp = self._pull_once_locked(node_id, want, now, bounded=bounded)
             compute_ms = (time.perf_counter() - t0) * 1000.0
 
-            if resp.get("action") == "wait" and self.long_poll_s > 0.0:
+            if block and resp.get("action") == "wait" and self.long_poll_s > 0.0:
                 self.work_cv.wait(timeout=self.long_poll_s)
                 t1 = time.perf_counter()
-                resp = self._pull_once_locked(node_id, want, time.monotonic())
+                resp = self._pull_once_locked(node_id, want, self.clock(), bounded=bounded)
                 compute_ms += (time.perf_counter() - t1) * 1000.0
 
             cancel_ids = sorted(self.pending_cancellations.pop(node_id, set()))
@@ -1398,17 +1609,62 @@ class CoordinatorState:
             self.rpc_durations_ms.append(compute_ms)
             return resp
 
-    def report_complete(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def report_many(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Ordered, individually committed completions. A retry may repeat a prefix."""
+        rows = payload.get("results")
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("expected a nonempty list of results")
+        # Deleting each lease in turn would fabricate samples at every smaller K.
+        with self.work_cv:
+            node_id = str(payload["node_id"])
+            wave_k = max(1, len(self.nodes[node_id].leased_items))
+            for row in rows:
+                reply = self.report_complete({"node_id": node_id, "result": row}, wave_k=wave_k)
+                if not reply["ok"]:
+                    return reply
+            return reply
+
+    def report_complete(self, payload: dict[str, Any], *, wave_k: int | None = None) -> dict[str, Any]:
         with self.work_cv:
             t0 = time.perf_counter()
-            now = time.monotonic()
+            now = self.clock()
             node_id = str(payload["node_id"])
+            if self.finalization_error is not None:
+                raise RuntimeError("Coordinator finalization failed") from self.finalization_error
             result_dict = payload["result"]
             outcome = WorkOutcome.from_raw(result_dict)
 
             node = self.nodes[node_id]
             node.last_heartbeat_ts = now
-            active_k_obs = max(1, len(node.leased_items))
+            iid = outcome.item_id
+            if iid not in self.items_by_id:
+                raise ValueError(f"unknown completion {iid}")
+            if node.status == NodeStatus.DEAD:
+                return {"ok": False, "status": "dead", "phase": self.phase}
+            if iid not in self.pruned_item_ids and not (
+                iid in self.completed_results and any(r.get("cancelled") for r in outcome.records)
+            ):
+                validate_result(self.items_by_id[iid], result_dict)
+            if iid not in self.completed_results and iid not in self.pruned_item_ids and iid not in node.leased_items:
+                raise ValueError(f"completion without an active lease for {iid}")
+            active_k_obs = wave_k or max(1, len(node.leased_items))
+            if iid not in self.completed_results and iid not in self.pruned_item_ids:
+                if self.affinity is not None:
+                    self.affinity.validate(node_id, iid, result_dict.get("worker_id"))
+                # A synchronous write/encode failure must leave the assignment retryable.
+                source = self.item_source.get(iid, "unknown")
+                if self.speculative_in_flight.get(iid) == node_id:
+                    source = f"speculative_win:{node_id}"
+                self.wal.append(item_id=iid, node_id=node_id, source=source,
+                                result=result_dict, t_s=self._rel_t(now))
+                if self.affinity is not None:
+                    if self.affinity.controller is not None:
+                        self.affinity.controller.observe(
+                            node, result_dict, now - node.leased_items[iid], self.affinity.routes,
+                        )
+                    self.affinity.complete(iid, result_dict.get("metadata"))
+                    if node.status != NodeStatus.ALIVE:
+                        self.affinity.forget_node(node_id)
             node.leased_items.pop(outcome.item_id, None)
             node.inflight_progress.pop(outcome.item_id, None)
 
@@ -1416,17 +1672,19 @@ class CoordinatorState:
                 # If this item had a speculative copy and was NOT actively cancelled mid-episode,
                 # log parity pair to audit statistical soundness!
                 was_cancelled = any(bool(r.get("cancelled")) for r in outcome.records)
-                if outcome.item_id in self.speculative_ever and not was_cancelled:
+                if (iid in self.speculative_ever and not was_cancelled
+                        and iid not in self.paired_ids and self.item_owner[iid] != node_id):
                     first_outcome = WorkOutcome.from_raw(self.completed_results[outcome.item_id])
-                    self.speculative_parity_pairs.append(
-                        {
-                            "item_id": outcome.item_id,
-                            "primary_success": first_outcome.successes > 0,
-                            "backup_success": outcome.successes > 0,
-                            "primary_steps": first_outcome.total_steps,
-                            "backup_steps": outcome.total_steps,
-                        }
-                    )
+                    backup_first = self.item_source.get(iid, "").startswith("speculative_win:")
+                    primary, backup = (outcome, first_outcome) if backup_first else (first_outcome, outcome)
+                    self.paired_ids.add(iid)
+                    pair = {
+                        "item_id": iid, "backup_first": backup_first,
+                        "primary_success": primary.successes > 0, "backup_success": backup.successes > 0,
+                        "primary_steps": primary.total_steps, "backup_steps": backup.total_steps,
+                    }
+                    self.speculative_parity_pairs.append(pair)
+                    self._log({"type": "speculative_pair", **pair}, now)
                 self._log(
                     {
                         "type": "duplicate_completion_ignored",
@@ -1483,19 +1741,13 @@ class CoordinatorState:
                     node.task_switches += 1
                 node.worker_last_group[outcome.worker_id] = outcome.group_id
 
-                source = self.item_source.get(outcome.item_id, "unknown")
-                self.wal.append(
-                    item_id=outcome.item_id,
-                    node_id=node_id,
-                    source=source,
-                    result=result_dict,
-                    t_s=self._rel_t(now),
-                )
+                self.live_records += len(outcome.records)
+                self.live_successes += outcome.successes
                 self.estimator.observe_completion(
                     node,
                     group_id=outcome.group_id,
                     work_units=float(outcome.total_steps),
-                    worker_elapsed_s=max(0.05, outcome.total_elapsed_s),
+                    worker_elapsed_s=outcome.total_elapsed_s,
                     now_ts=now,
                     item_expected_results=max(1, len(outcome.records)),
                     was_task_switch=was_switch,
@@ -1527,7 +1779,7 @@ class CoordinatorState:
                 # Update optional SAVI anytime-valid multi-checkpoint pruning controller!
                 if self.savi is not None:
                     pruned_list = self.savi.observe(
-                        ck_id, outcome.group_id, outcome.mean_progress, item_id=outcome.item_id
+                        ck_id, outcome.group_id, outcome.success_rate, item_id=outcome.item_id
                     )
                     for pe in pruned_list:
                         p_ck = str(pe["checkpoint_id"])
@@ -1544,10 +1796,8 @@ class CoordinatorState:
                 self._maybe_proactive_rebalance_locked(now)
 
             if self._all_items_settled_locked() and self.phase != "complete":
-                self.phase = "complete"
                 self.eval_end_ts = now
-                self._finalize_locked()
-                self.done_event.set()
+                self._finish_locked()
 
             self.work_cv.notify_all()
             self.rpc_count += 1
@@ -1562,17 +1812,11 @@ class CoordinatorState:
 
     def status_snapshot(self) -> dict[str, Any]:
         with self.lock:
-            now = time.monotonic()
+            now = self.clock()
             done_n = len(self.completed_results)
             pruned_n = len(self.pruned_item_ids)
             total_n = len(self.canonical_item_ids)
             elapsed_s = self._rel_t(now)
-            all_recs = [
-                r
-                for res in self.completed_results.values()
-                for r in (res.get("records") or [])
-            ]
-            succ = sum(1 for r in all_recs if r.get("success"))
             nodes_view: dict[str, Any] = {}
             max_ert_s = 0.0
             for nid, n in sorted(self.nodes.items()):
@@ -1614,7 +1858,7 @@ class CoordinatorState:
                 "pruned_items": pruned_n,
                 "total_items": total_n,
                 "resumed_items": self.resumed_items_count,
-                "live_success_rate": round(succ / max(1, len(all_recs)), 4) if all_recs else 0.0,
+                "live_success_rate": round(self.live_successes / max(1, self.live_records), 4),
                 "rebalance_steals": len(self.steal_events),
                 "mid_run_rebalances": len(self.mid_run_rebalance_events),
                 "speculative_launches": self.speculative_launches,
@@ -1626,14 +1870,28 @@ class CoordinatorState:
                 "nodes": nodes_view,
             }
 
-    def _finalize_locked(self) -> None:
-        self.wal.flush()
+    def _finish_locked(self) -> None:
+        # Wake a standalone server on a failed flush or aggregation too.
+        # A coordinator exiting with a fatal error must never report completion.
+        try:
+            profiling.call("finalize.total", self._finalize_locked)
+        except Exception as exc:
+            self.finalization_error = exc
+            self.phase = "failed"
+            self.done_event.set()
+            raise
+        self.phase = "complete"
+        self.done_event.set()
 
-        integrity = verify_canonical_integrity(
+    def _finalize_locked(self) -> None:
+        profiling.call("finalize.wal_flush", self.wal.flush)
+
+        integrity = profiling.call("finalize.integrity", verify_canonical_integrity,
             canonical_item_ids=self.canonical_item_ids,
             completed_results=self.completed_results,
             expected_total_records=self.total_records,
             pruned_item_ids=self.pruned_item_ids,
+            items_by_id=self.items_by_id,
         )
         if not integrity["coverage_verified"]:
             raise RuntimeError(f"Canonical integrity verification failed: {integrity}")
@@ -1643,12 +1901,12 @@ class CoordinatorState:
             for iid in self.canonical_item_ids
             if iid in self.completed_results
         ]
-        official = self.backend.aggregate(ordered_results)
+        official = profiling.call("finalize.aggregate", self.backend.aggregate, ordered_results)
 
         all_records = [r for wr in ordered_results for r in (wr.get("records") or [])]
         total_successes = sum(1 for r in all_records if r.get("success"))
         total_steps = sum(int(r.get("steps", 0)) for r in all_records)
-        end_ts = self.eval_end_ts or time.monotonic()
+        end_ts = self.eval_end_ts or self.clock()
         makespan_s = max(1e-6, end_ts - (self.eval_start_ts or end_ts))
         wall_total_s = max(1e-6, end_ts - self.created_ts)
         pilot_s = (
@@ -1732,7 +1990,9 @@ class CoordinatorState:
                 "total_planned_items": len(self.items_by_checkpoint.get(ck, [])),
                 "successes": su,
                 "success_rate": round(su / max(1, len(recs)), 4) if recs else 0.0,
-                "pruned": ck in self.pruned_checkpoints,
+                "pruned": bool(self.savi and self.savi.is_pruned(ck)),
+                "sampling_stopped": ck in self.pruned_checkpoints,
+                "is_complete": len(recs) == sum(it["expected_results"] for it in self.items_by_checkpoint[ck]),
             }
 
         rpc_sorted = sorted(self.rpc_durations_ms)
@@ -1779,6 +2039,12 @@ class CoordinatorState:
             "speculative_wins": self.speculative_wins,
             "speculative_cancellations_sent": self.speculative_cancellations_sent,
             "speculative_parity": spec_parity,
+            "manifest_sha256": self.manifest_hash,
+            "legacy_wal_without_manifest": self.legacy_resume,
+            "failure_first_order": self.failure_first.started if self.failure_first else [],
+            "savi_seed": self.savi_seed,
+            "selection_metric": "success_rate",
+            "score_scope": "completed_only" if self.pruned_item_ids else "complete_table",
             "fault_recoveries": len(self.fault_events),
             "task_switches_total": sum(n.task_switches for n in self.nodes.values()),
             "checkpoint_switches_total": sum(n.checkpoint_switches for n in self.nodes.values()),
@@ -1794,12 +2060,7 @@ class CoordinatorState:
             "mid_run_rebalance_events": self.mid_run_rebalance_events,
             "fault_events": self.fault_events,
         }
-        self.final_summary = summary
-
-        (self.output_dir / "summary.json").write_text(
-            json.dumps(summary, indent=2) + "\n", encoding="utf-8"
-        )
-        (self.output_dir / "records.json").write_text(
+        _publish(self.output_dir / "records.json",
             json.dumps(
                 [
                     {
@@ -1818,12 +2079,10 @@ class CoordinatorState:
                     for wr in ordered_results
                     for r in (wr.get("records") or [])
                 ],
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+                separators=(",", ":"),
+            ) + "\n",
         )
-        (self.output_dir / "cost_cache.json").write_text(
+        _publish(self.output_dir / "cost_cache.json",
             json.dumps(
                 self.estimator.export_cost_cache(
                     benchmark=self.backend.benchmark,
@@ -1832,7 +2091,6 @@ class CoordinatorState:
                 indent=2,
             )
             + "\n",
-            encoding="utf-8",
         )
         self._log(
             {
@@ -1849,11 +2107,15 @@ class CoordinatorState:
             },
             self.eval_end_ts,
         )
-        self.timeline_logger.flush()
+        profiling.call("finalize.timeline_flush", self.timeline_logger.flush)
+        _publish(self.output_dir / "summary.json", json.dumps(summary, indent=2) + "\n")
+        self.final_summary = summary
 
     def close(self) -> None:
-        self.wal.close()
-        self.timeline_logger.close()
+        try:
+            self.wal.close()
+        finally:
+            self.timeline_logger.close()
 
 
 _LIVE_DASHBOARD_HTML = """<!DOCTYPE html>
@@ -1886,11 +2148,11 @@ _LIVE_DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="bar-wrap"><div id="bar" class="bar-fill"></div></div>
   <div class="grid">
     <div class="card"><div class="k">Progress</div><div id="prog" class="v">--</div></div>
-    <div class="card"><div class="k">Live Success Rate</div><div id="sr" class="v ok">--</div></div>
+    <div class="card"><div class="k">Completed SR</div><div id="sr" class="v ok">--</div></div>
     <div class="card"><div class="k">Elapsed / ETA</div><div id="time" class="v">--</div></div>
     <div class="card"><div class="k">Rebal / Steals</div><div id="steals" class="v">--</div></div>
     <div class="card"><div class="k">Speculative / Cancel</div><div id="spec" class="v">--</div></div>
-    <div class="card"><div class="k">SAVI Pruned</div><div id="pruned" class="v">--</div></div>
+    <div class="card"><div class="k">Skipped items</div><div id="pruned" class="v">--</div></div>
   </div>
   <table>
     <thead><tr><th>Node</th><th>GPU</th><th>Status</th><th>Active K</th><th>Checkpoint</th><th>Done</th><th>Inflight</th><th>Backlog</th><th>Rate (st/s)</th><th>ERT (s)</th><th>VRAM Free</th><th>Steals</th></tr></thead>
@@ -1938,7 +2200,7 @@ async function tick() {
       const sb = document.getElementById("savi-rows");
       sb.innerHTML = "";
       for (const [ck, c] of Object.entries(s.savi.checkpoints)) {
-        const st = c.pruned ? '<span class="bad">PRUNED</span>' : '<span class="ok">ACTIVE</span>';
+        const st = c.pruned ? '<span class="bad">ELIMINATED</span>' : c.sampling_stopped ? 'STOPPED' : '<span class="ok">ACTIVE</span>';
         sb.innerHTML += `<tr><td><b>${ck}</b></td><td>${st}</td><td>${c.complete_rounds}</td>` +
           `<td>${(c.mean * 100).toFixed(1)}%</td><td>[${(c.lcb*100).toFixed(1)}%, ${(c.ucb*100).toFixed(1)}%]</td>` +
           `<td>${c.pruned_items_saved || 0}</td></tr>`;
@@ -2005,6 +2267,7 @@ def make_http_handler(state: CoordinatorState) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:
             if not self._check_auth():
                 return
+            started = time.perf_counter()
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length > 0 else b"{}"
             payload = json.loads(raw.decode("utf-8"))
@@ -2021,14 +2284,28 @@ def make_http_handler(state: CoordinatorState) -> type[BaseHTTPRequestHandler]:
                         active_checkpoint=payload.get("active_checkpoint"),
                     )
                 elif self.path == "/pull":
-                    out = state.pull_work(str(payload["node_id"]), int(payload.get("want", 1)))
+                    out = state.pull_work(
+                        str(payload["node_id"]), int(payload.get("want", 1)),
+                        block=payload.get("block", True), bounded=payload.get("bounded", False),
+                        request_id=payload.get("request_id"), progress=payload.get("progress"),
+                    )
+                elif self.path == "/complete_many":
+                    out = state.report_many(payload)
                 elif self.path == "/complete":
                     out = state.report_complete(payload)
+                elif self.path == "/workers_exited":
+                    # The local launcher has reaped all workers. Never cut a running job short.
+                    complete = state.done_event.is_set()
+                    self._send_json(200, {"ok": complete})
+                    if complete:
+                        state.workers_exited.set()
+                    return
                 elif self.path == "/drain":
                     out = state.drain_node(str(payload["node_id"]))
                 else:
                     self._send_json(404, {"error": f"unknown path {self.path}"})
                     return
+                profiling.record("serve." + self.path[1:], time.perf_counter() - started)
                 self._send_json(200, out)
             except Exception as exc:
                 traceback.print_exc()
@@ -2053,10 +2330,7 @@ def run_coordinator_server(
     server = _ReusableThreadingHTTPServer((host, port), make_http_handler(state))
     actual_port = int(server.server_address[1])
     ready_file = state.output_dir / "coordinator.ready"
-    ready_file.write_text(
-        json.dumps({"host": host, "port": actual_port, "policy": state.policy}) + "\n",
-        encoding="utf-8",
-    )
+    _publish(ready_file, json.dumps({"host": host, "port": actual_port, "policy": state.policy}) + "\n")
 
     stop_reaper = threading.Event()
 
@@ -2072,7 +2346,7 @@ def run_coordinator_server(
     reaper_thread = threading.Thread(target=_reaper_loop, daemon=True)
     reaper_thread.start()
 
-    http_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    http_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     http_thread.start()
     print(
         f"[robosched-coordinator] listening on http://{host}:{actual_port} "
@@ -2084,7 +2358,9 @@ def run_coordinator_server(
     )
     try:
         state.done_event.wait()
-        time.sleep(shutdown_grace_s)
+        if state.finalization_error is not None:
+            raise RuntimeError("Coordinator failed to publish final results") from state.finalization_error
+        state.workers_exited.wait(timeout=shutdown_grace_s)
     finally:
         stop_reaper.set()
         server.shutdown()

@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from robosched import profiling
 from robosched.runtime.autosizer import auto_plan_local_nodes
 from robosched.runtime.transport import SSHTunnel, find_free_port_block, http_json
 
@@ -28,6 +29,18 @@ def _dir_size_bytes(path: Path) -> int:
         if p.is_file() and not p.is_symlink():
             total += p.stat().st_size
     return total
+
+
+def checkpoint_stamp(src: Path) -> str:
+    """Metadata change detector. Pass --protocol-id for immutable weight identity."""
+    src = src.resolve()
+    digest = hashlib.sha256(str(src).encode())
+    if src.exists():
+        files = [src] if src.is_file() else sorted(p for p in src.rglob("*") if p.is_file())
+        for p in files:
+            stat = p.stat()
+            digest.update(json.dumps([str(p.relative_to(src)),stat.st_size,stat.st_mtime_ns]).encode())
+    return digest.hexdigest()
 
 
 def stage_checkpoint_to_shm(
@@ -44,10 +57,7 @@ def stage_checkpoint_to_shm(
     src = Path(src).resolve()
     if not Path("/dev/shm").is_dir() or not src.exists():
         return src
-    st = src.stat()
-    path_h = hashlib.blake2s(str(src).encode("utf-8"), digest_size=4).hexdigest()
-    parent_tag = src.parent.name or "root"
-    tag = f"{parent_tag}_{src.name}_{path_h}_{int(st.st_mtime)}"
+    tag = f"{src.name}_{checkpoint_stamp(src)[:24]}"
     dst = shm_root / tag
     ready_marker = shm_root / f".{tag}.ready"
     if ready_marker.is_file() and dst.exists():
@@ -73,13 +83,13 @@ def stage_checkpoint_to_shm(
         flush=True,
     )
     if tmp_dst.exists():
-        shutil.rmtree(tmp_dst)
+        shutil.rmtree(tmp_dst) if tmp_dst.is_dir() else tmp_dst.unlink()
     if src.is_dir():
         shutil.copytree(src, tmp_dst, symlinks=True)
     else:
         shutil.copy2(src, tmp_dst)
     if dst.exists():
-        shutil.rmtree(dst)
+        shutil.rmtree(dst) if dst.is_dir() else dst.unlink()
     tmp_dst.rename(dst)
     ready_marker.write_text(f"{src}\n", encoding="utf-8")
     print(f"[robosched] staged checkpoint to /dev/shm in {time.monotonic() - t0:.1f}s", flush=True)
@@ -122,10 +132,7 @@ def stage_checkpoints_map_to_shm(
     for ck_id, ck_path in rest:
         src = Path(ck_path).resolve()
         if src.exists():
-            st = src.stat()
-            path_h = hashlib.blake2s(str(src).encode("utf-8"), digest_size=4).hexdigest()
-            parent_tag = src.parent.name or "root"
-            tag = f"{parent_tag}_{src.name}_{path_h}_{int(st.st_mtime)}"
+            tag = f"{src.name}_{checkpoint_stamp(src)[:24]}"
             dst = shm_root / tag
             ready_marker = shm_root / f".{tag}.ready"
             if ready_marker.is_file() and dst.exists():
@@ -151,26 +158,9 @@ def stage_checkpoints_map_to_shm(
     return staged_map, th
 
 
-def _cleanup_recorded_child_pids(scratch_root: Path, node_ids: list[str]) -> None:
-    for nid in node_ids:
-        pfile = scratch_root / nid / "child_pids.json"
-        if not pfile.is_file():
-            continue
-        try:
-            pids = json.loads(pfile.read_text(encoding="utf-8")).get("pids", [])
-        except Exception:
-            continue
-        for pid in pids:
-            try:
-                os.kill(int(pid), signal.SIGTERM)
-            except OSError:
-                pass
-        time.sleep(0.2)
-        for pid in pids:
-            try:
-                os.kill(int(pid), signal.SIGKILL)
-            except OSError:
-                pass
+def _signal_exit(proc: subprocess.Popen, event: threading.Event) -> None:
+    proc.wait()
+    event.set()
 
 
 def parse_node_spec(spec: str) -> dict[str, Any]:
@@ -228,6 +218,27 @@ def resolve_nodes(
     )
 
 
+def _libero_env(env: dict[str, str]) -> dict[str, str]:
+    """Forward only explicitly selected Kit transport / native simulator flags."""
+    keys = (
+        "ROBOSCOPE_POLICY_ENCODING",
+        "ROBOSCHED_REPLICA_START_PEAK_GIB",
+        "ROBOSCHED_LIBERO_CHUNK_CAMERA",
+        "ROBOSCHED_LIBERO_RGB",
+        "ROBOSCHED_LIBERO_SESSION",
+        "ROBOSCHED_LIBERO_EGL_MATCH",
+        "ROBOSCHED_LIBERO_PRELOAD",
+        "ROBOSCHED_LIBERO_RESEED",
+        "ROBOSCHED_LIBERO_PROFILE",
+        "ROBOSCHED_LIBERO_AUDIT",
+        "ROBOSCHED_LIBERO_MJCF_CACHE",
+        "ROBOSCHED_LIBERO_MJCF_CACHE_SIZE",
+        "ROBOSCHED_LIBERO_REUSE_MODEL",
+        "ROBOSCHED_LIBERO_CLEAN_SOFT_RESET",
+    )
+    return {key: env[key] for key in keys if key in env}
+
+
 def run_distributed(
     *,
     policy: str,
@@ -263,16 +274,22 @@ def run_distributed(
     cost_cache: Path | None = None,
     min_steal_gain_s: float = 0.5,
     locality_block_size: int = 2,
+    affinity_tail: str = "split",
     rebalance_interval_s: float = 15.0,
     speculative_tail: bool = False,
     speculative_mode: str | None = None,
     budget_mode: str = "exact",
+    selection_only: bool = False,
+    max_flips: int = 0,
+    savi_seed: int | None = None,
+    protocol_id: str = "",
     savi_alpha: float = 0.05,
     savi_top_k: int = 1,
     savi_min_rounds: int = 4,
     savi_target_half_width: float | None = None,
     checkpoints_map: dict[str, str] | None = None,
     elastic_gpu: bool = False,
+    tune_concurrency: bool = False,
     reserve_vram_gib: float = 4.0,
     stage_checkpoint_shm: bool = False,
     lease_timeout_s: float = 60.0,
@@ -282,8 +299,14 @@ def run_distributed(
     slowdowns: dict[str, tuple[float, int]] | None = None,
     allow_node_crash: bool = False,
     status_interval_s: float = 10.0,
+    profile: bool = False,
 ) -> dict[str, Any]:
     """Launch Coordinator + local/SSH NodeAgents, monitor live status, return summary."""
+    if affinity_tail != "split" and policy != "worker_affinity":
+        raise ValueError("--affinity-tail other than split requires worker_affinity")
+    if policy == "worker_affinity" and backend not in ("roboscope", "persistent-cmd"):
+        raise ValueError("worker_affinity requires RoboScope Kit or persistent-cmd workers")
+    started = time.perf_counter()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     scratch_root = Path(local_scratch_root) if local_scratch_root else (output_dir / "nodes")
@@ -291,11 +314,15 @@ def run_distributed(
     remote_py = remote_python_exec or py
     auth_token = secrets.token_hex(12)
 
+    if tune_concurrency and (backend != "roboscope" or checkpoints_map or budget_mode != "exact"
+                             or speculative_tail or speculative_mode not in (None, "off", "failover_only")
+                             or policy == "late_speculative" or lease_timeout_s <= 0):
+        raise ValueError("--tune-concurrency requires single-checkpoint exact RoboScope with leases and races off")
     effective_checkpoint = checkpoint
     effective_checkpoints_map = dict(checkpoints_map) if checkpoints_map else None
     if stage_checkpoint_shm and all(not n.get("ssh_host") for n in nodes):
         if effective_checkpoints_map:
-            n_sync = len(effective_checkpoints_map) if budget_mode == "adaptive-savi" else 1
+            n_sync = len(effective_checkpoints_map) if budget_mode != "exact" else 1
             effective_checkpoints_map, _ = stage_checkpoints_map_to_shm(
                 effective_checkpoints_map, num_sync_initial=n_sync
             )
@@ -325,6 +352,7 @@ def run_distributed(
         "--start-mode", start_mode,
         "--min-steal-gain-s", str(min_steal_gain_s),
         "--locality-block-size", str(locality_block_size),
+        "--affinity-tail", affinity_tail,
         "--rebalance-interval-s", str(rebalance_interval_s),
         "--lease-timeout-s", str(lease_timeout_s),
         "--auth-token", auth_token,
@@ -339,6 +367,28 @@ def run_distributed(
         "--savi-top-k", str(savi_top_k),
         "--savi-min-rounds", str(savi_min_rounds),
     ]
+    protocol = [backend, str(checkpoint), checkpoints_map, eval_mode, policy_cmd, str(policy_cwd),
+                python_backend, backend_config_json, cmd_template, str(cmd_cwd), protocol_id, tune_concurrency]
+    paths = list((checkpoints_map or {}).values()) or ([str(checkpoint)] if checkpoint else [])
+    protocol.append([checkpoint_stamp(Path(p)) for p in paths])
+    libero_env = _libero_env(env) if backend == "roboscope" and benchmark == "libero" else {}
+    if backend == "roboscope" and benchmark == "libero" and (
+        policy == "worker_affinity" or libero_env.get("ROBOSCHED_LIBERO_RESEED") == "1"
+    ):
+        protocol.append("libero-fresh-reset-seed-v1")
+    if libero_env.get("ROBOSCHED_LIBERO_MJCF_CACHE") == "1":
+        if eval_mode != "fast" or libero_env.get("ROBOSCHED_LIBERO_REUSE_MODEL") == "1":
+            raise ValueError("LIBERO MJCF cache requires fast mode and hard resets")
+        protocol.append("libero-mjcf-copy-v1")
+    if libero_env.get("ROBOSCHED_LIBERO_REUSE_MODEL") == "1" and eval_mode == "fast":
+        # Never resume a hard-reset WAL into a run with different reset semantics.
+        protocol.append("libero-soft-reset-v1")
+    coord_cmd += ["--protocol-id", hashlib.sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()]
+    coord_cmd += ["--max-flips", str(max_flips)]
+    if selection_only:
+        coord_cmd += ["--selection-only"]
+    if savi_seed is not None:
+        coord_cmd += ["--savi-seed", str(savi_seed)]
     if savi_target_half_width is not None:
         coord_cmd += ["--savi-target-half-width", str(savi_target_half_width)]
     if effective_checkpoints_map:
@@ -376,6 +426,8 @@ def run_distributed(
         ]
     if cost_cache:
         coord_cmd += ["--cost-cache", str(cost_cache)]
+    if profile:
+        coord_cmd += ["--profile"]
     if resume:
         coord_cmd += ["--resume"]
 
@@ -387,6 +439,7 @@ def run_distributed(
     coord_proc = subprocess.Popen(coord_cmd, env=env, stdout=coord_log, stderr=subprocess.STDOUT)
 
     deadline = time.monotonic() + 30.0
+    poll_s = 0.004
     while time.monotonic() < deadline:
         if ready_file.is_file():
             break
@@ -395,14 +448,24 @@ def run_distributed(
             raise RuntimeError(
                 f"Coordinator failed early (rc={coord_proc.returncode}); see {output_dir / 'coordinator.log'}"
             )
-        time.sleep(0.1)
+        time.sleep(poll_s)
+        poll_s = min(0.10, poll_s * 1.3)
     else:
         coord_proc.terminate()
+        coord_proc.wait(timeout=5)
         coord_log.close()
         raise TimeoutError("Coordinator did not write coordinator.ready within 30s")
 
+    ready_at = time.perf_counter()
     actual_port = int(json.loads(ready_file.read_text(encoding="utf-8"))["port"])
     local_coord_url = f"http://127.0.0.1:{actual_port}"
+
+    def notify_workers_exited() -> None:
+        # Failure to deliver this optional notice falls back to the normal grace period.
+        try:
+            http_json(f"{local_coord_url}/workers_exited", {}, auth_token=auth_token, timeout_s=1.0)
+        except OSError:
+            pass
 
     # Fast-path: if `--resume` already recovered 100% of items from WAL, skip launching agents.
     try:
@@ -410,8 +473,11 @@ def run_distributed(
     except Exception:
         health = {}
     if health.get("phase") == "complete":
+        notify_workers_exited()
         coord_proc.wait(timeout=15.0)
         coord_log.close()
+        if profile:
+            profiling.collect(output_dir, [], started, ready_at)
         summary_path = output_dir / "summary.json"
         summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
         print(
@@ -494,6 +560,10 @@ def run_distributed(
                     "--python-backend", str(python_backend),
                     "--backend-config-json", backend_config_json,
                 ]
+            if profile:
+                agent_cmd += ["--profile"]
+            if tune_concurrency:
+                agent_cmd += ["--tune-concurrency"]
             if elastic_gpu:
                 agent_cmd += ["--elastic-gpu", "--reserve-vram-gib", str(reserve_vram_gib)]
             if n.get("cpu_set"):
@@ -510,7 +580,8 @@ def run_distributed(
 
             if ssh_host:
                 pp_export = f"PYTHONPATH={shlex.quote(env['PYTHONPATH'])} " if env.get("PYTHONPATH") else ""
-                remote_cmd_str = pp_export + " ".join(shlex.quote(a) for a in agent_cmd)
+                worker_export = "".join(f"{k}={shlex.quote(v)} " for k, v in libero_env.items())
+                remote_cmd_str = pp_export + worker_export + " ".join(shlex.quote(a) for a in agent_cmd)
                 ssh_cmd = [
                     "ssh", "-nT",
                     "-o", "BatchMode=yes",
@@ -530,7 +601,12 @@ def run_distributed(
                 )
             node_procs.append((nid, p))
 
+        # Detect exit without an extra polling interval at both ends of shutdown.
+        exited = threading.Event()
+        for child in [coord_proc] + [p for _, p in node_procs]:
+            threading.Thread(target=_signal_exit, args=(child, exited), daemon=True).start()
         last_status_t = 0.0
+        notified = False
         while True:
             alive_nodes = [(nid, p) for nid, p in node_procs if p.poll() is None]
             if not allow_node_crash:
@@ -547,6 +623,9 @@ def run_distributed(
                 )
             if not alive_nodes and crc == 0:
                 break
+            if not alive_nodes and not notified and all(p.returncode == 0 for _, p in node_procs):
+                notify_workers_exited()
+                notified = True
             if allow_node_crash and not alive_nodes and crc is None:
                 # Coordinator may be in its post-completion shutdown_grace_s sleep; wait briefly.
                 try:
@@ -571,7 +650,8 @@ def run_distributed(
                     )
                 except Exception:
                     pass
-            time.sleep(0.5)
+            exited.wait(min(0.5, status_interval_s) if status_interval_s > 0 else 0.5)
+            exited.clear()
     finally:
         for _, p in node_procs:
             if p.poll() is None:
@@ -591,12 +671,19 @@ def run_distributed(
                     os.killpg(p.pid, signal.SIGKILL)
                 except Exception:
                     p.kill()
+                p.wait(timeout=5)
+        try:
+            coord_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            coord_proc.kill()
+            coord_proc.wait()
         for t in tunnels:
             t.stop()
-        _cleanup_recorded_child_pids(scratch_root, [n["node_id"] for n in nodes])
         for lf in node_logs:
             lf.close()
         coord_log.close()
+        if profile:
+            profiling.collect(output_dir, [n for n, _ in node_procs], started, ready_at)
 
     summary_path = output_dir / "summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -619,6 +706,11 @@ def run_distributed(
         f"verified={summary['integrity']['coverage_verified']}",
         flush=True,
     )
+    if summary.get("savi"):
+        s = summary["savi"]
+        print(f"Selection {s['decision']}  retained={s['retained']}  skipped={summary['pruned_items']}")
+        if summary["pruned_items"]:
+            print("SR covers completed records only. Check per_checkpoint.is_complete before reporting scores.")
     for nid, info in sorted(summary["per_node"].items()):
         print(
             f"  {nid:<8} (gpu={info['gpu_device']} K={info['concurrency']} g={info['replicas']} "

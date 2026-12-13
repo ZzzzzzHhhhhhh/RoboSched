@@ -1,0 +1,127 @@
+"""Compare an unpruned reference with a second run on the same canonical items."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+from robosched.core.wal import validate_result
+
+
+def _read(run: Path):
+    summary = json.loads((run / "summary.json").read_text())
+    manifest = json.loads((run / "manifest.json").read_text())
+    if not summary["integrity"]["coverage_verified"]:
+        raise ValueError(f"unverified run {run}")
+    specs = {it["item_id"]: it for it in manifest["items"]}
+    if len(specs) != len(manifest["items"]):
+        raise ValueError("duplicate manifest ID")
+    records = {}
+    digests = {}
+    with (run / "completed.jsonl").open() as wal:
+        for row in wal:
+            entry = json.loads(row)
+            iid = entry["item_id"]
+            spec = specs[iid]
+            result = entry["result"]
+            validate_result(spec, result)
+            traces = (result.get("metadata") or {}).get("robosched_trajectory_v1", {})
+            for rec in result["records"]:
+                key = (iid, str(rec["record_id"]))
+                if key in records:
+                    raise ValueError(f"duplicate result {key}")
+                records[key] = (bool(rec["success"]), int(rec["steps"]))
+                if key[1] in traces:
+                    sample = traces[key[1]]
+                    for name in ("inputs", "actions", "states"):
+                        value = sample.get(name, "")
+                        if (
+                            len(value) != 64
+                            or len(bytes.fromhex(value)) != 32
+                            or value == hashlib.sha256().hexdigest()
+                        ):
+                            raise ValueError(f"Invalid {name} digest for {key}")
+                    digests[key] = sample
+    if len(records) != summary["total_episodes"] or not records:
+        raise ValueError("incomplete record file")
+    return manifest, specs, records, digests
+
+
+def audit_pairs(reference: Path, candidate: Path) -> dict[str, Any]:
+    a, specs, left, ref_traces = _read(reference)
+    b, other, right, new_traces = _read(candidate)
+    if len(left) != a["total_records"]:
+        raise ValueError("reference must be a full evaluation")
+    for key in ("benchmark", "suite", "checkpoint_paths"):
+        if a.get(key) != b.get(key):
+            raise ValueError(f"different {key}")
+    if specs.keys() != other.keys() or right.keys() - left.keys():
+        raise ValueError("unmatched canonical keys")
+    for iid, item in specs.items():
+        for key in (
+            "payload",
+            "env_seed",
+            "policy_seed",
+            "group_id",
+            "suite_id",
+            "checkpoint_id",
+            "expected_results",
+            "max_steps",
+        ):
+            if item.get(key) != other[iid].get(key):
+                raise ValueError(f"{iid} mismatch on {key}")
+    groups = defaultdict(list)
+    observations = []
+    for key, (ok, steps) in right.items():
+        prior, old_steps = left[key]
+        row = (prior, ok, old_steps == steps)
+        observations.append(row)
+        spec = specs[key[0]]
+        groups[(spec["checkpoint_id"], spec["group_id"])].append(row)
+
+    def stats(rows):
+        return dict(
+            n=len(rows),
+            reference_successes=sum(p for p, _, _ in rows),
+            candidate_successes=sum(q for _, q, _ in rows),
+            lost=sum(p and not q for p, q, _ in rows),
+            gained=sum(q and not p for p, q, _ in rows),
+            length_changes=sum(not eq for _, _, eq in rows),
+        )
+
+    overlap = ref_traces.keys() & new_traces.keys()
+    diffs = {
+        name: sorted(
+            [
+                list(key)
+                for key in overlap
+                if ref_traces[key][name] != new_traces[key][name]
+            ]
+        )
+        for name in ("inputs", "actions", "states")
+    }
+    # Fail closed even when both runs lack audit metadata.
+    identical = (
+        len(overlap) == len(left) == len(right)
+        and left == right
+        and not any(diffs.values())
+        and bool(a.get("protocol_id"))
+        and a["protocol_id"] == b.get("protocol_id")
+    )
+    return dict(
+        trajectory_verified=identical,
+        trajectory_pairs=len(overlap),
+        trajectory_differences=diffs,
+        scope="all" if len(right) == len(left) else "overlap_only",
+        reference_records=len(left),
+        unobserved=len(left) - len(right),
+        protocol_ids_match=a.get("protocol_id") == b.get("protocol_id"),
+        paired=stats(observations),
+        groups=[
+            dict(checkpoint=ck, group=g, **stats(rows))
+            for (ck, g), rows in sorted(groups.items())
+        ],
+    )

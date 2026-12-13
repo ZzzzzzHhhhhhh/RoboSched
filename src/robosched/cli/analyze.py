@@ -43,7 +43,8 @@ def print_analysis(run_dirs: list[Path], baseline_dir: Path | None = None) -> No
     base_dir = baseline_dir or run_dirs[0]
     base_summary = load_run_summary(base_dir)
     base_makespan = max(1e-6, float(base_summary["makespan_s"]))
-    base_records = load_run_records(base_dir)
+    if any(load_run_summary(d).get("pruned_items") for d in [base_dir,*run_dirs]):
+        print("Partial evaluations included. SR covers observed items and timings may reflect different budgets.")
 
     header = (
         f"{'Run':<30} {'Policy':<22} {'Mode':<8} {'Makespan':>8} {'WallTot':>8} {'Spdup':>6} "
@@ -94,3 +95,145 @@ def print_analysis(run_dirs: list[Path], baseline_dir: Path | None = None) -> No
             f"{tinfo['mean_steps']:10.1f} {tinfo['min_steps']:5d} {tinfo['max_steps']:5d} "
             f"{tinfo['mean_elapsed_s']:8.2f}s {tinfo['max_elapsed_s']:8.2f}s"
         )
+
+
+def format_profile(run_dir: Path) -> str:
+    """Summarize host timers even if a worker exited without publishing a summary."""
+    path = Path(run_dir) / "profile.json"
+    if not path.is_file():
+        return f"[{path.parent.name}] No profile.json. Run with --profile to collect timings."
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if report.get("schema") != 1:
+        raise ValueError(f"Unsupported profile schema in {path}")
+    lines = [
+        f"[{path.parent.name}] launcher={report['launcher_s']:.4f}s "
+        f"coordinator_ready={report['coordinator_ready_s']:.4f}s",
+        "Timers include nested and concurrent calls. Do not sum stage totals.",
+    ]
+    lines.extend(simulator_profile(run_dir))
+    lines.extend(affinity_profile(run_dir))
+    roles = [("coordinator", report["coordinator"])]
+    roles.extend((f"node {nid}", data) for nid, data in sorted(report["nodes"].items()))
+    for role, scope in roles:
+        if scope is None:
+            lines.append(f"  {role}  missing process report")
+            continue
+        rss = scope.get("peak_rss_bytes")
+        peak = f"{rss / 2**20:.1f} MiB" if rss is not None else "unknown"
+        lines.append(
+            f"  {role}  wall={scope['wall_s']:.4f}s  CPU={scope['cpu_s']:.4f}s  peak RSS={peak}"
+        )
+        counts = scope["counters"]
+        if counts:
+            counters = "  ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+            if counts.get("slot_capacity"):
+                counters += f"  utilization={counts['slot_steps'] / counts['slot_capacity']:.1%}"
+            lines.append(f"    {counters}")
+        lines.append(
+            f"    {'Stage':<27} {'Calls':>9} {'Total s':>10} {'p50 ms':>11} "
+            f"{'p95 ms':>11} {'Max ms':>11}"
+        )
+        for name, row in sorted(scope["stages"].items(), key=lambda kv: -kv[1]["total_s"]):
+            lines.append(
+                f"    {name:<27} {row['calls']:9d} {row['total_s']:10.5f} "
+                f"{row['p50_ms']:11.4f} {row['p95_ms']:11.4f} {row['max_ms']:11.4f}"
+            )
+    return "\n".join(lines)
+
+
+def simulator_profile(run_dir: Path) -> list[str]:
+    """Aggregate successful item timings on demand, after evaluation has finished."""
+    wal = Path(run_dir) / "completed.jsonl"
+    if not wal.is_file():
+        return []
+    items = episodes = builds = hits = misses = 0
+    totals = dict.fromkeys(("build_s", "reset_s", "set_init_state_s", "step_s"), 0.0)
+    wait = 0.0
+    with wal.open(encoding="utf-8") as file:
+        for line in file:
+            if not line.strip():
+                continue
+            try:
+                result = json.loads(line)["result"]
+            except json.JSONDecodeError:
+                if not line.endswith("\n"):  # interrupted last append
+                    break
+                raise
+            meta = result.get("metadata") or {}
+            sample = meta.get("robosched_sim")
+            if not sample:
+                continue
+            items += 1
+            episodes += len(result.get("records", []))
+            builds += int(sample.get("build_s", 0) > 0)
+            hits += sample.get("mjcf_hits", 0)
+            misses += sample.get("mjcf_misses", 0)
+            wait += meta.get("inference_wait_s", 0.0)
+            for key in totals:
+                totals[key] += sample.get(key, 0.0)
+    if not items:
+        return []
+    lines = [
+        (f"  LIBERO profiled items={items} episodes={episodes} builds={builds} "
+        f"items_without_build={items - builds}"),
+        "    Worker seconds  " + "  ".join(f"{key}={s:.3f}" for key, s in totals.items())
+        + f"  policy_wait_s={wait:.3f}",
+    ]
+    if hits + misses:
+        lines.append(f"    MJCF template hits={hits} compiles={misses}")
+    return lines
+
+
+def affinity_profile(run_dir: Path) -> list[str]:
+    """Diagnose the adaptive rule without mixing predictions with worker times."""
+    from collections import Counter
+
+    path = Path(run_dir) / "timeline.jsonl"
+    if not path.is_file():
+        return []
+    counts = Counter()
+    live = active = samples = 0
+    error_sum = bias = 0.0
+    summary_path = Path(run_dir) / "summary.json"
+    summary = load_run_summary(run_dir) if summary_path.is_file() else {}
+    # A projection covers one checkpoint on one node. A cluster-wide result
+    # cannot be used to score a single node's projected local drain time.
+    finish = summary.get("makespan_s")
+    if (len(summary.get("per_node", {})) != 1 or len(summary.get("checkpoints", [])) != 1
+            or summary.get("resumed_items") or summary.get("fault_recoveries")):
+        finish = None
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                if not line.endswith("\n"):
+                    break
+                raise
+            if row.get("type") != "affinity_decision":
+                continue
+            counts[row["choice"]] += 1
+            if row["choice"] == "wait":
+                continue
+            live += row["live"]
+            active += row["active"]
+            if finish is not None and row["active"]:
+                error = row["predicted_s"] - (float(finish) - row["t_s"])
+                samples += 1
+                error_sum += abs(error)
+                bias += error
+    if not counts:
+        return []
+    lines = [
+        (f"  Adaptive affinity  hits={counts['hit']}  cold={counts['cold']}  "
+        f"splits={counts['split']}  wait_events={counts['wait']}"),
+        f"    Live progress samples at dispatch={live}/{active}",
+    ]
+    if samples:
+        lines.append(
+            f"    Remaining wall time  forecasts={samples}  "
+            f"MAE={error_sum / samples:.3f}s  signed error={bias / samples:+.3f}s"
+        )
+    return lines

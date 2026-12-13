@@ -276,11 +276,12 @@ def generate_html_report(
   <div class="sub">Generated from {len(run_dirs)} run(s); speedup normalized to baseline <code>{html.escape(Path(base_dir).name)}</code>.</div>
   <div class="card">
     <h2>Summary Comparison</h2>
+    <p>Success rates cover completed episodes. Compare speeds at equal budgets and check skipped counts.</p>
     <table>
       <thead>
         <tr>
           <th>Run</th><th>Policy</th><th>Makespan</th><th>Speedup</th><th>Tail Idle</th>
-          <th>Imbalance</th><th>Steps/s</th><th>Success Rate</th><th>Switches</th><th>Pruned</th><th>Integrity</th>
+          <th>Imbalance</th><th>Steps/s</th><th>Success Rate</th><th>Switches</th><th>Skipped</th><th>Integrity</th>
         </tr>
       </thead>
       <tbody>
@@ -328,12 +329,12 @@ def format_latex_table(
         idle = float(s.get("tail_idle_ratio", 0.0)) * 100.0
         imb = float(s.get("load_imbalance_factor", 1.0))
         rate = float(s.get("aggregate_steps_per_s", 0.0))
-        sr = float(s.get("success_rate", 0.0)) * 100.0
+        sr = "--" if s.get("pruned_items") else f"{float(s.get('success_rate', 0.0))*100:.1f}"
         is_best = abs(mk - best_mk) <= 1e-6
         mk_s = rf"\textbf{{{mk:.1f}}}" if is_best else f"{mk:.1f}"
         sp_s = rf"\textbf{{{sp:.2f}$\times$}}" if is_best else f"{sp:.2f}$\\times$"
         lines.append(
-            f"{name} & {mk_s} & {sp_s} & {idle:.1f} & {imb:.2f}$\\times$ & {rate:.1f} & {sr:.1f} \\\\"
+            f"{name} & {mk_s} & {sp_s} & {idle:.1f} & {imb:.2f}$\\times$ & {rate:.1f} & {sr} \\\\"
         )
     lines.extend(
         [

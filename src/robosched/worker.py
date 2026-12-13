@@ -50,12 +50,13 @@ class EpisodeContext:
     checkpoint: str | None = None
     suite_id: str = "default"
     policy_seed: int = 0
-    deterministic: bool = True
+    deterministic: bool = False
     max_steps: int | None = None
     payload: dict[str, Any] = field(default_factory=dict)
     gpu_device: str = "0"
     worker_id: int = 0
     scratch_dir: Path | None = None
+    env_seed: int | None = None
     _emit_fn: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
     _cancel_file: Path | None = field(default=None, repr=False)
 
@@ -172,7 +173,8 @@ def run_worker_loop(
                     checkpoint=msg.get("checkpoint"),
                     suite_id=str(msg.get("suite_id", "default")),
                     policy_seed=int(msg.get("policy_seed", 0)),
-                    deterministic=bool(msg.get("deterministic", True)),
+                    env_seed=msg.get("env_seed"),
+                    deterministic=bool(msg.get("deterministic", False)),
                     max_steps=int(msg["max_steps"]) if msg.get("max_steps") is not None else None,
                     payload=dict(msg.get("payload") or {}),
                     gpu_device=gpu_device,

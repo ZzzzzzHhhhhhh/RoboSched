@@ -37,12 +37,15 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         sock = Path(tmp) / "vla_policy.sock"
         # Step 2: Two lines to serve any policy with zero-copy SHM frame passing!
+        # Optional `bucket_key_fn` enables Length-Exact SIPB (zero sequence padding across prompts).
         server = serve_policy(
             mock_vla_act_batch,
             socket_path=sock,
             max_batch_size=8,
             max_wait_ms=4.0,
             reload_fn=reload_weights,
+            bucket_key_fn=lambda obs: len(str(obs.get("instruction", "")).split()),
+            initial_checkpoint=ckpt_state["path"],
         )
         try:
             # Launch 8 concurrent simulator workers sending 192KB RGB frames via POSIX SHM.

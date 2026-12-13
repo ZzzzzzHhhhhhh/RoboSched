@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "robosched"
-version = "1.1.0"
-description = "Bimodal-survival, batch-aware distributed evaluation scheduler and continuous sweep runtime for embodied AI."
+version = "1.2.0"
+description = "Schedule-invariant micro-batching, continuous multi-checkpoint screening, and distributed evaluation runtime for embodied AI across MuJoCo, SAPIEN, Isaac Lab, ManiSkill, and custom simulators."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
-keywords = ["embodied-ai", "robotics", "vla", "evaluation", "distributed", "scheduler", "libero", "spatialrt", "openpi"]
+keywords = ["embodied-ai", "robotics", "vla", "evaluation", "distributed", "scheduler", "mujoco", "sapien", "robotwin", "libero", "robocasa", "openpi"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",

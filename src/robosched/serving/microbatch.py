@@ -578,6 +578,8 @@ def serve_policy(
     reload_fn: Callable[[str], None] | None = None,
     canonical_batch: bool = False,
     adaptive_wait: bool = False,
+    bucket_key_fn: Callable[[dict[str, Any]], Any] | None = None,
+    initial_checkpoint: str | None = None,
     blocking: bool = False,
 ) -> MicroBatchPolicyServer:
     """Two-line helper to expose any batched VLA policy over local zero-copy SHM IPC."""
@@ -589,6 +591,8 @@ def serve_policy(
         reload_fn=reload_fn,
         canonical_batch=canonical_batch,
         adaptive_wait=adaptive_wait,
+        bucket_key_fn=bucket_key_fn,
+        initial_checkpoint=initial_checkpoint,
     )
     server.start()
     if blocking:

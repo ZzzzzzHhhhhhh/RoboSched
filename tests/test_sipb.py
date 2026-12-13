@@ -318,6 +318,101 @@ class TestSIPB(unittest.TestCase):
             self.assertIn("robosched_trajectory_v1", res["metadata"])
             self.assertIn("t0-ep0-r0", res["metadata"]["robosched_trajectory_v1"])
 
+    def test_serve_policy_forwards_bucket_key_and_initial_checkpoint(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from robosched.serving import MicroBatchPolicyClient, serve_policy
+
+        reloads: list[str] = []
+
+        def act_batch(batch):
+            return [[len(batch), len(obs.get("instruction", ""))] for obs in batch]
+
+        def reload_fn(ck: str) -> None:
+            reloads.append(ck)
+
+        with TemporaryDirectory() as td:
+            sock = Path(td) / "srv.sock"
+            srv = serve_policy(
+                act_batch,
+                socket_path=sock,
+                max_batch_size=4,
+                max_wait_ms=10.0,
+                reload_fn=reload_fn,
+                bucket_key_fn=lambda obs: len(str(obs.get("instruction", ""))),
+                initial_checkpoint="ckpt_v0",
+            )
+            try:
+                with MicroBatchPolicyClient(sock) as cli:
+                    r0 = cli.reload_checkpoint("ckpt_v0")
+                    self.assertTrue(r0.get("ok"))
+                    self.assertEqual(reloads, [], "Idempotent initial_checkpoint should not trigger reload_fn")
+                    r1 = cli.reload_checkpoint("ckpt_v1")
+                    self.assertTrue(r1.get("ok"))
+                    self.assertEqual(reloads, ["ckpt_v1"])
+                    out = cli.act({"instruction": "pick"}, expected_checkpoint="ckpt_v1")
+                    self.assertEqual(out["action"], [1, 4])
+            finally:
+                srv.stop()
+
+    def test_trajectory_digest_end_to_end_audit_pairs(self):
+        import sys
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from robosched.cli.main import main as cli_main
+        from robosched.cli.pairs import audit_pairs
+        from robosched.worker import TrajectoryDigest
+
+        # Empty digest must fail closed.
+        empty = TrajectoryDigest("x-r0")
+        with self.assertRaises(ValueError):
+            empty.digests()
+
+        worker_code = (
+            "from robosched import run_worker_loop\n"
+            "def ev(ctx):\n"
+            "    d = ctx.trajectory_digest()\n"
+            "    for s in range(3):\n"
+            "        d.record_input({'task': ctx.task, 'ep': ctx.episode, 's': s}, b'\\x01\\x02')\n"
+            "        d.record_action([0.1 * s, float(ctx.policy_seed % 7)])\n"
+            "        d.record_state(s + 1, s == 2)\n"
+            "    return {'success': (ctx.episode % 2 == 0), 'steps': 3, 'metadata': d.to_metadata()}\n"
+            "run_worker_loop(ev)\n"
+        )
+        with TemporaryDirectory() as td:
+            wp = Path(td) / "generic_sim_worker.py"
+            wp.write_text(worker_code, encoding="utf-8")
+            cmd = f"{sys.executable} {wp}"
+            out_a = Path(td) / "run_fifo"
+            out_b = Path(td) / "run_car"
+            for policy, out_dir in (("central_fifo", out_a), ("cost_aware_rebalance", out_b)):
+                cli_main(
+                    [
+                        "run",
+                        "--backend", "persistent-cmd",
+                        "--benchmark", "custom_sim",
+                        "--suite", "multi_task_demo",
+                        "--tasks", "task_a,task_b",
+                        "--episodes", "2",
+                        "--cmd", cmd,
+                        "--node", "node0:0:2:1",
+                        "--policy", policy,
+                        "--budget-mode", "exact",
+                        "--start-mode", "barrier",
+                        "--speculative-mode", "off",
+                        "--protocol-id", "generic_sim_v1",
+                        "--output-dir", str(out_dir),
+                    ]
+                )
+            report = audit_pairs(out_a, out_b)
+            self.assertTrue(report["trajectory_verified"], report)
+            self.assertEqual(report["trajectory_pairs"], 4)
+            self.assertEqual(report["paired"]["lost"], 0)
+            self.assertEqual(report["paired"]["gained"], 0)
+            self.assertEqual(report["paired"]["length_changes"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

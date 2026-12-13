@@ -26,8 +26,10 @@ Example (5 lines):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import struct
 import sys
 import time
 from dataclasses import dataclass, field
@@ -37,6 +39,101 @@ from typing import Any, Callable, TextIO
 
 def _safe_cancel_filename(item_id: str) -> str:
     return "".join(c if (c.isalnum() or c in "-_.") else "_" for c in item_id) + ".cancel"
+
+
+def _hash_value(hasher: "hashlib._Hash", value: Any) -> None:
+    """Deterministically feed any observation, action, or state payload into a SHA-256 stream."""
+    if value is None:
+        hasher.update(b"N")
+    elif isinstance(value, bool):
+        hasher.update(b"B1" if value else b"B0")
+    elif isinstance(value, int):
+        hasher.update(b"I" + str(value).encode("ascii") + b";")
+    elif isinstance(value, float):
+        hasher.update(b"F" + struct.pack("<d", value))
+    elif isinstance(value, str):
+        raw = value.encode("utf-8")
+        hasher.update(b"S" + struct.pack("<Q", len(raw)) + raw)
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        raw_view = memoryview(value).cast("B")
+        hasher.update(b"Y" + struct.pack("<Q", len(raw_view)))
+        hasher.update(raw_view)
+    elif hasattr(value, "tobytes") and hasattr(value, "shape") and hasattr(value, "dtype"):
+        shape_tag = ",".join(str(int(d)) for d in value.shape).encode("ascii")
+        dtype_tag = str(value.dtype).encode("ascii")
+        raw = value.tobytes()
+        hasher.update(b"A" + dtype_tag + b":" + shape_tag + b":" + struct.pack("<Q", len(raw)))
+        hasher.update(raw)
+    elif isinstance(value, dict):
+        hasher.update(b"D" + struct.pack("<Q", len(value)))
+        for k in sorted(value.keys(), key=str):
+            _hash_value(hasher, str(k))
+            _hash_value(hasher, value[k])
+    elif isinstance(value, (list, tuple)):
+        hasher.update(b"L" + struct.pack("<Q", len(value)))
+        for item in value:
+            _hash_value(hasher, item)
+    else:
+        raw = repr(value).encode("utf-8")
+        hasher.update(b"R" + struct.pack("<Q", len(raw)) + raw)
+
+
+class TrajectoryDigest:
+    """Benchmark-agnostic SHA-256 trajectory digest compatible with `robosched audit-pairs`.
+
+    Records cryptographic digests for policy inputs, executed actions, and simulator
+    states across any simulator (MuJoCo, SAPIEN, RoboCasa, CALVIN, ManiSkill, Isaac Lab)
+    using only Python standard-library primitives.
+    """
+
+    def __init__(self, record_id: str) -> None:
+        self.record_id = str(record_id)
+        self._inputs = hashlib.sha256()
+        self._actions = hashlib.sha256()
+        self._states = hashlib.sha256()
+        self._counts = {"inputs": 0, "actions": 0, "states": 0}
+
+    def record_input(self, *values: Any) -> None:
+        """Hash one policy query input (images, proprioception, instruction, etc.)."""
+        self._counts["inputs"] += 1
+        self._inputs.update(struct.pack("<Q", self._counts["inputs"]))
+        for v in values:
+            _hash_value(self._inputs, v)
+
+    def record_action(self, *values: Any) -> None:
+        """Hash one executed action or action chunk."""
+        self._counts["actions"] += 1
+        self._actions.update(struct.pack("<Q", self._counts["actions"]))
+        for v in values:
+            _hash_value(self._actions, v)
+
+    def record_state(self, *values: Any) -> None:
+        """Hash one simulator state transition (state vector, reward, done flag, etc.)."""
+        self._counts["states"] += 1
+        self._states.update(struct.pack("<Q", self._counts["states"]))
+        for v in values:
+            _hash_value(self._states, v)
+
+    def digests(self) -> dict[str, str]:
+        """Return `{inputs, actions, states}` hex digests (raises if any stream is empty)."""
+        missing = [k for k, n in self._counts.items() if n == 0]
+        if missing:
+            raise ValueError(
+                f"TrajectoryDigest for {self.record_id!r} has empty streams: {missing}"
+            )
+        return {
+            "inputs": self._inputs.hexdigest(),
+            "actions": self._actions.hexdigest(),
+            "states": self._states.hexdigest(),
+        }
+
+    def to_metadata(self, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Return the `metadata` dict expected by `robosched audit-pairs --require-trajectory`."""
+        meta = dict(extra or {})
+        existing = dict(meta.get("robosched_trajectory_v1") or {})
+        existing[self.record_id] = self.digests()
+        meta["robosched_trajectory_v1"] = existing
+        return meta
 
 
 @dataclass
@@ -84,6 +181,10 @@ class EpisodeContext:
     def is_cancelled(self) -> bool:
         """Return True if Coordinator cancelled this redundant speculative copy."""
         return self._cancel_file is not None and self._cancel_file.exists()
+
+    def trajectory_digest(self, record_id: str | None = None) -> TrajectoryDigest:
+        """Create a TrajectoryDigest bound to this item's canonical record ID."""
+        return TrajectoryDigest(record_id or f"{self.item_id}-r0")
 
 
 def run_worker_loop(

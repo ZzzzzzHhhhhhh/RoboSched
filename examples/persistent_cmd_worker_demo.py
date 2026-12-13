@@ -50,6 +50,7 @@ def eval_episode(ctx: EpisodeContext) -> dict:
 
     chunks = 4
     steps_done = 0
+    digest = ctx.trajectory_digest()
     for c in range(1, chunks + 1):
         if ctx.is_cancelled():
             return {
@@ -59,8 +60,11 @@ def eval_episode(ctx: EpisodeContext) -> dict:
                 "cancelled": True,
             }
         cur_step = min(target_steps, int(target_steps * c / chunks))
+        digest.record_input(ctx.group_id, ck, cur_step)
+        digest.record_action(c, cur_step, ck)
         time.sleep((target_steps / chunks) * step_s * slow_factor)
         steps_done = cur_step
+        digest.record_state(cur_step, success if cur_step == target_steps else False)
         if cur_step < target_steps:
             ctx.report_progress(cur_step, max_steps=max_steps)
 
@@ -70,6 +74,7 @@ def eval_episode(ctx: EpisodeContext) -> dict:
         "max_steps": max_steps,
         "progress": 1.0 if success else round(rng.uniform(0.2, 0.65), 3),
         "metrics": {"gpu": gpu_id, "checkpoint": ck},
+        "metadata": digest.to_metadata(),
     }
 
 

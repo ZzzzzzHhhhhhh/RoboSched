@@ -410,6 +410,7 @@ class MicroBatchPolicyServer:
         input_stages: InputStages | None = None,
         batch_order: str = "fifo",
         episode_count: int = 0,
+        order_workers: int = 0,
     ) -> None:
         self.act_batch_fn = act_batch_fn
         self.socket_path = Path(socket_path)
@@ -443,9 +444,10 @@ class MicroBatchPolicyServer:
         self._prediction_batches = 0
 
         if (batch_order != "fifo" and (not initial_checkpoint or sim_slots or bucket_key_fn is not None)
-                or batch_order == "fifo" and episode_count):
+                or batch_order == "fifo" and episode_count or batch_order != "slots" and order_workers):
             raise ValueError("Remaining-work ordering requires one class and a fixed policy")
-        self._priority = RemainingQueue(batch_order, episode_count) if batch_order != "fifo" else None
+        self._priority = (RemainingQueue(batch_order, episode_count, order_workers)
+                          if batch_order != "fifo" else None)
         self._req_queue: queue.Queue[_PendingRequest | None] = self._priority or queue.Queue()
         if input_stages and (not initial_checkpoint or bucket_key_fn or canonical_batch or sim_slots):
             raise ValueError("Input overlap requires one checkpoint, one class and adapter-owned padding")

@@ -548,6 +548,7 @@ def read_run(path):
             expected = {row["item_id"]: (row["group_id"], math.ceil(horizon(row) / proto["horizon"]),
                                           queries[row["item_id"]]) for row in rows}
             require(len(lanes) == 1 and srv["request_order"]["order"] == order
+                    and srv["request_order"].get("workers", 0) == (args["workers"] if order == "slots" else 0)
                     and audit_order(srv["request_order"], expected)["decisions"] == valid,
                     "Inconsistent service priority trace")
         check_simulation_window(args, srv, metrics)

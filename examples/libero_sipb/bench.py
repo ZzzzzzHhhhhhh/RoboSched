@@ -250,8 +250,8 @@ def main(argv=None, *, session=None):
     parser.add_argument("--adaptive-wait", action="store_true")
     parser.add_argument("--input-stage", choices=("serial", "ahead"), default="serial",
                         help="Prepare only the next full batch while executing a frozen policy")
-    parser.add_argument("--batch-order", choices=("fifo", "remaining", "drain"), default="fifo",
-                        help="Rank queued requests by predicted remaining calls throughout or after all episodes start")
+    parser.add_argument("--batch-order", choices=("fifo", "remaining", "drain", "caps", "slots"), default="fifo",
+                        help="Choose FIFO, median lengths, or caps with optional queued work after reset")
     parser.add_argument("--cycle-wait-ms", type=float, default=0.0,
                         help="Additional collection policy with a cap from window open (0 disables)")
     parser.add_argument("--period-wait-ms", type=float, default=0.0,
@@ -633,6 +633,8 @@ def main(argv=None, *, session=None):
 
                     count = len(parse_task_list(args.tasks)) * args.episodes * max(1, len(suites))
                     command.extend(["--batch-order", args.batch_order, "--episode-count", str(count)])
+                    if args.batch_order == "slots":
+                        command.extend(["--order-workers", str(args.workers)])
                 if args.service_wait:
                     command.append("--service-wait")
                 if args.cycle_wait_ms:

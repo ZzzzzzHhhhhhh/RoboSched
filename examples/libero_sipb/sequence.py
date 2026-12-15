@@ -61,7 +61,8 @@ def validate(rows):
         if "controller" in row:
             require(row["controller"] in ("stock", "fused"), "Unknown controller mode")
         if "batch_order" in row:
-            require(row["batch_order"] in ("fifo", "remaining", "drain"), "Unknown request order")
+            require(row["batch_order"] in ("fifo", "remaining", "drain", "caps", "slots"),
+                    "Unknown request order")
         if "sim_slots" in row:
             require(type(row["sim_slots"]) is int and row["sim_slots"] >= 0, "Invalid slot count")
         if "sim_order" in row:

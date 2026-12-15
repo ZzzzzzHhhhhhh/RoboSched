@@ -56,7 +56,8 @@ def main():
     ap.add_argument("--wait-ms", type=float, default=15)
     ap.add_argument("--adaptive-wait", action="store_true")
     ap.add_argument("--input-stage", choices=("serial", "ahead"), default="serial")
-    ap.add_argument("--batch-order", choices=("fifo", "remaining", "drain"), default="fifo")
+    ap.add_argument("--batch-order", choices=("fifo", "remaining", "drain", "caps", "slots"), default="fifo")
+    ap.add_argument("--order-workers", type=int, default=0)
     ap.add_argument("--episode-count", type=int, default=0)
     ap.add_argument("--service-wait", action="store_true")
     ap.add_argument("--cycle-wait-ms", type=float, default=0.0)
@@ -134,7 +135,7 @@ def main():
     server = MicroBatchPolicyServer(
         infer,
         input_stages=stages if args.input_stage == "ahead" else None,
-        batch_order=args.batch_order, episode_count=args.episode_count,
+        batch_order=args.batch_order, episode_count=args.episode_count, order_workers=args.order_workers,
         socket_path=args.sock,
         max_batch_size=args.canonical_b,
         max_wait_ms=args.wait_ms,

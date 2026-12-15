@@ -454,6 +454,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
 
     h_in = hashlib.sha256()
     h_act = hashlib.sha256()
+    exchange = {"inputs": hashlib.sha256(), "chunks": hashlib.sha256()}
     state_audit = sim_fast.StateAudit(slot.env)
 
     t_settle0 = time.perf_counter()
@@ -536,6 +537,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
                 frames={"agentview": av, "wrist": wr},
                 expected_checkpoint=ctx.checkpoint,
                 sim_turn=(ctx.group_id, queries + 1, turn_limit) if use_slots else None,
+                audit_exchange=True,
             )
             previous_reply = time.perf_counter()
             waits.append(previous_reply - tp0)
@@ -547,6 +549,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             service_times.append(float(resp["service_s"]))
             t_policy_s += waits[-1]
             queries += 1
+            for name, stream in exchange.items():
+                stream.update(bytes.fromhex(resp["exchange"][name]))
             chunk = np.asarray(resp["action"], dtype=np.float32)
             if (chunk.ndim != 2 or chunk.shape[0] < replan_steps or chunk.shape[1] != 7
                     or not np.isfinite(chunk[:replan_steps]).all()):
@@ -556,7 +560,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
         act = action_queue.pop(0)
         h_act.update(np.ascontiguousarray(act, dtype=np.float32).tobytes())
         if slot.gate is not None:
-            slot.gate.enabled = len(action_queue) == 0
+            # No policy observes a frame taken exactly at the episode horizon.
+            slot.gate.enabled = not action_queue and step_i + 1 < max_steps
 
         ts0 = time.perf_counter()
         obs, rew, done, _ = slot.step(act.tolist())
@@ -627,6 +632,10 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             "robosched_integration_v1": {
                 "samples": state_audit.count,
                 "public_state_sha256": state_audit.public.hexdigest(),
+            },
+            "robosched_exchange_v1": {
+                "requests": queries,
+                **{name: stream.hexdigest() for name, stream in exchange.items()},
             },
             "robosched_trajectory_v1": {
                 record_id: {

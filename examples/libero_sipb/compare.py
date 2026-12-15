@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 
 from robosched.backends.command import parse_task_list
-from robosched.cli.pairs import audit_pairs, audit_partitions
+from robosched.cli.pairs import audit_pairs, audit_partitions, validate_exchange
 
 
 def require(cond, reason):
@@ -249,6 +249,12 @@ def read_run(path):
                 and all(row["metadata"]["robosched_integration_v1"]["samples"]
                         == 1 + proto["settle"] + row["records"][0]["steps"] for row in rows),
                 "Incomplete integration state stream")
+    if ("exchange_audit" in proto
+            or any("robosched_exchange_v1" in row["metadata"] for row in rows)):
+        require(proto.get("exchange_audit") == "bidirectional-sha256-v1", "Invalid exchange protocol")
+        for row in rows:
+            validate_exchange(row["metadata"].get("robosched_exchange_v1"),
+                              row["records"][0], row["item_id"])
     def horizon(row):
         limits = proto["max_steps"]
         return limits[specs[row["item_id"]]["suite_id"]] if proto["suite"] == "libero_all" else limits

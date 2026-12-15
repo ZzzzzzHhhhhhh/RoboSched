@@ -19,6 +19,7 @@ Key design properties for visual embodied-AI evaluation:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -60,6 +61,23 @@ def _recv_msg(sock: socket.socket) -> dict[str, Any]:
     (length,) = _HDR.unpack(hdr)
     raw = _recv_exact(sock, length)
     return json.loads(raw.decode("utf-8"))
+
+
+def _json_digest(value: Any) -> bytes:
+    raw = json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).digest()
+
+
+def _request_digest(obs: dict, frames: dict) -> str:
+    """Hash the logical request, independent of socket IDs, SHM slots and batch order."""
+    stream = hashlib.sha256(_json_digest(obs))
+    for key, frame in sorted(frames.items()):
+        view = memoryview(frame).cast("B")
+        shape = list(getattr(frame, "shape", [len(view)]))
+        dtype = str(getattr(frame, "dtype", "uint8"))
+        stream.update(_json_digest([key, shape, dtype, len(view)]))
+        stream.update(view)
+    return stream.hexdigest()
 
 
 def _maybe_numpy_view(mem_view: memoryview, shape: list[int], dtype: str) -> Any:
@@ -512,6 +530,16 @@ class MicroBatchPolicyServer:
                             _send_msg(conn, {"ok": False, "error": str(exc)})
                             break
                     obs = self._materialize_obs(req)
+                    proof = None
+                    if req.get("audit_exchange"):
+                        try:
+                            # Hash before the adapter has a chance to edit the observation.
+                            proof = _request_digest(
+                                {k: v for k, v in obs.items() if k != "frames"}, obs.get("frames", {})
+                            )
+                        except (TypeError, ValueError) as exc:
+                            _send_msg(conn, {"ok": False, "error": str(exc)})
+                            break
                     pending = _PendingRequest(
                         obs=obs, client=client, expected_checkpoint=req.get("expected_checkpoint")
                     )
@@ -522,7 +550,15 @@ class MicroBatchPolicyServer:
                         if self._turns is not None:
                             break
                     else:
-                        _send_msg(conn, pending.response or {"ok": True, "action": None})
+                        response = pending.response or {"ok": True, "action": None}
+                        if proof is not None:
+                            try:
+                                chunk = _json_digest(response["action"]).hex()
+                            except (TypeError, ValueError) as exc:
+                                _send_msg(conn, {"ok": False, "error": str(exc)})
+                                break
+                            response["exchange"] = {"inputs": proof, "chunks": chunk}
+                        _send_msg(conn, response)
                 elif op == "episode_end":
                     if self._turns is not None:
                         try:
@@ -704,8 +740,13 @@ class MicroBatchPolicyClient:
         frames: dict[str, Any] | None = None,
         expected_checkpoint: str | Path | None = None,
         sim_turn: tuple[str, int, int] | None = None,
+        audit_exchange: bool = False,
     ) -> dict[str, Any]:
-        """Submit one observation with optional shared-memory image frames."""
+        """Submit one observation. Optional round-trip checks require finite JSON and NumPy frames."""
+        if audit_exchange:
+            if obs and "frames" in obs:
+                raise ValueError("Audited frames must be passed with frames=")
+            request_hash = _request_digest(obs or {}, frames or {})
         shm_meta: dict[str, dict[str, Any]] = {}
         if frames:
             for key, arr in frames.items():
@@ -730,6 +771,8 @@ class MicroBatchPolicyClient:
                     "nbytes": nbytes,
                 }
         packet = {"op": "act", "obs": dict(obs or {}), "shm_frames": shm_meta}
+        if audit_exchange:
+            packet["audit_exchange"] = True
         if sim_turn is not None:
             packet["sim_turn"] = sim_turn
         if expected_checkpoint is not None:
@@ -738,6 +781,10 @@ class MicroBatchPolicyClient:
         resp = _recv_msg(self._sock)
         if not resp.get("ok"):
             raise RuntimeError(f"MicroBatchPolicyServer error: {resp.get('error')}")
+        if audit_exchange and resp.get("exchange") != {
+            "inputs": request_hash, "chunks": _json_digest(resp["action"]).hex()
+        }:
+            raise RuntimeError("Policy request or response changed in transit")
         return resp
 
     def end_episode(self) -> None:

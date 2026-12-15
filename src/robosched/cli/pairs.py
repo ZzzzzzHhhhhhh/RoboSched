@@ -18,6 +18,16 @@ def _check_sha256(name, value, key):
         raise ValueError(f"Invalid {name} digest for {key}")
 
 
+def validate_exchange(proof, record, iid):
+    """One ordered digest of all request and full reply hashes for a single episode."""
+    if (not isinstance(proof, dict) or proof.keys() != {"requests", "inputs", "chunks"}
+            or type(proof["requests"]) is not int or proof["requests"] <= 0
+            or proof["requests"] != record.get("metrics", {}).get("queries")):
+        raise ValueError(f"Invalid exchange coverage for {iid}")
+    for name in ("inputs", "chunks"):
+        _check_sha256(f"exchange {name}", proof[name], iid)
+
+
 def _read(run: Path):
     summary = json.loads((run / "summary.json").read_text())
     manifest = json.loads((run / "manifest.json").read_text())
@@ -46,6 +56,11 @@ def _read(run: Path):
             result = entry["result"]
             validate_result(spec, result)
             metadata = result.get("metadata") or {}
+            proof = metadata.get("robosched_exchange_v1")
+            if "robosched_exchange_v1" in metadata:
+                if len(result["records"]) != 1:
+                    raise ValueError(f"Ambiguous exchange metadata for {iid}")
+                validate_exchange(proof, result["records"][0], iid)
             traces = metadata.get("robosched_trajectory_v1", {})
             state = metadata.get("robosched_integration_v1")
             by_record = metadata.get("robosched_integration_by_record_v1", {})
@@ -73,7 +88,9 @@ def _read(run: Path):
                     sample = traces[key[1]]
                     for name in ("inputs", "actions", "states"):
                         _check_sha256(name, sample.get(name), key)
-                    digests[key] = dict(sample, public_state=by_record.get(key[1]))
+                    digests[key] = dict(sample, public_state=by_record.get(key[1]),
+                                        exchange_inputs=proof and proof["inputs"],
+                                        exchange_chunks=proof and proof["chunks"])
     if len(records) != summary["total_episodes"] or not records:
         raise ValueError("incomplete record file")
     if (sum(ok for ok, _ in records.values()) != summary["successes"]
@@ -158,6 +175,9 @@ def _compare(reference, candidate):
         )
 
     overlap = ref_traces.keys() & new_traces.keys()
+    fields = ["inputs", "actions", "states", "public_state"]
+    if any(t.get("exchange_inputs") for table in (ref_traces, new_traces) for t in table.values()):
+        fields.extend(("exchange_inputs", "exchange_chunks"))
     diffs = {
         name: sorted(
             [
@@ -166,7 +186,7 @@ def _compare(reference, candidate):
                 if ref_traces[key][name] != new_traces[key][name]
             ]
         )
-        for name in ("inputs", "actions", "states", "public_state")
+        for name in fields
     }
     # Fail closed even when both runs lack audit metadata.
     identical = (

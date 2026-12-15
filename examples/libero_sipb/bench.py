@@ -131,6 +131,7 @@ def protocol(args):
         "L": args.length,
         "reset_target": "libero-fresh-instance-hard-reset-v2",
         "state_audit": "mjSTATE_INTEGRATION-v1",
+        "exchange_audit": "bidirectional-sha256-v1",
         "chunk_camera": True,
         "data_revision": args.revision,
         "code": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files},

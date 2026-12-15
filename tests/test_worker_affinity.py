@@ -460,6 +460,26 @@ class TestTrajectoryGate(unittest.TestCase):
             path.write_text(json.dumps(data) + "\n")
             with self.assertRaisesRegex(ValueError, "public state"):
                 audit_pairs(p / "b", p / "b")
+            data = json.loads(origin)
+            data["result"]["records"][0]["metrics"] = {"queries": 1}
+            sample = hashlib.sha256(b"example").hexdigest()
+            exchange = dict(requests=1, inputs=sample, chunks=sample)
+            data["result"]["metadata"]["robosched_exchange_v1"] = exchange
+            path.write_text(json.dumps(data) + "\n")
+            self.assertTrue(audit_pairs(p / "b", p / "b")["trajectory_verified"])
+            mismatch = audit_pairs(p / "a", p / "b")
+            self.assertFalse(mismatch["trajectory_verified"])
+            for name in ("exchange_inputs", "exchange_chunks"):
+                self.assertEqual(mismatch["trajectory_differences"][name], [["0", "0"]])
+            exchange["requests"] = 2
+            path.write_text(json.dumps(data) + "\n")
+            with self.assertRaisesRegex(ValueError, "exchange coverage"):
+                audit_pairs(p / "b", p / "b")
+            exchange["requests"] = 1
+            exchange["chunks"] = hashlib.sha256().hexdigest()
+            path.write_text(json.dumps(data) + "\n")
+            with self.assertRaisesRegex(ValueError, "exchange chunks"):
+                audit_pairs(p / "b", p / "b")
             path.write_text(origin)
             self.assertEqual(
                 audit_pairs(p / "a", p / "c")["trajectory_differences"]["inputs"],

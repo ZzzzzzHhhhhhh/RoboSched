@@ -7,7 +7,7 @@ from collections import defaultdict
 
 from robosched.core.affinity import AffinityQueue
 from robosched.core.estimator import CostEstimator
-from robosched.core.horizon import projected_units
+from robosched.core.horizon import bounded_units, projected_units, warm_capacity
 from robosched.core.types import NodeState, WorkItemSpec
 
 
@@ -23,6 +23,47 @@ def example(names="abc", replicas=1, concurrency=3, **priors):
 
 
 class HorizonTest(unittest.TestCase):
+    def test_future_capacity_is_clocked_from_each_owners_release(self):
+        self.assertEqual(warm_capacity(6, 2, [2, 3, 5, 6, 10]), 3)
+        self.assertEqual(warm_capacity(.3, .1, [.1]), 2)
+        self.assertEqual(warm_capacity(9, 1, []), 0)
+
+    def test_cold_horizons_do_not_override_historical_task_costs(self):
+        q, n, e = example("ab", a=91)
+        self.assertEqual(bounded_units(e, q.key("0"), [], 120), 91)
+        self.assertEqual(bounded_units(e, q.key("0"), [], 40), 40)
+        self.assertLess(bounded_units(e, q.key("1"), [], 200), bounded_units(e, q.key("1"), [], 500))
+        self.assertLessEqual(bounded_units(e, q.key("1"), [700]*4, 500), 500)
+        self.assertFalse(e.all_units)
+
+    def test_capacity_avoids_premature_split_without_idling(self):
+        # One long owner has enough time for its second episode while short
+        # tasks keep the other worker busy. Remove the backlog and it splits.
+        for names, second in [("aa"+"b"*8, "2"), ("aab", "1")]:
+            q, n, e = example(names, concurrency=2, a=150, b=70)
+            q = AffinityQueue(q.items, tail="capacity")
+            q.load(q.items)
+            q.controller.history["n"].switches.append(1.0)
+            q.controller.history["n"].solo.append(0.1)
+            events = []
+            pairs = q.reserve("n", 2, 2, "default", node=n, estimator=e, emit=events.append)
+            self.assertEqual([p[1] for p in pairs], ["0", second])
+            self.assertTrue(all(x["target_s"] > 0 and x["owner_slots"] >= 0 for x in events))
+
+    def test_new_priority_handles_mixed_horizons_and_lease_loss(self):
+        q, n, e = example("ab", concurrency=1)
+        q.items["0"]["max_steps"] = 220
+        q.items["1"]["max_steps"] = 520
+        q = AffinityQueue(q.items, tail="capacity")
+        q.load(q.items)
+        self.assertEqual(q.reserve("n", 1, 1, "default", node=n, estimator=e)[0][1], "1")
+        q.reclaim(["1"])
+        self.assertFalse(q.controller.cold)
+        for iid in ("1", "0"):
+            self.assertEqual(q.reserve("n", 1, 1, "default", node=n, estimator=e)[0][1], iid)
+            q.complete(iid)
+        self.assertFalse(q.pending)
+
     def test_late_long_chains_brought_forward_even_with_multiple_warm_hints(self):
         q, n, e = example("abc", a=60, b=250, c=90)
         q.sim_cache[("n", 0)] = (("suite", "a"), ("suite", "b"))
@@ -91,10 +132,12 @@ class HorizonTest(unittest.TestCase):
 
     def test_fill_and_drain_preserve_coverage_under_scrambled_completions(self):
         rnd = random.Random(81)
-        for width, replicas in itertools.product((1, 4, 12, 65), (1, 2)):
+        for width, replicas, rule in itertools.product((1, 4, 12, 65), (1, 2), ("capacity", "horizon")):
             if replicas > width:
                 continue
             q, n, e = example(("ccabb"*27), concurrency=width, replicas=replicas, a=82, b=203, c=71)
+            q = AffinityQueue(q.items, tail=rule)
+            q.load(q.items)
             h = q.controller.history["n"]
             h.switches.append(2.0)
             completed = set()

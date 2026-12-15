@@ -40,14 +40,14 @@ class AffinityQueue:
     """
 
     def __init__(self, items: dict[str, dict[str, Any]], *, tail="split"):
-        if tail not in ("split", "wait", "adaptive", "joint", "horizon", "staged"):
-            raise ValueError("affinity tail must be split, wait, adaptive, joint, horizon or staged")
+        if tail not in ("split", "wait", "adaptive", "joint", "horizon", "capacity", "staged"):
+            raise ValueError("affinity tail must be split, wait, adaptive, joint, horizon, capacity or staged")
         self.tail = tail
         self.controller = (
             Controller(joint=tail == "joint") if tail in ("adaptive", "joint") else None
         )
-        if tail == "horizon":
-            self.controller = HorizonController()
+        if tail in ("horizon", "capacity"):
+            self.controller = HorizonController(capacity=tail == "capacity")
         self.items = items
         self.pending = {}
         self.routes = {}
@@ -176,7 +176,7 @@ class AffinityQueue:
                 groups.remove(key)
             self.resident.pop(slot, None)
             self.sim_cache.pop(slot, None)
-            if self.tail in ("joint", "horizon") and reason != "hit":
+            if self.tail in ("joint", "horizon", "capacity") and reason != "hit":
                 self.controller.cold.add(iid)
             self.routes[iid] = slot
             active[key] += 1
@@ -184,7 +184,7 @@ class AffinityQueue:
 
         # Bound coordinator lock time for large manifests. Use the existing
         # linear-time rule outside the planning window and learn throughout.
-        if (self.tail == "horizon" and node is not None and estimator is not None
+        if (self.tail in ("horizon", "capacity") and node is not None and estimator is not None
                 and width <= 64 and len(groups) <= 128):
             self.controller.dispatch(
                 self, node, estimator, now, idle, groups, want, bind, emit
@@ -192,7 +192,7 @@ class AffinityQueue:
             return pairs
         if (
             self.controller is not None
-            and self.tail != "horizon"
+            and self.tail not in ("horizon", "capacity")
             and node is not None
             and estimator is not None
             and width <= (32 if self.tail == "joint" else 16)

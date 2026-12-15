@@ -9,7 +9,7 @@ change only dispatch priority, never the set of required records.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from math import ceil
+from math import ceil, floor, sqrt
 from statistics import median
 
 from .adaptive import Controller
@@ -37,11 +37,32 @@ def projected_units(estimator, key, live):
     return max(1.0, estimator.task_priority_score(group, ck) + correction)
 
 
+def bounded_units(estimator, key, live, limit):
+    """A weak finite-horizon prior for an unseen group, never a label."""
+    units = projected_units(estimator, key, live)
+    if not limit:
+        return units
+    h = int(limit)
+    if key[2] not in estimator.prior_task_units and not estimator.task_unit_samples.get(key[2]):
+        # With no group observations, a discrete uniform duration on 1..H
+        # avoids treating an unseen 520-step task as a typical short success.
+        cold = (h + 1) / 2 + estimator.risk_beta * sqrt((h * h - 1) / 12)
+        correction = sum(max(0, u - cold) for u in live) / max(1, len(live) + estimator.shrinkage_strength)
+        units = cold + correction
+    return max(1.0, min(h, units))
+
+
+def warm_capacity(deadline, duration, releases):
+    """Slots on local owners for additional equal-duration items by deadline."""
+    return sum(max(0, floor((deadline - r) / duration + 1e-9)) for r in releases)
+
+
 class HorizonController(Controller):
     """Charge whole service calls, previous setup and replica contention in seconds."""
 
-    def __init__(self):
+    def __init__(self, *, capacity=False):
         super().__init__(joint=True)
+        self.capacity = capacity
 
     def dispatch(self, queue, node, estimator, now, idle, groups, want, bind, emit):
         nid, lanes = node.node_id, max(1, node.replicas)
@@ -83,16 +104,37 @@ class HorizonController(Controller):
                 eta = cost(residual, lane)
             else:
                 age = max(0.0, now - node.leased_items.get(iid, now))
-                service = count * (reset + cost(estimator.task_cost_units(key[2], key[0]), lane))
+                estimate = (bounded_units(estimator, key, (), item.get("max_steps")) if self.capacity
+                            else estimator.task_cost_units(key[2], key[0]))
+                service = count * (reset + cost(estimate, lane))
                 eta = max(0.1 * service, (build if iid in self.cold else 0.0) + service - age)
             release[key].append(eta)
             load[lane] += eta
 
-        units = {k: projected_units(estimator, k, live[k]) for k in groups}
+        if self.capacity:
+            heads = {k: queue.items[queue.pending[k][0]] for k in groups}
+            units = {k: bounded_units(estimator, k, live[k], heads[k].get("max_steps")) for k in groups}
+        else:
+            units = {k: projected_units(estimator, k, live[k]) for k in groups}
         # Assign flexible workers last. For replicas, fill the shorter queue
         # first so that a long cold-start chain does not stack on one lane.
         choices = {s: {k for k in groups if cached(queue, s, k)} for s in eligible}
         ordered = lambda k: (queue.items[queue.pending[k][0]]["ordinal"], queue.pending[k][0])
+        target = 0.0
+        if self.capacity and eligible:
+            # A fluid completion target, measured in local worker-seconds.
+            # A build is unavoidable only when there is no resident owner.
+            # The batch curve prices contention inside each worker's cycle.
+            warm = set().union(*choices.values())
+            work = sum(load.values())
+            target = max((t for times in release.values() for t in times), default=0.0)
+            lane = min(population, key=population.get)
+            for k in sorted(groups):
+                seconds = heads[k].get("expected_results", 1) * (reset + cost(units[k], lane))
+                setup = 0.0 if k in warm or release.get(k) else build
+                work += len(queue.pending[k]) * seconds + setup
+                target = max(target, seconds + setup)
+            target = max(target, work / max(1, sum(population.values())))
         while eligible and groups:
             slot = min(eligible, key=lambda s: (
                 len(choices[s] & groups) or len(groups) + 1, load[s[1] % lanes], s[1]
@@ -114,15 +156,22 @@ class HorizonController(Controller):
                 if not hit and len(release[key]) >= count and sorted(release[key])[count - 1] < setup:
                     continue
                 score = duration - setup
-                rank = (-score, not hit, active[key], -count, *ordered(key))
-                options.append((rank, key, duration, setup, hit))
+                # If owners already have enough slots, prefer serving other
+                # groups before creating another copy. A true cache hit costs
+                # no new setup. Do not idle just because of this forecast.
+                spare = warm_capacity(target, duration, release[key]) if self.capacity else 0
+                covered = not hit and spare >= count
+                rank = (covered, -score, not hit, active[key], -count, *ordered(key))
+                options.append((rank, key, duration, setup, hit, spare))
             if not options:
                 continue
-            rank, key, duration, setup, hit = min(options)
+            rank, key, duration, setup, hit, spare = min(options)
             reason = "hit" if hit else ("split" if active[key] else "cold")
             if emit is not None:
                 emit(dict(worker_id=slot[1], choice=reason, group_id=key[2], predicted_s=duration + setup,
-                          priority_s=-rank[0], build_s=setup, projected_units=units[key],
+                          priority_s=-rank[1], build_s=setup, projected_units=units[key],
+                          **(dict(target_s=target, owner_slots=spare, pending=len(queue.pending[key]))
+                             if self.capacity else {}),
                           active=active[key], lane=lane, lane_work_s=load[lane],
                           batch_curve=curve.trace() if curve else None))
             active[key] += 1

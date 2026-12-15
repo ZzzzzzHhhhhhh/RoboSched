@@ -124,7 +124,7 @@ def main():
                         help="Skip meshes outside the direct and reflected OSMesa views")
     parser.add_argument(
         "--scheduler",
-        choices=["fifo", "split", "adaptive", "wait", "joint", "horizon", "staged"],
+        choices=["fifo", "split", "adaptive", "wait", "joint", "horizon", "capacity", "staged"],
         required=True,
     )
     parser.add_argument("--adaptive-wait", action="store_true")

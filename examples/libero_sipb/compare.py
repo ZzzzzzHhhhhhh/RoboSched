@@ -165,9 +165,18 @@ def read_run(path):
     pool = {}
     if args.get("preload", "off") != "off":
         pool = load("pool.json")
+        expected_scenes = int(args["preload"] == "scene")
+        if args["preload"] == "layouts":
+            group = args.get("partition") or suite
+            expected_scenes = min(args["cache"], {"libero_all": 2, "libero_goal": 1,
+                                                   "libero_spatial": 1}.get(group, 0))
+            ids = pool["catalog_indices"]
+            require(len(ids) == len(set(ids)) == expected_scenes and
+                    all(type(i) is int and 0 <= i < (40 if group == "libero_all" else 10)
+                        for i in ids), "Unexpected dormant templates")
         require(pool["mode"] == args["preload"] and not pool["failed"]
                 and pool["children"] == args["workers"]
-                and pool["scenes"] == int(args["preload"] == "scene"),
+                and pool["scenes"] == expected_scenes,
                 "Simulator preload accounting mismatch")
     if args.get("render_batch"):
         render = load("render.json")

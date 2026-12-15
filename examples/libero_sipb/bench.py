@@ -110,7 +110,7 @@ def main():
     parser.add_argument("--egl-samples", type=int, choices=(0, 2, 4),
                         help="NVIDIA EGL multisampling. A change defines a new evaluation protocol.")
     parser.add_argument("--cache", type=int, default=2)
-    parser.add_argument("--preload", choices=("off", "imports", "scene"), default="off",
+    parser.add_argument("--preload", choices=("off", "imports", "scene", "layouts"), default="off",
                         help="Linux CPU workers only. Preload the simulator before creating GL contexts")
     parser.add_argument("--share-models", action="store_true",
                         help="Compile a scene XML once per sweep and load private copies")
@@ -158,7 +158,7 @@ def main():
     if combined and not shared:
         parser.error("Cross-suite evaluation requires --pipeline shared")
     if combined and args.preload == "scene":
-        parser.error("For a mixed catalog, use --preload imports")
+        parser.error("For a mixed catalog, use --preload imports or --preload layouts")
     suites = ((args.partition,) if args.partition else tuple(HORIZONS)) if combined else ()
     if args.reuse_layouts and args.suite not in ("libero_goal", "libero_spatial", "libero_all"):
         parser.error("Task rebinding requires the Goal or Spatial tabletop adapter")
@@ -166,7 +166,7 @@ def main():
         parser.error("The experimental EGL adapter is restricted to LIBERO-Goal")
     if args.preload != "off" and (not shared or args.renderer != "osmesa" or sys.platform != "linux"):
         parser.error("Preload requires Linux, --pipeline shared and --renderer osmesa")
-    if args.preload == "scene" and not args.reuse_layouts:
+    if args.preload in ("scene", "layouts") and not args.reuse_layouts:
         parser.error("Scene preload requires --reuse-layouts")
     if args.fresh_reset and (args.renderer != "osmesa" or args.preload == "scene"
                             or args.single_build or args.reuse_layouts or args.share_models

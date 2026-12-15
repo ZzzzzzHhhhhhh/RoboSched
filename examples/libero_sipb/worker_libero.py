@@ -260,6 +260,7 @@ def _setup() -> None:
         settle_steps=settle_steps,
         reset_frames=os.environ.get("EXP_RESET_FRAMES") == "1",
         env_lru=OrderedDict(),
+        dormant={},
         active_ckpt_path=None,
     )
 
@@ -335,6 +336,15 @@ def _get_slot(tid: int) -> tuple[_TaskSlot, bool]:
         # for drawers and switches, making results depend on worker order.
         while lru:
             lru.popitem(last=False)[1].close()
+    if key in _STATE["dormant"]:
+        while len(lru) >= _STATE["cache_size"]:
+            lru.popitem(last=False)[1].close()
+        slot = _STATE["dormant"].pop(key)
+        sim = slot.env.env.sim
+        begin = time.monotonic()
+        sim._render_context_offscreen.materialize(sim)
+        _STATE["materialize_s"] = time.monotonic() - begin
+        lru[key] = slot
     if key in lru:
         lru.move_to_end(key)
         slot = lru[key]
@@ -449,6 +459,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             raise RuntimeError("Episode terminated during settling before the first policy query")
     t_settle_s = time.perf_counter() - t_settle0
 
+    ready_s = time.perf_counter()
     client = _connect()
     # A catalog offset may change when suites are combined. It must never
     # enter the model RNG stream, the language instruction or the state index.
@@ -565,7 +576,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             "sim_s": round(t_sim_s, 4),
         },
         "metadata": {
-            "robosched_clock": {"start": t_ep0, "request": first_request_s,
+            "robosched_clock": {"start": t_ep0, "ready": ready_s, "request": first_request_s,
                                 "reply": first_reply_s, "end": t_ep0 + elapsed_s},
             "robosched_env_cache_v1": _cache_groups(),
             "elapsed_s": elapsed_s - build_s,

@@ -81,6 +81,15 @@ class Deferred:
         context.vopt.geomgroup[:] = self.vopt.geomgroup
 
 
+def representatives(keys, mode, capacity):
+    """Only shared layouts justify a second copy-on-write template."""
+    if mode == "scene":
+        return [keys.index(Counter(keys).most_common(1)[0][0])]
+    if mode == "layouts":
+        return [keys.index(key) for key, n in Counter(keys).most_common(min(2, capacity)) if n > 1]
+    return []
+
+
 def prepare(mode, root):
     """Import the simulator once. Scene mode also shares immutable pages via COW."""
     check_parent()
@@ -90,35 +99,41 @@ def prepare(mode, root):
 
     imports = time.monotonic() - t0
     before = time.monotonic()
-    if mode == "scene":
+    ids = []
+    if mode in ("scene", "layouts"):
         w._setup()
         if (not w._STATE["layouts"]
                 or not w._STATE["settle_steps"] or w._STATE["reset_frames"]
                 or not w._STATE["chunk_camera"]):
             raise ValueError("Scene preload requires a validated camera-gated layout")
         keys = w._STATE["layouts"].keys
-        # Only the most common layout is inherited. Incompatible tasks
-        # (e.g. a different cabinet state) use the normal construction path.
-        common = Counter(keys).most_common(1)[0][0]
+        ids = representatives(keys, mode, w._STATE["cache_size"])
         original = base.MjRenderContextOffscreen
         base.MjRenderContextOffscreen = Deferred
         try:
-            slot, _ = w._get_slot(keys.index(common))
-            if not isinstance(slot.env.env.sim._render_context_offscreen, Deferred):
-                raise RuntimeError("GL allocation before fork is not allowed")
+            for tid in ids:
+                slot, _ = w._get_slot(tid)
+                if not isinstance(slot.env.env.sim._render_context_offscreen, Deferred):
+                    raise RuntimeError("GL allocation before fork is not allowed")
         finally:
             base.MjRenderContextOffscreen = original
     check_parent()
     return w, {"mode": mode, "imports_s": imports, "prepare_s": time.monotonic() - before,
-               "scenes": int(mode == "scene")}
+               "scenes": len(ids), "catalog_indices": ids}
 
 
 def run_child(w, mode):
     def setup():
-        if mode != "scene":
+        if mode not in ("scene", "layouts"):
             w._setup()
             return
         w._STATE["socket_path"] = w._policy_path()
+        if mode == "layouts":
+            # Move CPU-only dormant templates outside the live GL cache.
+            # Materialize each at most once, and only if that worker needs it.
+            w._STATE["dormant"] = dict(w._STATE["env_lru"])
+            w._STATE["env_lru"].clear()
+            return
         sim = next(iter(w._STATE["env_lru"].values())).env.env.sim
         t0 = time.monotonic()
         sim._render_context_offscreen.materialize(sim)

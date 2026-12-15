@@ -15,6 +15,15 @@ PRELOAD = runpy.run_path(str(ROOT / "preload.py"))
 
 
 class PreloadCase(unittest.TestCase):
+    def test_preload_shared_layouts_only_and_bound_dormant_slots(self):
+        ids = PRELOAD["representatives"]
+        keys = list("AABBBCDEFF")
+        self.assertEqual(ids(keys, "scene", 2), [2])
+        self.assertEqual(ids(keys, "layouts", 1), [2])
+        self.assertEqual(ids(keys, "layouts", 10), [2, 0])
+        self.assertEqual(ids(list("ABCD"), "layouts", 2), [])
+        self.assertEqual(ids(keys, "imports", 10), [])
+
     def test_no_fork_gpu_threaded_or_non_linux(self):
         guard = PRELOAD["check_parent"]
         with patch.object(sys, "platform", "linux"), patch.dict(os.environ, CUDA_VISIBLE_DEVICES="", MUJOCO_GL="osmesa"):

@@ -104,6 +104,31 @@ def audit_pairs(reference: Path, candidate: Path) -> dict[str, Any]:
     return _compare(_read(reference), _read(candidate))
 
 
+def audit_selection(complete: Path, repeat: Path) -> dict[str, Any]:
+    """Check a complete rerun of a declared subset. Keep full verification distinct.
+
+    Partial WALs are never accepted. Both runs need their own complete manifests.
+    Selection randomness, if desired, must be checked by the caller.
+    """
+    full = _read(complete)
+    subset = _read(repeat)
+    manifest, items, records, proofs = full
+    keys = subset[1].keys()
+    if (not keys or not keys <= items.keys() or len(records) != manifest["total_records"]
+            or len(subset[2]) != subset[0]["total_records"] or proofs.keys() != records.keys()):
+        raise ValueError("Incomplete, unaudited or unmatched selection")
+    chosen = {k: items[k] for k in keys}
+    rows = {k: v for k, v in records.items() if k[0] in keys}
+    traces = {k: proofs[k] for k in rows}
+    count = sum(it.get("expected_results", 1) for it in chosen.values())
+    proof = _compare((dict(manifest, total_records=count), chosen, rows, traces), subset)
+    all_items = len(chosen) == len(items)
+    return dict(proof, reference_records=len(records), unobserved=len(records) - count,
+                scope="all" if all_items else "selection",
+                selection_verified=proof["trajectory_verified"],
+                trajectory_verified=all_items and proof["trajectory_verified"])
+
+
 def audit_partitions(references: list[Path], candidate: Path) -> dict[str, Any]:
     """Require disjoint, complete reference manifests with a common protocol.
 

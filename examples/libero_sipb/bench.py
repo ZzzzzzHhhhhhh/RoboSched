@@ -23,6 +23,7 @@ def protocol(args):
     files = [
         HERE / "worker_libero.py",
         HERE / "catalog.py",
+        HERE / "renderer.py",
         HERE / (args.adapter + "_server.py"),
         HERE.parents[1] / "src/robosched/serving/sipb.py",
         HERE.parents[1] / "src/robosched/serving/microbatch.py",
@@ -31,7 +32,8 @@ def protocol(args):
         files.append(HERE.parent / "groot_libero_sipb_policy.py")
     return {
         "suite": "libero_goal",
-        "rendering": "osmesa",
+        "rendering": args.renderer,
+        "egl_samples": args.egl_samples,
         "horizon": 8,
         "settle": 10,
         "max_steps": 300,
@@ -66,6 +68,9 @@ def main():
     parser.add_argument("--length", type=int, default=180)
     parser.add_argument("--wait-ms", type=float, default=15)
     parser.add_argument("--lp-threads", type=int, default=1)
+    parser.add_argument("--renderer", choices=("osmesa", "egl"), default="osmesa")
+    parser.add_argument("--egl-samples", type=int, choices=(0, 2, 4),
+                        help="NVIDIA EGL multisampling. A change defines a new evaluation protocol.")
     parser.add_argument("--cache", type=int, default=2)
     parser.add_argument(
         "--scheduler",
@@ -91,6 +96,13 @@ def main():
     )
     args = parser.parse_args()
     shared = args.pipeline == "shared"
+    if args.renderer == "egl":
+        if not shared:
+            parser.error("EGL requires --pipeline shared")
+        if args.egl_samples is None:
+            args.egl_samples = 4
+    elif args.egl_samples is not None:
+        parser.error("--egl-samples requires --renderer egl")
     if args.reference_runtime and (shared or args.single_build):
         parser.error("The serial reference requires standard initialization")
     if args.reference_runtime and args.adaptive_wait:
@@ -129,8 +141,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rs_sipb_") as temp, ExitStack() as files:
         sim_env = dict(
             env,
-            MUJOCO_GL="osmesa",
-            PYOPENGL_PLATFORM="osmesa",
+            MUJOCO_GL=args.renderer,
+            PYOPENGL_PLATFORM=args.renderer,
+            EXP_RENDERER=args.renderer,
+            EXP_EGL_SAMPLES=str(args.egl_samples),
             LP_NUM_THREADS=str(args.lp_threads),
             EXP_SUITE="libero_goal",
             EXP_SHARED_CATALOG="1" if shared else "0",
@@ -150,6 +164,15 @@ def main():
             EXP_MAX_STEPS="300",
             TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1",
         )
+        if args.renderer == "egl":
+            # The NVIDIA ICD may be installed without a GLVND manifest on a
+            # headless node. Scope this file to the selected simulation workers.
+            vendor = Path(temp) / "nvidia.json"
+            vendor.write_text(json.dumps({
+                "file_format_version": "1.0.0",
+                "ICD": {"library_path": "libEGL_nvidia.so.0"},
+            }))
+            sim_env.setdefault("__EGL_VENDOR_LIBRARY_FILENAMES", str(vendor))
         worker = shlex.join([sys.executable, "-u", str(HERE / "worker_libero.py")])
         cmd = [
             sys.executable,

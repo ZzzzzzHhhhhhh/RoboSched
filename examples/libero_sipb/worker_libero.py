@@ -22,6 +22,7 @@ if os.environ.get("MUJOCO_GL", "egl") == "egl" and "ROBOSCHED_GPU" in os.environ
 
 
 import numpy as np
+import renderer
 from libero.libero import get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
 
@@ -141,6 +142,7 @@ class _TaskSlot:
         return obs
 
     def close(self) -> None:
+        renderer.activate(self.env)
         self.env.close()
 
 
@@ -148,6 +150,7 @@ _STATE: dict[str, Any] = {}
 
 
 def _setup() -> None:
+    renderer.configure_worker()
     suite_name = os.environ.get("EXP_SUITE", "libero_goal")
     sock_dir = Path(os.environ["EXP_SOCK_DIR"])
     gpu_id = os.environ.get("ROBOSCHED_GPU", "0")
@@ -269,6 +272,7 @@ def _get_slot(tid: int) -> tuple[_TaskSlot, bool]:
     lru: OrderedDict[int, _TaskSlot] = _STATE["env_lru"]
     if tid in lru:
         lru.move_to_end(tid)
+        renderer.activate(lru[tid].env)
         return lru[tid], False
     while len(lru) >= _STATE["cache_size"]:
         _, old = lru.popitem(last=False)
@@ -282,12 +286,16 @@ def _get_slot(tid: int) -> tuple[_TaskSlot, bool]:
 
         np.random.seed(0)
         random.seed(0)
-    env = OffScreenRenderEnv(
-        hard_reset=not _STATE["single_build"],
-        bddl_file_name=bddl_file,
-        camera_heights=img_sz,
-        camera_widths=img_sz,
-    )
+    with renderer.creation_options():
+        env = OffScreenRenderEnv(
+            hard_reset=not _STATE["single_build"],
+            bddl_file_name=bddl_file,
+            camera_heights=img_sz,
+            camera_widths=img_sz,
+        )
+    if os.environ.get("EXP_RENDERER") == "egl" and not _STATE.get("egl_verified"):
+        renderer.verify_current_gpu()
+        _STATE["egl_verified"] = True
     lang = str(getattr(env, "language_instruction", "") or task.language)
     slot = _TaskSlot(
         tid,

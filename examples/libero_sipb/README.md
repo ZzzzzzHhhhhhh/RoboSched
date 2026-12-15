@@ -86,3 +86,16 @@ evaluation intervals. The first result can include model startup.
   `completed.jsonl` records episode-level timings and batch shares.
   `timeline.jsonl` records the options and actual choice. Neither adds any
   policy query or changes the model, precision, horizon or tensor shape.
+
+### Render protocols
+
+OSMesa is the default. The optional `--pipeline shared --renderer egl` path
+matches NVIDIA EGL to the assigned GPU and checks its device UUID. Select
+`--egl-samples 0`, `2` or `4` (default 4) explicitly when comparing systems.
+The sample count and renderer are part of the protocol. Their pixels can
+differ even for identical physics states. Run two full baselines and
+`audit-pairs --require-trajectory` on your device and driver before
+attempting any timing comparison. A change of renderer invalidates direct
+parity claims with OSMesa. Some A100 drivers produce different values across
+repeated OpenGL draws even at the same sample count. These optional
+configurations cannot inherit the validation of any other configuration.

@@ -136,6 +136,10 @@ def main(argv=None, *, session=None):
     parser.add_argument("--adapter", choices=["native", "head", "pi05"], required=True)
     parser.add_argument("--policy-python", required=True)
     parser.add_argument("--checkpoints", type=Path, nargs="+", required=True)
+    parser.add_argument("--fingerprint-assets", action="store_true",
+                        help="Hash checkpoint files and all named --asset inputs before loading")
+    parser.add_argument("--asset", action="append", default=[], metavar="NAME=PATH",
+                        help="Additional immutable inputs such as a base model, tokenizer or initial states")
     parser.add_argument("--revision", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--gpu", type=int, required=True)
@@ -295,9 +299,24 @@ def main(argv=None, *, session=None):
                            or args.service_wait):
         parser.error("Simulation slots require a fixed policy, one replica and ordinary collection")
     checkpoints = [str(p.resolve(strict=True)) for p in args.checkpoints]
+    args.checkpoints = checkpoints
+    if args.asset and not args.fingerprint_assets:
+        parser.error("--asset requires --fingerprint-assets")
     out = args.out.absolute()
     out.mkdir(parents=True, exist_ok=False)
+    from robosched.core.assets import AssetGuard, roots
+
+    asset_start = time.monotonic()
+    paths = roots(checkpoints, args.asset) if args.fingerprint_assets else None
+    if session is None:
+        guard = AssetGuard(paths) if paths else None
+    else:
+        guard = session.bind_assets(paths)
     proto = protocol(args)
+    if guard:
+        (out / "assets.json").write_bytes(guard.raw)
+        proto["assets_sha256"] = guard.sha256
+    asset_s = time.monotonic() - asset_start
     digest = hashlib.sha256(json.dumps(proto, sort_keys=True).encode()).hexdigest()
     root = HERE.parents[1]
     env = os.environ.copy()
@@ -344,6 +363,7 @@ def main(argv=None, *, session=None):
             EXP_SINGLE_BUILD="1" if (shared or args.single_build) and not args.fresh_reset else "0",
             ROBOSCHED_PARALLEL_CLOSE="1" if shared else "0",
             EXP_INITIAL_CHECKPOINT=checkpoints[0],
+            EXP_BENCH_PROTOCOL_SHA256=digest,
             EXP_STARTUP_TIMEOUT_S=str(args.startup_timeout_s),
             EXP_ENV_CACHE_SIZE=str(args.cache),
             EXP_SOCK_DIR=temp,
@@ -591,10 +611,15 @@ def main(argv=None, *, session=None):
     summary = json.loads(
         (out / f"eval/continuous__{args.suite}/summary.json").read_text()
     )
+    if guard:
+        before = time.monotonic()
+        guard.confirm()
+        asset_s += time.monotonic() - before
     stats = json.loads((out / "stats.json").read_text())["engine"]
     timing = {
         "origin_s": t0,
         "total_s": round(elapsed, 4),
+        "asset_check_s": asset_s if guard else 0,
         "sweep_process_s": round(sweep_end - sweep_start, 4),
         "before_sweep_s": round(sweep_start - t0, 4),
         "startup_width": width,

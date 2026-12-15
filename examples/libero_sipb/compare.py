@@ -184,6 +184,23 @@ def read_run(path):
     entries = [json.loads(x) for x in (d / "completed.jsonl").read_text().splitlines()]
     specs = check_identity(manifest, entries)
     rows = [entry["result"] for entry in entries]
+    if ("fingerprint_assets" in args or "assets_sha256" in cfg["protocol"]
+            or any("robosched_bench_protocol" in row["metadata"] for row in rows)):
+        require(type(args.get("fingerprint_assets")) is bool and type(args.get("asset")) is list,
+                "Missing asset configuration")
+        verify_assets = args["fingerprint_assets"]
+        require(verify_assets == ("assets_sha256" in cfg["protocol"]) == (path/"assets.json").is_file()
+                and (verify_assets or not args["asset"]), "Missing or unexpected asset manifest")
+        bench_hash = hashlib.sha256(json.dumps(cfg["protocol"], sort_keys=True).encode()).hexdigest()
+        require(all(row["metadata"].get("robosched_bench_protocol") == bench_hash for row in rows),
+                "Worker protocol hash does not match settings")
+        require(0 <= timing["asset_check_s"] <= wall + 0.02
+                and (timing["asset_check_s"] > 0) == verify_assets, "Asset timing does not match settings")
+        if verify_assets:
+            from robosched.core.assets import check_manifest, roots
+
+            check_manifest((path/"assets.json").read_bytes(), cfg["protocol"]["assets_sha256"],
+                           roots(args["checkpoints"], args["asset"]))
     if "policy_cpus" in args:
         require(all(row["metadata"]["robosched_cpus"] == cfg["placement"]["sim"] for row in rows),
                 "Simulator worker escaped CPU placement")

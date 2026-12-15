@@ -41,6 +41,22 @@ serve_jobs(SimpleNamespace(initial_checkpoint=Path("/tmp/demo"),canonical_b=1),p
 
 
 class TestSession(unittest.TestCase):
+    def test_no_late_or_dropped_input_identities(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)/"checkpoint"
+            p.write_text("123")
+            inputs = {"model": p}
+            session = PolicyProcess(None)
+            self.assertIsNone(session.bind_assets(None))
+            first = session.bind_assets(inputs)
+            self.assertIs(first, session.bind_assets(inputs))
+            with self.assertRaises(ValueError):
+                session.bind_assets(None)
+            later = PolicyProcess(None)
+            later.process = object()
+            with self.assertRaises(ValueError):
+                later.bind_assets(inputs)
+
     def test_reject_unsafe_plans_and_repeated_jobs(self):
         good = dict(name="a", episodes=1)
         self.assertEqual(validate([good]), [good])

@@ -116,7 +116,8 @@ def inspect(path):
         loads += int(first)
         fields = (cfg["args"]["checkpoints"], cfg["args"]["policy_python"], cfg["args"]["gpu"],
                   cfg["placement"]["policy"], cfg["protocol"]["seed"], cfg["protocol"]["adapter"],
-                  cfg["protocol"]["B"], cfg["protocol"]["L"], cfg["protocol"]["code"])
+                  cfg["protocol"]["B"], cfg["protocol"]["L"], cfg["protocol"]["code"],
+                  cfg["protocol"].get("assets_sha256"))
         if signature is None:
             signature = fields
         require(fields == signature and fields[0] == [part["checkpoint"]]

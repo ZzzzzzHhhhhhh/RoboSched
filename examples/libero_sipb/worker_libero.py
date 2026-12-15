@@ -111,11 +111,13 @@ class _TaskSlot:
         self.init_states = init_states
         self.lang = lang
         self.clean_soft_reset = clean_soft_reset
+        self.visibility = None
         self.gate = _CameraGate(image_size) if chunk_camera else None
         self.model_snap: dict[str, Any] | None = None
         self.init_gripper: np.ndarray | None = None
 
         if clean_soft_reset:
+            sim_fast.check_versions()
             if _STATE["single_build"] and self.gate is not None:
                 self.gate.attach(env.env)
                 self.gate.enabled = False
@@ -134,6 +136,13 @@ class _TaskSlot:
         )
 
     def reset_for_episode(self, ep_idx: int) -> dict[str, Any]:
+        if _STATE.get("cull_meshes") and self.visibility is None:
+            # With scene preload the real graphics context belongs to a child.
+            import mujoco
+            from visibility import VisibleMeshes
+
+            sim_fast.check_versions()
+            self.visibility = VisibleMeshes(self.env.env.sim._render_context_offscreen, mujoco)
         if self.gate is not None:
             # No policy consumes reset frames when the settling phase
             # produces the first observation. Never skip an actual query.
@@ -153,7 +162,10 @@ class _TaskSlot:
             inner.sim.data.ctrl[:] = 0.0
             inner.hard_reset = False
         self.env.seed(ep_idx)
-        self.env.reset()
+        if self.clean_soft_reset:
+            sim_fast.restore_solver(self.env)
+        else:
+            self.env.reset()
         obs = self.env.set_init_state(self.init_states[ep_idx])
         if self.gate is not None:
             self.gate.attach(self.env.env)
@@ -185,7 +197,8 @@ def _setup() -> None:
         raise ValueError("Unsupported LIBERO suite")
     if os.environ.get("EXP_SHARE_MODELS") == "1":
         _STATE["models"] = sim_fast.install_sweep_models(sock_dir)
-    elif os.environ.get("ROBOSCHED_LIBERO_MJCF_CACHE") == "1":
+    elif (os.environ.get("ROBOSCHED_LIBERO_MJCF_CACHE") == "1"
+          and os.environ.get("EXP_CLEAN_SOFT_RESET", "1") == "1"):
         _STATE["mjcf"] = install_model_template()
     bddl_root = Path(get_libero_path("bddl_files"))
     if os.environ.get("EXP_SHARED_CATALOG") == "1":
@@ -224,6 +237,7 @@ def _setup() -> None:
         tasks=tasks,
         single_build=os.environ.get("EXP_SINGLE_BUILD") == "1",
         fast_physics=os.environ.get("EXP_FAST_PHYSICS") == "1",
+        cull_meshes=os.environ.get("EXP_CULL_MESHES") == "1",
         bddl_root=bddl_root,
         name_to_tid=name_to_tid,
         init_states_cache=init_states_cache,
@@ -397,8 +411,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
 
     h_in = hashlib.sha256()
     h_act = hashlib.sha256()
-    h_st = hashlib.sha256()
-    h_st.update(np.ascontiguousarray(slot.env.get_sim_state()).tobytes())
+    state_audit = sim_fast.StateAudit(slot.env)
 
     t_settle0 = time.perf_counter()
     dummy_action = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0]
@@ -406,8 +419,9 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
         if slot.gate is not None:
             slot.gate.enabled = s_i == settle_steps - 1
         obs, rew, done, _ = slot.step(dummy_action)
-        h_st.update(np.ascontiguousarray(slot.env.get_sim_state()).tobytes())
-        h_st.update(struct.pack("<dd", float(rew), float(done)))
+        state_audit.record(rew, done)
+        if done or slot.env.env.done:
+            raise RuntimeError("Episode terminated during settling before the first policy query")
     t_settle_s = time.perf_counter() - t_settle0
 
     client = _connect()
@@ -477,7 +491,10 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             t_policy_s += waits[-1]
             queries += 1
             chunk = np.asarray(resp["action"], dtype=np.float32)
-            action_queue = [chunk[k] for k in range(min(replan_steps, len(chunk)))]
+            if (chunk.ndim != 2 or chunk.shape[0] < replan_steps or chunk.shape[1] != 7
+                    or not np.isfinite(chunk[:replan_steps]).all()):
+                raise ValueError("Expected a complete finite LIBERO action chunk of width seven")
+            action_queue = [chunk[k] for k in range(replan_steps)]
 
         act = action_queue.pop(0)
         h_act.update(np.ascontiguousarray(act, dtype=np.float32).tobytes())
@@ -487,12 +504,13 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
         ts0 = time.perf_counter()
         obs, rew, done, _ = slot.step(act.tolist())
         t_sim_s += time.perf_counter() - ts0
-        h_st.update(np.ascontiguousarray(slot.env.get_sim_state()).tobytes())
-        h_st.update(struct.pack("<dd", float(rew), float(done)))
+        state_audit.record(rew, done)
         steps += 1
         if done:
             success = True
             break
+        if slot.env.env.done and steps < max_steps:
+            raise RuntimeError("Unexpected simulator termination before the evaluation limit")
 
     elapsed_s = time.perf_counter() - t_ep0
     record_id = f"{ctx.item_id}-r0"
@@ -508,6 +526,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             "queries": queries,
             "camera_s": round(slot.gate.camera_s, 6) if slot.gate else None,
             "camera_frames": slot.gate.frames if slot.gate else None,
+            **(slot.visibility.take_stats() if slot.visibility else {}),
             **(_STATE["models"].take_stats() if "models" in _STATE else {}),
             "env_created": int(env_created),
             "layout_switch": int(_STATE["rebound"]),
@@ -541,11 +560,15 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
                 "step_s": t_sim_s + t_settle_s,
                 "step_calls": steps + settle_steps,
             },
+            "robosched_integration_v1": {
+                "samples": state_audit.count,
+                "public_state_sha256": state_audit.public.hexdigest(),
+            },
             "robosched_trajectory_v1": {
                 record_id: {
                     "inputs": h_in.hexdigest(),
                     "actions": h_act.hexdigest(),
-                    "states": h_st.hexdigest(),
+                    "states": state_audit.full.hexdigest(),
                 }
             },
         },

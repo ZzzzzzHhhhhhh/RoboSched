@@ -40,6 +40,7 @@ def protocol(args):
         HERE / "worker_libero.py",
         HERE / "catalog.py",
         HERE / "renderer.py",
+        HERE / "visibility.py",
         HERE / "render_batch.py",
         HERE / "preload.py",
         HERE / "sim_fast.py",
@@ -63,7 +64,8 @@ def protocol(args):
         "adapter": args.adapter,
         "B": args.batch,
         "L": args.length,
-        "soft_reset": True,
+        "reset_target": "robosuite-1.4-hard-reset",
+        "state_audit": "mjSTATE_INTEGRATION-v1",
         "chunk_camera": True,
         "data_revision": args.revision,
         "code": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
@@ -107,6 +109,10 @@ def main():
                         help="Rebind compatible Goal or Spatial tasks on a clean resident tabletop")
     parser.add_argument("--fast-physics", action="store_true",
                         help="Reuse MuJoCo substep work with the validated Panda controller")
+    parser.add_argument("--fresh-reset", action="store_true",
+                        help="Reference with a native hard reset on every episode, without model caching")
+    parser.add_argument("--cull-meshes", action="store_true",
+                        help="Skip meshes outside the direct and reflected OSMesa views")
     parser.add_argument(
         "--scheduler",
         choices=["fifo", "split", "adaptive", "wait", "joint", "horizon"],
@@ -145,6 +151,12 @@ def main():
         parser.error("Preload requires Linux, --pipeline shared and --renderer osmesa")
     if args.preload == "scene" and not args.reuse_layouts:
         parser.error("Scene preload requires --reuse-layouts")
+    if args.fresh_reset and (args.renderer != "osmesa" or args.preload == "scene"
+                            or args.single_build or args.reuse_layouts or args.share_models
+                            or args.fast_physics or args.cull_meshes):
+        parser.error("The native hard-reset reference requires OSMesa and stock simulation")
+    if args.cull_meshes and (not shared or args.renderer != "osmesa"):
+        parser.error("Mesh culling requires --pipeline shared and OSMesa")
     if (args.fast_physics or args.share_models or args.reuse_layouts) and not shared:
         parser.error("Simulation optimizations require --pipeline shared")
     if args.renderer == "egl":
@@ -213,7 +225,8 @@ def main():
             EXP_SHARE_MODELS="1" if args.share_models else "0",
             EXP_REUSE_LAYOUTS="1" if args.reuse_layouts else "0",
             EXP_FAST_PHYSICS="1" if args.fast_physics else "0",
-            EXP_SINGLE_BUILD="1" if shared or args.single_build else "0",
+            EXP_CULL_MESHES="1" if args.cull_meshes else "0",
+            EXP_SINGLE_BUILD="1" if (shared or args.single_build) and not args.fresh_reset else "0",
             ROBOSCHED_PARALLEL_CLOSE="1" if shared else "0",
             EXP_INITIAL_CHECKPOINT=checkpoints[0],
             EXP_ENV_CACHE_SIZE=str(args.cache),
@@ -222,7 +235,7 @@ def main():
             EXP_BATCH_CAPACITY=str(args.batch),
             EXP_RESET_FRAMES="1" if args.reference_runtime else "0",
             EXP_CHUNK_CAMERA="1",
-            EXP_CLEAN_SOFT_RESET="1",
+            EXP_CLEAN_SOFT_RESET="0" if args.fresh_reset else "1",
             EXP_IMAGE_SIZE="224",
             EXP_SETTLE_STEPS="10",
             EXP_REPLAN_STEPS="8",

@@ -109,6 +109,33 @@ class ModelsTest(unittest.TestCase):
 
 
 class StepTest(unittest.TestCase):
+    def test_forward_pair_on_every_soft_reset_attempt(self):
+        events = []
+
+        class Sim:
+            def reset(self):
+                events.append("data")
+
+            def forward(self):
+                events.append("forward")
+
+        sim = Sim()
+
+        def retry():
+            for _ in range(2):
+                sim.reset()
+                events.append("placement")
+            raise RuntimeError("retry")
+
+        env = Obj(env=Obj(sim=sim, hard_reset=False), reset=retry)
+        with self.assertRaisesRegex(RuntimeError, "retry"):
+            FAST["restore_solver"](env)
+        self.assertNotIn("reset", vars(sim))
+        self.assertEqual(events, ["data", "forward", "forward", "placement"] * 2)
+        env.env.hard_reset = True
+        with self.assertRaisesRegex(RuntimeError, "soft reset"):
+            FAST["restore_solver"](env)
+
     def test_hooks_are_local_to_one_step_and_restored_even_on_error(self):
         fn = FAST["make_step"]
         events = []

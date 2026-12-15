@@ -127,6 +127,10 @@ def read_run(path):
     ]
     require(all(len(row["records"]) == 1 for row in rows), "Expected one record per lease")
     metrics = [row["records"][0]["metrics"] for row in rows]
+    if args.get("cull_meshes"):
+        require(all(0 <= m["skipped_faces"] <= m["bounded_faces"]
+                    and 0 <= m["bounded_views"] <= m["camera_frames"] for m in metrics),
+                "Mesh counters exceed the eligible geometry or camera budget")
     pool = {}
     if args.get("preload", "off") != "off":
         pool = load("pool.json")
@@ -145,6 +149,11 @@ def read_run(path):
                 "Render service accounting mismatch")
     queries = {row["item_id"]: m["queries"] for row, m in zip(rows, metrics)}
     proto = cfg["protocol"]
+    if "state_audit" in proto:
+        require(proto["state_audit"] == "mjSTATE_INTEGRATION-v1"
+                and all(row["metadata"]["robosched_integration_v1"]["samples"]
+                        == 1 + proto["settle"] + row["records"][0]["steps"] for row in rows),
+                "Incomplete integration state stream")
     require(all(
         0 < rec["steps"] <= rec["max_steps"] == proto["max_steps"]
         and (rec["success"] or rec["steps"] == rec["max_steps"])
@@ -215,12 +224,13 @@ def read_run(path):
         {
             "rule": rule,
             "pipeline": args.get("pipeline", "standard"),
-            "single_build": args.get("single_build", False)
-            or args.get("pipeline") == "shared",
+            "single_build": (args.get("single_build", False) or args.get("pipeline") == "shared")
+                            and not args.get("fresh_reset", False),
             "seconds": wall,
             "eval_s": summary["makespan_s"],
             "outside_eval_s": round(wall - summary["makespan_s"], 4),
-            "builds": sum(m["env_created"] for m in metrics) + pool.get("scenes", 0),
+            "builds": sum(m["env_created"] for m in metrics) + pool.get("scenes", 0)
+                      + (len(rows) if args.get("fresh_reset") else 0),
             "parent_prepare_s": pool.get("prepare_s", 0.0),
             "context_worker_s": round(sum(m.get("context_setup_s", 0) for m in metrics), 4),
             "build_worker_s": round(sum(m["build_s"] for m in metrics), 4),
@@ -249,7 +259,7 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
     if include_simulation:
         # The rasterizer and sample count remain part of the strict protocol.
         for cfg in (a, b):
-            for flag in ("share_models", "fast_physics", "reuse_layouts", "preload",
+            for flag in ("share_models", "fast_physics", "reuse_layouts", "preload", "cull_meshes", "fresh_reset",
                          "render_batch", "render_wait_ms"):
                 cfg["args"].pop(flag, None)
     require(a == b, "Unequal resources, startup width or evaluation settings")

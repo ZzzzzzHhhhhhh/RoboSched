@@ -21,6 +21,63 @@ def check_versions():
         raise RuntimeError(f"Unvalidated LIBERO fast path for robosuite and MuJoCo {versions}")
 
 
+def restore_solver(env):
+    """Recreate the two solves performed before a native hard reset.
+
+    In robosuite 1.4, _initialize_sim and MjRenderContext.__init__ each
+    call forward() before robot/placement reset. mj_resetData alone misses
+    both. A different warm start can change the very first integrated state
+    even with byte-identical qpos, qvel and commands. Keep the call order on
+    every placement retry and restore the instance if reset raises.
+    """
+    inner, sim = env.env, env.env.sim
+    if inner.hard_reset or "reset" in vars(sim):
+        raise RuntimeError("Expected the stock MjSim soft reset")
+    original = sim.reset
+
+    def reset():
+        original()
+        sim.forward()
+        sim.forward()
+
+    sim.reset = reset
+    try:
+        return env.reset()
+    finally:
+        del sim.reset
+
+
+class StateAudit:
+    """Full MuJoCo integration state plus the old public-state digest for diagnostics."""
+
+    def __init__(self, env):
+        import numpy as np
+        import mujoco as mj
+
+        self.env = env
+        sim = env.env.sim
+        self.model, self.data = sim.model._model, sim.data._data
+        self.fields = mj.mjtState.mjSTATE_INTEGRATION
+        self.values = np.empty(mj.mj_stateSize(self.model, self.fields), dtype=np.float64)
+        self.read = mj.mj_getState
+        self.public = hashlib.sha256()
+        self.full = hashlib.sha256(b"mjSTATE_INTEGRATION-v1")
+        self.count = 0
+        self.record()
+
+    def record(self, reward=None, done=None):
+        import struct
+
+        self.read(self.model, self.data, self.values, self.fields)
+        self.full.update(self.values)
+        self.public.update(self.env.get_sim_state().tobytes())
+        self.count += 1
+        if reward is not None:
+            flags = struct.pack("<dd", float(reward), float(done))
+            self.full.update(flags)
+            self.public.update(flags)
+
+
 def layout_key(tokens, *, movable=()):
     """Compare ordered BDDL syntax. Even a change in placement order is significant."""
     mutable = {":goal", ":language", ":obj_of_interest"}

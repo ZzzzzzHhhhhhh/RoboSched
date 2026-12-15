@@ -1,8 +1,8 @@
 """Select a LIBERO execution configuration from complete, paired timing blocks.
 
-One resident model, a separate warm-up job, one fresh reference per block.
-Only simulator count, simulation profile and scheduling rule may vary. The
-reported choice is descriptive. Validate it on independent work before use.
+One resident model, a separate warm-up job and a reference in every block.
+Use a grid of widths and rules, or supply complete execution recipes.
+Validate the choice on independent work before deployment.
 """
 from __future__ import annotations
 
@@ -145,6 +145,8 @@ def main():
     mode.add_argument("--inspect", type=Path)
     mode.add_argument("--plan-only", action="store_true")
     cli.add_argument("--widths", help="Comma-separated worker counts to measure explicitly")
+    cli.add_argument("--recipes", type=Path,
+                     help="JSON list of complete execution settings, first entry is the reference")
     cli.add_argument("--anchor-workers", type=int, help="Fresh and cached worker count, default first width")
     cli.add_argument("--rules", default="split", help="Comma-separated scheduler names for optimized runs")
     cli.add_argument("--first", type=int, default=0)
@@ -156,14 +158,30 @@ def main():
     args = cli.parse_args()
     try:
         require(math.isfinite(args.time_margin_pct) and args.time_margin_pct >= 0, "Invalid time margin")
+        recipe_list = None
+        if args.recipes:
+            import recipes
+
+            require(not args.widths and args.anchor_workers is None and args.rules == "split",
+                    "Leave worker count and scheduling to the recipes")
+            recipe_list = recipes.normalize(json.loads(args.recipes.read_text()))
+
+        def report_for(path):
+            if recipe_list:
+                return recipes.summarize(path, recipe_list, args.time_margin_pct)
+            return summarize(path, args.time_margin_pct)
+
         if args.inspect:
             require(not args.args, "Use --inspect with a saved program only")
-            print(json.dumps(summarize(args.inspect, args.time_margin_pct), indent=2, allow_nan=False))
+            print(json.dumps(report_for(args.inspect), indent=2, allow_nan=False))
             return
-        require(args.widths, "Specify --widths with positive worker counts")
-        widths = list(map(int, args.widths.split(",")))
-        anchor = widths[0] if args.anchor_workers is None else args.anchor_workers
-        jobs = plan(widths, args.rules.split(","), args.first, args.episodes, args.blocks, anchor)
+        if recipe_list:
+            jobs = recipes.plan(recipe_list, args.first, args.episodes, args.blocks)
+        else:
+            require(args.widths, "Specify --widths with positive worker counts or supply --recipes")
+            widths = list(map(int, args.widths.split(",")))
+            anchor = widths[0] if args.anchor_workers is None else args.anchor_workers
+            jobs = plan(widths, args.rules.split(","), args.first, args.episodes, args.blocks, anchor)
         spec = json.dumps(jobs, indent=2)
         if args.plan_only:
             print(spec)
@@ -172,11 +190,19 @@ def main():
         reserved = {"--episodes", "--episode-start", "--scheduler", "--workers", "--simulation",
                     "--out", "--preload", "--fresh-reset", "--reuse-layouts", "--cull-meshes",
                     "--share-models", "--fast-physics", "--reference-runtime", "--single-build"}
+        if recipe_list:
+            reserved.update("--"+key.replace("_", "-") for key in recipes.DEFAULTS)
+            shared = {v.split("=")[0] for v in common}
+            require("--fingerprint-assets" in shared, "Recipe selection requires --fingerprint-assets")
+            if any(r["mesh_passes"] == "separate" for r in recipe_list):
+                require("--pass-library" in shared, "Supply a trusted --pass-library for separate passes")
         require(args.args[:1] == ["--"] and not any(v.split("=")[0] in reserved for v in common),
                 "Pass shared benchmark arguments after --. Leave simulation, worker count and jobs to the tuner")
         out = args.out.absolute()
         out.parent.mkdir(parents=True, exist_ok=True)
-        file = lambda ext: out.with_name(out.name + ext)
+        def file(ext):
+            return out.with_name(out.name + ext)
+
         require(not any(file(ext).exists() for ext in ("", ".wall", ".plan.json", ".report.json")),
                 "Use a new output path")
         with file(".plan.json").open("x") as f:
@@ -187,7 +213,7 @@ def main():
         wall = time.monotonic() - t
         with file(".wall").open("x") as f:
             f.write(f"{wall:.9f}\n")
-        report = json.dumps(summarize(out, args.time_margin_pct), indent=2, allow_nan=False)
+        report = json.dumps(report_for(out), indent=2, allow_nan=False)
         with file(".report.json").open("x") as f:
             f.write(report + "\n")
         print(report)

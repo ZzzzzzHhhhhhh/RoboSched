@@ -1,0 +1,6 @@
+[
+  {"name": "fresh", "simulation": "fresh", "scheduler": "split", "workers": 24},
+  {"name": "cached", "simulation": "cached", "scheduler": "split", "workers": 24},
+  {"name": "reuse", "simulation": "optimized", "scheduler": "split", "workers": 24},
+  {"name": "plan", "simulation": "optimized", "scheduler": "capacity", "workers": 24}
+]

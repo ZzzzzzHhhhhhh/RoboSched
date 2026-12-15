@@ -1,4 +1,4 @@
-"""Native Zero-Copy Dynamic Micro-Batching Policy Server & Client (pure stdlib core).
+"""Local dynamic micro-batching policy server and client (pure stdlib core).
 
 Enables two-line drop-in integration for ANY PyTorch / JAX / ONNX VLA policy without
 Docker, Ray, or third-party RPC dependencies:
@@ -7,13 +7,10 @@ Docker, Ray, or third-party RPC dependencies:
     serve_policy(my_act_batch_fn, socket_path="/tmp/vla.sock", max_batch_size=12)
 
 Key design properties for visual embodied-AI evaluation:
-1. Zero-copy POSIX Shared Memory (`multiprocessing.shared_memory`) frame passing:
-   High-resolution RGB frames (e.g. 2x 256x256x3 uint8) stay in pre-allocated SHM
-   slots; only ~150-byte JSON headers traverse the Unix Domain Socket.
-2. Adaptive micro-batch coalescing: collects concurrent observations within a small
-   window (`max_wait_ms`, default 3ms) and fires IMMEDIATELY when all active workers
-   have arrived or `max_batch_size` is reached—giving 3x-5x GPU throughput on 1 model
-   replica (~6 GiB VRAM) with near-zero queuing stall.
+1. RGB frames move through reusable shared-memory slots. The client copies in
+   and the server takes a snapshot before the client can reuse the slot.
+2. The ordinary collection window has a configurable timeout (default 3ms).
+   An optional closed-loop policy can wait longer if a whole call can be saved.
 3. Hot checkpoint reload (`op="reload"`): lets RoboSched's Continuous Sweep keep all
    simulator workers warm across checkpoints while swapping only policy weights.
 4. Built-in batch-size telemetry (`op="stats"`): tracks B(t) distribution and latency
@@ -23,6 +20,7 @@ Key design properties for visual embodied-AI evaluation:
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import socket
@@ -189,6 +187,74 @@ class ServiceWindow(ReturnWindow):
         return min(hard, end)
 
 
+class CycleWindow(ReturnWindow):
+    """Wait for a group of returning simulators when it can remove a whole call.
+
+    With n known live clients, B slots and w requests in hand, sending now
+    takes 1+ceil((n-w)/B) calls to serve everyone once. Holding until at least
+    n-(ceil(n/B)-1)*B clients are ready can reduce this to ceil(n/B).
+    This local calculation ignores future episode completions. A separate
+    cap relative to *opening* a batch limits time spent intentionally idle.
+    """
+
+    def __init__(self, capacity, extra_s):
+        super().__init__()
+        self.capacity = capacity
+        self.extra_s = extra_s
+        self.services = deque(maxlen=32)
+        self.joined = self.extended = self.ends = 0
+        self.opened = None
+
+    def observe(self, batch, start, finish):
+        super().observe(batch, start, finish)
+        self.services.append(finish - start)
+        if self.opened is not None and len(batch) >= self.target:
+            self.joined += 1
+        self.opened = None
+
+    def forget(self, client):
+        if self.replies.pop(client, None) is not None:
+            self.ends += 1
+
+    def deadline(self, batch, opened, limit):
+        fallback = super().deadline(batch, opened, limit)
+        w, width = len(batch), self.capacity
+        if w >= width or len(self.gaps) < 4 or len(self.services) < 2:
+            return fallback
+        service = median(self.services)
+        if service <= 0:
+            return fallback
+        # Estimate only from same-episode trips, ignoring very stale sockets.
+        gaps = sorted(self.gaps)
+        typical = gaps[len(gaps)//2]
+        high = gaps[3*len(gaps)//4]
+        slack = min(0.10*service, max(0.005, 0.15*typical, high - typical))
+        occupied = {r.client for r in batch}
+        returns = []
+        for client, (sent, _, cadence) in self.replies.items():
+            if client in occupied:
+                continue
+            eta = sent + (0.5*high + 0.5*(cadence or high)) + slack
+            if eta >= opened - slack:
+                returns.append(eta)
+        n = w + len(returns)
+        calls = (n + width - 1)//width
+        target = n - (calls - 1)*width
+        if w >= target or typical >= calls*service:
+            return fallback
+        # Do not pay for only part of the missing group. If all clients fit
+        # into one batch, this also repairs two alternating partial batches.
+        end = sorted(returns)[target - w - 1]
+        cap = opened + min(self.extra_s, service*(0.85 if calls == 1 else 0.40))
+        if end > cap or end <= max(opened, fallback):
+            return fallback
+        if self.opened != opened:
+            self.extended += 1
+            self.opened = opened
+            self.target = target
+        return end
+
+
 class MicroBatchPolicyServer:
     """Unix-domain-socket + POSIX-SHM dynamic micro-batching inference server."""
 
@@ -206,6 +272,7 @@ class MicroBatchPolicyServer:
         bucket_key_fn: Callable[[dict[str, Any]], Any] | None = None,
         service_wait: bool = False,
         record_timing: bool = False,
+        cycle_wait_ms: float = 0.0,
     ) -> None:
         self.act_batch_fn = act_batch_fn
         self.socket_path = Path(socket_path)
@@ -219,6 +286,13 @@ class MicroBatchPolicyServer:
             if not adaptive_wait or bucket_key_fn is not None:
                 raise ValueError("Service waits require adaptive waits and one eligible request class")
             self._window = ServiceWindow(self.max_batch_size)
+        if not 0.0 <= cycle_wait_ms <= 5000 or not math.isfinite(cycle_wait_ms):
+            raise ValueError("Invalid cycle collection cap")
+        if cycle_wait_ms:
+            if not adaptive_wait or service_wait or bucket_key_fn is not None:
+                raise ValueError("Cycle waits require one class, adaptive waits and no service waits")
+            self._window = CycleWindow(self.max_batch_size, cycle_wait_ms/1000.0)
+        self._cycle_wait_ms = cycle_wait_ms
         self._timing = deque(maxlen=20000) if record_timing else None
         self._collect_s = 0.0
         self._prediction_batches = 0
@@ -323,7 +397,11 @@ class MicroBatchPolicyServer:
                         nxt = self._req_queue.get_nowait()
                     except queue.Empty:
                         predicted = len(self._window.gaps) >= 3
-                        deadline = self._window.deadline(batch, opened, self.max_wait_s)
+                        if self._cycle_wait_ms:
+                            with self._stats_lock:  # paired with episode_end and disconnect
+                                deadline = self._window.deadline(batch, opened, self.max_wait_s)
+                        else:
+                            deadline = self._window.deadline(batch, opened, self.max_wait_s)
                     else:
                         if nxt is None:
                             self._stop.set()
@@ -426,6 +504,11 @@ class MicroBatchPolicyServer:
                         _send_msg(conn, {"ok": False, "error": pending.error})
                     else:
                         _send_msg(conn, pending.response or {"ok": True, "action": None})
+                elif op == "episode_end":
+                    with self._stats_lock:
+                        if isinstance(self._window, CycleWindow):
+                            self._window.forget(client)
+                    _send_msg(conn, {"ok": True})
                 elif op == "reload":
                     ckpt = str(req.get("checkpoint", ""))
                     force = bool(req.get("force", False))
@@ -464,6 +547,8 @@ class MicroBatchPolicyServer:
             except Exception:
                 pass
             with self._stats_lock:
+                if isinstance(self._window, CycleWindow):
+                    self._window.forget(client)
                 self._active_clients = max(0, self._active_clients - 1)
 
     def _accept_loop(self) -> None:
@@ -527,6 +612,9 @@ class MicroBatchPolicyServer:
                 "batches": self._batches,
                 "adaptive_wait": self._window is not None,
                 "service_wait": isinstance(self._window, ServiceWindow),
+                "cycle_wait_ms": self._cycle_wait_ms,
+                **({"cycle_extended": self._window.extended, "cycle_joined": self._window.joined,
+                    "cycle_ends": self._window.ends} if isinstance(self._window, CycleWindow) else {}),
                 **({"batch_timing": list(self._timing)} if self._timing is not None else {}),
                 "collect_s": round(self._collect_s, 5),
                 "gap_samples": self._window.gap_samples if self._window else 0,
@@ -548,7 +636,7 @@ class MicroBatchPolicyServer:
 
 
 class MicroBatchPolicyClient:
-    """Zero-copy POSIX Shared-Memory client talking to a local MicroBatchPolicyServer."""
+    """Shared-memory client talking to a local MicroBatchPolicyServer."""
 
     def __init__(self, socket_path: str | Path, *, timeout_s: float = 60.0) -> None:
         self.socket_path = Path(socket_path)
@@ -583,7 +671,7 @@ class MicroBatchPolicyClient:
         frames: dict[str, Any] | None = None,
         expected_checkpoint: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Submit one observation (optionally with zero-copy SHM image frames) for batched inference."""
+        """Submit one observation with optional shared-memory image frames."""
         shm_meta: dict[str, dict[str, Any]] = {}
         if frames:
             for key, arr in frames.items():
@@ -615,6 +703,12 @@ class MicroBatchPolicyClient:
         if not resp.get("ok"):
             raise RuntimeError(f"MicroBatchPolicyServer error: {resp.get('error')}")
         return resp
+
+    def end_episode(self) -> None:
+        """Tell a cycle-aware server to stop expecting this episode's next request."""
+        _send_msg(self._sock, {"op": "episode_end"})
+        if not _recv_msg(self._sock).get("ok"):
+            raise RuntimeError("Policy server did not acknowledge episode completion")
 
     def reload_checkpoint(self, checkpoint_path: str | Path) -> dict[str, Any]:
         _send_msg(self._sock, {"op": "reload", "checkpoint": str(checkpoint_path)})

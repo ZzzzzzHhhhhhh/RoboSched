@@ -557,6 +557,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
         if slot.env.env.done and steps < max_steps:
             raise RuntimeError("Unexpected simulator termination before the evaluation limit")
 
+    if os.environ.get("EXP_CYCLE_WAIT") == "1":
+        client.end_episode()
     elapsed_s = time.perf_counter() - t_ep0
     record_id = f"{ctx.item_id}-r0"
     # Feed the same accounting as the native worker to the v8 estimator.

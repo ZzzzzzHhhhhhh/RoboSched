@@ -56,6 +56,7 @@ def main():
     ap.add_argument("--wait-ms", type=float, default=15)
     ap.add_argument("--adaptive-wait", action="store_true")
     ap.add_argument("--service-wait", action="store_true")
+    ap.add_argument("--cycle-wait-ms", type=float, default=0.0)
     ap.add_argument("--pi05", action="store_true")
     args = ap.parse_args()
     t0 = time.monotonic()
@@ -101,6 +102,7 @@ def main():
         max_wait_ms=args.wait_ms,
         adaptive_wait=args.adaptive_wait,
         service_wait=args.service_wait,
+        cycle_wait_ms=args.cycle_wait_ms,
         record_timing=True,
         initial_checkpoint=str(current),
         reload_fn=switch,

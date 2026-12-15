@@ -146,6 +146,8 @@ def main():
         required=True,
     )
     parser.add_argument("--adaptive-wait", action="store_true")
+    parser.add_argument("--cycle-wait-ms", type=float, default=0.0,
+                        help="Additional collection policy with a cap from window open (0 disables)")
     parser.add_argument("--service-wait", action="store_true",
                         help="Use expected additional service share to price coalescing delays")
     parser.add_argument(
@@ -182,7 +184,9 @@ def main():
         return ["taskset", "-c", ",".join(map(str, cpus)), *command]
 
     shared = args.pipeline == "shared"
-    if args.service_wait:
+    if not 0 <= args.cycle_wait_ms <= 5000 or (args.cycle_wait_ms and args.service_wait):
+        parser.error("Cycle waiting needs a cap from 0 to 5000 ms and no service waiting")
+    if args.service_wait or args.cycle_wait_ms:
         args.adaptive_wait = True
     if args.episode_start < 0 or args.episodes <= 0 or args.episode_start + args.episodes > 50:
         parser.error("LIBERO needs a nonempty range of initial states within 0..49")
@@ -287,6 +291,7 @@ def main():
             EXP_SOCK_DIR=temp,
             EXP_REPLICAS=str(args.replicas),
             EXP_BATCH_CAPACITY=str(args.batch),
+            EXP_CYCLE_WAIT="1" if args.cycle_wait_ms else "0",
             EXP_RESET_FRAMES="1" if args.reference_runtime else "0",
             EXP_CHUNK_CAMERA="1",
             EXP_CLEAN_SOFT_RESET="0" if args.fresh_reset else "1",
@@ -437,6 +442,8 @@ def main():
                     command.append("--adaptive-wait")
                 if args.service_wait:
                     command.append("--service-wait")
+                if args.cycle_wait_ms:
+                    command.extend(["--cycle-wait-ms", str(args.cycle_wait_ms)])
                 log = files.enter_context(
                     (out / ("server.log" if not lane else f"server_{lane}.log")).open(
                         "w"

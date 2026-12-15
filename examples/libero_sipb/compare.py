@@ -274,6 +274,11 @@ def read_run(path):
         )
         require(srv.get("service_wait", False) == args.get("service_wait", False),
                 "Service wait mismatch")
+        require(srv.get("cycle_wait_ms", 0) == args.get("cycle_wait_ms", 0),
+                "Cycle wait mismatch")
+        if args.get("cycle_wait_ms"):
+            require(0 <= srv["cycle_joined"] <= srv["cycle_extended"] <= srv["batches"]
+                    and 0 <= srv["cycle_ends"] <= srv["requests"], "Invalid cycle counts")
     if args.get("adaptive_wait"):
         samples = sum(x["server"].get("gap_samples", 0) for x in lanes)
         require(samples > 0 or valid == len(rows), "No within-episode timing samples")
@@ -347,7 +352,7 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
             cfg["args"].pop("single_build", None)
     if include_wait:
         for cfg in (a, b):
-            for flag in ("service_wait", "adaptive_wait", "wait_ms"):
+            for flag in ("service_wait", "adaptive_wait", "wait_ms", "cycle_wait_ms"):
                 cfg["args"].pop(flag, None)
     if include_simulation:
         # The rasterizer and sample count remain part of the strict protocol.

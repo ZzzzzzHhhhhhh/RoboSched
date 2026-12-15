@@ -159,4 +159,3 @@ def pack_slots(queries: Iterable[int], workers: int) -> Placement:
     floor = _floor([q[i] for i in order], k)
     loss = max(x-y for x, y in zip(prefix, floor))
     return Placement(tuple(tuple(row) for row in groups), loads, floor, loss)
-

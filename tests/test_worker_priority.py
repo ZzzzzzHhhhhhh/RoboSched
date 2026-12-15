@@ -75,4 +75,3 @@ class TestPriority(unittest.TestCase):
             self.assertGreater(cpu["cpu_ns"], 0)
             if sys.platform == "linux":
                 check_batch_cpu(dict(worker_nice=0, base_nice=os.getpriority(os.PRIO_PROCESS, 0)), stats)
-

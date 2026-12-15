@@ -157,4 +157,3 @@ def latest_opening(warm: Iterable[int], additional: int, width: int,
     # Every h+1-call chain must finish in the last partial round. If the
     # warm chains alone exhaust it, the new one must finish a round earlier.
     return ticks - 1 - (q-1)*d - (tail if tied == b*tail else 0)
-

@@ -108,4 +108,3 @@ class SlotWorkTests(unittest.TestCase):
         for q, k in product(([], [0], [2.0], [True]), (0, 1)):
             with self.assertRaises(ValueError):
                 pack_slots(q, k)
-

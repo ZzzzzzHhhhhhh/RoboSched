@@ -95,4 +95,3 @@ class TestSlotQueue(unittest.TestCase):
             with self.assertRaises(ValueError):
                 MicroBatchPolicyServer(list, socket_path="t", initial_checkpoint="x", episode_count=3,
                                        batch_order=mode, order_workers=k)
-

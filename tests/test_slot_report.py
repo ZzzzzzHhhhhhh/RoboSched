@@ -44,4 +44,3 @@ class TestSlotReport(unittest.TestCase):
         self.assertGreater(example["fixed_placement_us"], 90)
         self.assertEqual(example["fixed_debt"], 1)
         self.assertFalse(no_idle([19, 1, 2], 2, 5, 0)["attainable"])
-

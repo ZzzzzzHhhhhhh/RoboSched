@@ -80,4 +80,3 @@ class TestRecipes(unittest.TestCase):
         b["arm0"]["exact"] = False
         with self.assertRaises(ValueError):
             rank(entries, [a, b])
-

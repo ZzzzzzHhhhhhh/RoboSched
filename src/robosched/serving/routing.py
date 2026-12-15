@@ -224,4 +224,3 @@ class RoutedClient:
                 client.close()
         finally:
             self.book.close()
-

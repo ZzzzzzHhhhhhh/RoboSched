@@ -186,4 +186,3 @@ def summarize(folder: Path, recipes, tolerance_pct=0.0):
                 comparisons=checked, adapter=common["args"]["adapter"], cpus=common["cpus"],
                 devices=common["runtime"]["device_uuid"], assets_sha256=common["protocol"]["assets_sha256"],
                 warning="Timings exclude initial model loading. Recheck on an independent manifest before use.")
-

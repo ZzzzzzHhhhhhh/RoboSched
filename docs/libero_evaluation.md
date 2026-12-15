@@ -1,0 +1,51 @@
+# One local checkpoint, four suites, one result
+
+The [single-command evaluator](../examples/libero_sipb/evaluate.py) runs all ten tasks in each of LIBERO Spatial, Object, Goal and Long. Each task uses initial states 0 through 49 by default. The primary result always includes the entire requested grid. It uses Linux OSMesa and the native GR00T N1.7 LIBERO Panda adapter, one local checkpoint, width 8, padded length 160, a replanning horizon of 8 and ten settling steps. This is a source-checkout example. The scheduler itself does not install simulator, model or rendering dependencies.
+
+## Prerequisites
+
+Use trusted weights, dataset files and a trusted local installation. No files are downloaded. The simulator interpreter needs LIBERO, its configuration and assets, NumPy, robosuite 1.4.0 and a supported MuJoCo build (3.2.3 or 3.3.2 in these experiments). The policy interpreter needs the compatible GR00T N1.7 checkout, a local Cosmos-Reason2-2B backbone, its model dependencies and RoboScope Kit. A [community four-suite checkpoint](https://huggingface.co/twanghcmut/GR00T-N1.7-LIBERO-4suite-combined) and [NVIDIA's per-suite release](https://huggingface.co/nvidia/GR00T-N1.7-LIBERO) have different scopes. Choose a checkpoint covering the requested tasks. This runner uses the former protocol.
+
+Run from the RoboSched checkout. Set the two Python executable paths as well as `LIBERO_ROOT`, `LIBERO_CONFIG_PATH`, `GR00T_REPO_PATH`, `ROBOSCOPE_KIT_SRC`, `GR00T_QWEN3_BACKBONE_PATH` and `CHECKPOINT` for your installation. Use absolute paths. `LIBERO_ROOT` contains the `libero` package. `LIBERO_CONFIG_PATH/config.yaml` must already exist. `ROBOSCOPE_KIT_SRC` points to the package's `src` directory. Select an assigned physical GPU index and an allowed CPU mask. The runner inherits the mask. It rejects a selected index missing from a numeric `CUDA_VISIBLE_DEVICES` list. UUID and remapped device masks need a site-specific launcher. Load any required system OSMesa libraries first.
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD/examples:$LIBERO_ROOT:$ROBOSCOPE_KIT_SRC"
+export LIBERO_CONFIG_PATH GR00T_REPO_PATH ROBOSCOPE_KIT_SRC GR00T_QWEN3_BACKBONE_PATH
+taskset -c "$CPU_SET" "$SIM_PY" examples/libero_sipb/evaluate.py \
+  --policy-python "$POLICY_PY" --checkpoint "$CHECKPOINT" --gpu "$GPU" \
+  --workers 24 --episodes 1 --out results/smoke
+```
+
+This first invocation runs 40 primary episodes and independently reruns all 40 from fresh environment instances. Use a new destination each time. Remove `--episodes 1` for a full 2,000-episode primary evaluation. Use an outer wall clock to include command startup, reporting and teardown.
+
+```bash
+/usr/bin/time -f '%e %U %S %M' -o full.wall taskset -c "$CPU_SET" \
+  "$SIM_PY" examples/libero_sipb/evaluate.py \
+  --policy-python "$POLICY_PY" --checkpoint "$CHECKPOINT" --gpu "$GPU" \
+  --out results/full
+PYTHONPATH=src python examples/libero_sipb/evaluate.py --inspect results/full
+```
+
+**The default also reruns the full grid.** This costs a second set of policy calls. The same loaded checkpoint serves both jobs with separate sockets, fresh counters, independent simulator pools and the same per-query seeds. The first job includes checkpoint startup. The second uses the resident policy. Dividing these two times would confound startup and runtime differences. `program_seconds` counts the two submissions, the first result check, and closing the session. `primary_seconds` counts just the first submission. The report never credits a saved rerun as an evaluation speedup.
+
+The portable setting enables capacity-aware assignment, shared preparation, compatible layout reuse, controller-stage physics reuse and conservative visibility checks. It requires no additional compiled rendering module. For a supported processor, `--profile overlap` enables shared controller reads, dense CPU image packing and preparation of the next full batch during the current call. `--pass-library /absolute/path/draw.so` enables separate direct and reflected visibility checks for the primary run. Use only a library produced by [the pinned build](../examples/libero_sipb/mesa/build.py) against the same local OSMesa and MuJoCo version. `--lp-threads 0` disables the llvmpipe thread pool for the primary run. Check these options on the actual target system. The reference uses the original input layout, serial preparation, stock controller, two llvmpipe threads and a fresh hard-reset environment every episode. It retains the policy adapter and observation cadence. A separate [stock replay](stock_replay.md) checks the simulator without this wrapper.
+
+## How to read the verification scope
+
+* `--verify all` is the default. Only `scope=all` and `trajectory_verified=true` indicate a full paired match. The checker compares each episode's two RGB views, observed robot signals, policy requests, CPU model inputs, full reply chunks, executed controls, state digests, rewards, terminal flags, lengths and outcome.
+* `--verify 1` samples one initial state per task after recording all primary results. Larger integers choose that many states per task without replacement. A total of 40 checks in a full run leaves 1,960 unchecked. A passing subset has `selection_verified=true` and `trajectory_verified=false`. Any observed disagreement exits nonzero.
+* `--verify 0` runs just the requested evaluation. No equality claim is made. The action records remain available for later simulator checks.
+
+`result.json` separates the primary task scores from the checks. `draw.json` contains the primary evidence digest and the subset ranks. `run/primary` stores the actual manifest, per-episode records, timings and service traces. `run/reference` exists only when requested. Inspection recomputes the result from the saved evidence and requires no simulator or GPU. The hashes check internal consistency of trusted logs. They are not digital signatures.
+
+## Exact conditional limit for a zero-discrepancy sample
+
+Suppose there are $g$ equal-sized tasks with $n$ initial states per task. The set of discrepant pairs must be fixed independently of the audit draw. Select $k$ states independently and uniformly without replacement in each task. Given $d_i$ differences in task $i$, the chance of missing every difference is
+$$
+\prod_i\frac{\binom{n-d_i}{k}}{\binom{n}{k}}.
+$$
+The ratio of consecutive factors in a single task is $(n-d_i-k)/(n-d_i)$ while positive. This decreases with $d_i$. Moving a discrepancy from a task with a higher count to one with at least two fewer cannot reduce the product. Thus at fixed total $D=ag+r$, the worst case puts $a+1$ discrepancies in $r$ tasks and $a$ in every other task. The [implementation](../src/robosched/core/spotcheck.py) uses exact integer ratios and inverts this nonincreasing probability at 0.05. With no differences observed, use the largest $D$ whose miss probability exceeds 0.05. On any observed discrepancy, the runner rejects the pair and provides no such limit. This gives one-sided coverage under the stated assumption.
+
+For 40 tasks, 50 states each and one draw per task, even a perfect sample leaves a conditional upper limit of 144 discrepancies. With five draws per task the limit is 28. If failures depend on batch composition, machine load, or the sampled schedule, a fixed discrepancy set may not exist. Use the observed coverage only in that case. The limit is neither a per-episode guarantee nor evidence about other model versions.
+
+This is a fixed-size check. [SUITE](https://arxiv.org/abs/1809.04235) handles stratified auditing with nuisance allocations in a different application. [Finite-population sequential auditing](https://www.mdpi.com/2227-7390/14/18/3427) addresses sequential release decisions. This check uses neither early stopping nor adaptive peeking.

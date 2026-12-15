@@ -13,6 +13,7 @@ from math import ceil, floor, sqrt
 from statistics import median
 
 from .adaptive import Controller
+from .occupancy import Occupancy
 
 
 def cached(queue, slot, key):
@@ -60,9 +61,20 @@ def warm_capacity(deadline, duration, releases):
 class HorizonController(Controller):
     """Charge whole service calls, previous setup and replica contention in seconds."""
 
-    def __init__(self, *, capacity=False):
+    def __init__(self, *, capacity=False, occupancy=False):
         super().__init__(joint=True)
-        self.capacity = capacity
+        self.capacity = capacity or occupancy
+        self.populations = defaultdict(Occupancy) if occupancy else None
+
+    def forget(self, node_id):
+        super().forget(node_id)
+        if self.populations is not None:
+            self.populations.pop(node_id, None)
+
+    def observe(self, node, result, lease, routes):
+        super().observe(node, result, lease, routes)
+        if self.populations is not None and node.replicas == 1:
+            self.populations[node.node_id].observe(result.get("metadata"), node.active_checkpoint)
 
     def dispatch(self, queue, node, estimator, now, idle, groups, want, bind, emit):
         nid, lanes = node.node_id, max(1, node.replicas)
@@ -75,8 +87,24 @@ class HorizonController(Controller):
         active = Counter(queue.key(iid) for iid in queue.routes)
         local = {slot: iid for iid, slot in queue.routes.items() if slot[0] == nid}
         busy = Counter(w % lanes for _, w in local)
+        admission = {}
+        if self.populations is not None and lanes == 1 and groups:
+            checkpoint = next(iter(groups))[0]
+            admission = self.populations[nid].target(
+                checkpoint, len(local) + len(idle), sum(len(queue.pending[k]) for k in groups)
+            )
+            want = min(want, max(0, admission["admit"] - len(local)))
+            if not want:
+                return
         # Only lanes and slots actually offered in this pull may be assigned.
-        eligible = sorted(idle, key=lambda s: (not queue.sim_cache.get(s), busy[s[1] % lanes], s[1]))[:want]
+        if admission:
+            # When admitting a subset, prioritize warm compatible contexts
+            # over stale cache entries and over opening an extra process.
+            eligible = sorted(idle, key=lambda s: (
+                queue.resident.get(s) not in groups, not queue.sim_cache.get(s), s[1]
+            ))[:want]
+        else:
+            eligible = sorted(idle, key=lambda s: (not queue.sim_cache.get(s), busy[s[1] % lanes], s[1]))[:want]
         population = busy + Counter(w % lanes for _, w in eligible)
 
         def cost(units, lane):
@@ -173,7 +201,7 @@ class HorizonController(Controller):
                           **(dict(target_s=target, owner_slots=spare, pending=len(queue.pending[key]))
                              if self.capacity else {}),
                           active=active[key], lane=lane, lane_work_s=load[lane],
-                          batch_curve=curve.trace() if curve else None))
+                          batch_curve=curve.trace() if curve else None, **admission))
             active[key] += 1
             load[lane] += duration + setup
             release[key].append(duration + setup)

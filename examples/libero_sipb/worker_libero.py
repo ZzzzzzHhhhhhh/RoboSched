@@ -34,6 +34,7 @@ from libero.libero import get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
 
 from robosched.backends.libero_boot import install_model_template
+from robosched.core.occupancy import missed_starts
 from robosched.serving.microbatch import MicroBatchPolicyClient
 from robosched.worker import EpisodeContext, run_worker_loop
 
@@ -486,6 +487,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
     use_slots = int(os.environ.get("EXP_SIM_SLOTS", "0")) > 0
     turn_limit = (max_steps + replan_steps - 1) // replan_steps
     queue_s = 0.0
+    previous_reply = None
+    missed = 0
 
     for step_i in range(max_steps):
         if not action_queue:
@@ -518,6 +521,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             )
 
             tp0 = time.perf_counter()
+            if previous_reply is not None:
+                missed += missed_starts(tp0 - previous_reply, service_times[-1])
             if not queries:
                 first_request_s = tp0
             resp = client.act(
@@ -532,7 +537,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
                 expected_checkpoint=ctx.checkpoint,
                 sim_turn=(ctx.group_id, queries + 1, turn_limit) if use_slots else None,
             )
-            waits.append(time.perf_counter() - tp0)
+            previous_reply = time.perf_counter()
+            waits.append(previous_reply - tp0)
             if use_slots:
                 queue_s += resp["sim_wait_s"]
             if not queries:
@@ -603,6 +609,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
                 "queries": queries,
                 "width": int(os.environ["EXP_BATCH_CAPACITY"]),
                 "stride": replan_steps,
+                "missed_starts": missed,
+                "gap_count": max(0, queries - 1),
                 "service_s": sum(service_times) / max(queries, 1),
                 "batch_equivalents": sum(1.0 / b for b in batches),
                 "sim_s": t_sim_s,

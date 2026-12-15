@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from robosched import __version__
+from robosched.core.affinity import AFFINITY_TAILS
 from robosched.cli.pairs import audit_pairs
 from robosched.cli.analyze import format_gantt, format_profile, print_analysis
 from robosched.cli.doctor import run_doctor
@@ -100,8 +101,8 @@ def _add_common_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cost-cache", type=Path, default=None)
     p.add_argument("--min-steal-gain-s", type=float, default=None)
     p.add_argument("--locality-block-size", type=int, default=None)
-    p.add_argument("--affinity-tail", choices=("split", "wait", "adaptive", "joint", "horizon", "capacity", "staged"), default=None,
-                   help="Worker affinity. Capacity also checks how many pending episodes resident workers can finish")
+    p.add_argument("--affinity-tail", choices=AFFINITY_TAILS, default=None,
+                   help="Capacity estimates resident work. Occupancy also controls concurrent admissions")
     p.add_argument("--rebalance-interval-s", type=float, default=None)
     p.add_argument("--speculative-tail", action="store_true", default=None)
     p.add_argument("--speculative-mode", choices=SPECULATIVE_MODES, default=None)

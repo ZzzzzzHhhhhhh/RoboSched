@@ -23,6 +23,7 @@ import urllib.error
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
+from robosched.core.affinity import HORIZON_TAILS
 
 from robosched.backends.base import EvalBackend, load_python_backend
 from robosched.backends.command import CommandBackend
@@ -315,7 +316,7 @@ def run_python_agent(
                                 {"node_id": node_id, "want": min(need, len(free_workers)),
                                  "block": not inflight, "bounded": True,
                                  "progress": _progress_snapshot()
-                                 if reg.get("affinity_tail") in ("joint", "horizon", "capacity") and inflight else None},
+                                 if reg.get("affinity_tail") in ("joint", *HORIZON_TAILS) and inflight else None},
                                 auth_token=auth_token,
                             )
                         except urllib.error.URLError:
@@ -711,7 +712,7 @@ def run_roboscope_agent(
             data["target_concurrency"] = min(probe.target, _active_limit())
         return data
 
-    adaptive = reg.get("affinity_tail") in ("adaptive", "joint", "horizon", "capacity")
+    adaptive = reg.get("affinity_tail") in ("adaptive", "joint", *HORIZON_TAILS)
 
     def _roboscope_progress_snapshot() -> dict[str, list[Any]]:
         snap: dict[str, list[Any]] = {}

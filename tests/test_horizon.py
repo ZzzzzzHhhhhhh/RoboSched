@@ -132,7 +132,8 @@ class HorizonTest(unittest.TestCase):
 
     def test_fill_and_drain_preserve_coverage_under_scrambled_completions(self):
         rnd = random.Random(81)
-        for width, replicas, rule in itertools.product((1, 4, 12, 65), (1, 2), ("capacity", "horizon")):
+        for width, replicas, rule in itertools.product(
+                (1, 4, 12, 65), (1, 2), ("capacity", "horizon", "occupancy")):
             if replicas > width:
                 continue
             q, n, e = example(("ccabb"*27), concurrency=width, replicas=replicas, a=82, b=203, c=71)

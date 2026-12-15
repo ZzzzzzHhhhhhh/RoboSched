@@ -279,6 +279,10 @@ def read_run(path):
             ),
             "Worker and server batch accounting disagree",
         )
+        if rule == "occupancy" or any("gap_count" in s for s in service):
+            require(all(s["gap_count"] == s["queries"] - 1
+                        and type(s["missed_starts"]) is int and 0 <= s["missed_starts"] <= 64 * s["gap_count"]
+                        for s in service), "Invalid return timing accounting")
     lanes = stats.get("replicas", [stats])
     require(len(lanes) == args.get("replicas", 1), "Replica count mismatch")
     require(sum(r["server"]["requests"] for r in lanes) == valid

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from robosched import profiling
+from robosched.core.affinity import AFFINITY_TAILS
 from robosched.backends.base import EvalBackend, load_python_backend
 from robosched.backends.command import CommandBackend
 from robosched.backends.persistent_cmd import PersistentCommandBackend
@@ -79,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cost-cache", type=Path, default=None)
     parser.add_argument("--min-steal-gain-s", type=float, default=0.5)
     parser.add_argument("--locality-block-size", type=int, default=2)
-    parser.add_argument("--affinity-tail", choices=("split", "wait", "adaptive", "joint", "horizon", "capacity", "staged"), default="split")
+    parser.add_argument("--affinity-tail", choices=AFFINITY_TAILS, default="split")
     parser.add_argument("--rebalance-interval-s", type=float, default=15.0)
     parser.add_argument("--speculative-tail", action="store_true")
     parser.add_argument("--speculative-mode", choices=SPECULATIVE_MODES, default=None)

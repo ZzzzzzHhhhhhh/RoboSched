@@ -98,6 +98,8 @@ def protocol(args):
 
 
 def main(argv=None, *, session=None):
+    from robosched.core.affinity import AFFINITY_TAILS
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--adapter", choices=["native", "head", "pi05"], required=True)
     parser.add_argument("--policy-python", required=True)
@@ -150,7 +152,7 @@ def main(argv=None, *, session=None):
                         help="Skip meshes outside the direct and reflected OSMesa views")
     parser.add_argument(
         "--scheduler",
-        choices=["fifo", "split", "adaptive", "wait", "joint", "horizon", "capacity", "staged"],
+        choices=["fifo", *AFFINITY_TAILS],
         required=True,
     )
     parser.add_argument("--adaptive-wait", action="store_true")

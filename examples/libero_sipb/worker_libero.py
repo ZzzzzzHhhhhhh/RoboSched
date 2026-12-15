@@ -528,6 +528,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
     queue_s = 0.0
     previous_reply = None
     missed = 0
+    return_us = []
 
     for step_i in range(max_steps):
         if not action_queue:
@@ -561,7 +562,9 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
 
             tp0 = time.perf_counter()
             if previous_reply is not None:
-                missed += missed_starts(tp0 - previous_reply, service_times[-1])
+                gap = tp0 - previous_reply
+                missed += missed_starts(gap, service_times[-1])
+                return_us.append(round(1_000_000 * gap))
             if not queries:
                 first_request_s = tp0
             resp = client.act(
@@ -661,6 +664,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
                 "stride": replan_steps,
                 "missed_starts": missed,
                 "gap_count": max(0, queries - 1),
+                "return_us": return_us,
                 "service_s": sum(service_times) / max(queries, 1),
                 "batch_equivalents": sum(1.0 / b for b in batches),
                 "sim_s": t_sim_s,

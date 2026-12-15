@@ -96,6 +96,24 @@ def check_identity(manifest, entries):
     return specs
 
 
+def check_returns(proto, rows):
+    """The final action chunk has no next request. Exclude it from the return curve."""
+    if "return_clock" not in proto and not any(
+            "return_us" in x["metadata"]["robosched_service"] for x in rows):
+        return
+    require(proto.get("return_clock") == "reply-to-request-us-v1", "Unexpected return timing protocol")
+    for row in rows:
+        meta = row["metadata"]
+        span = meta["robosched_clock"]
+        stats = meta["robosched_service"]
+        gaps = stats.get("return_us")
+        require(type(gaps) is list and len(gaps) == stats["gap_count"] == stats["queries"]-1
+                and all(type(g) is int and g >= 0 for g in gaps)
+                and sum(gaps) * 1e-6 + meta["inference_wait_s"]
+                <= span["end"] - span["request"] + (1+len(gaps))*1e-6,
+                "Incomplete or impossible return intervals")
+
+
 def check_mesh_passes(args, rows):
     """Tie every episode, including fallback frames, to one requested renderer."""
     library = args.get("pass_library")
@@ -378,6 +396,7 @@ def read_run(path):
         "Batch counters disagree",
     )
     service = [row["metadata"]["robosched_service"] for row in rows]
+    check_returns(proto, rows)
     if "pipeline" in args:
         # Each batch contributes exactly one unit, spread over real requests.
         require(

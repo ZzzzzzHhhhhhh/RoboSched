@@ -150,6 +150,7 @@ def protocol(args):
         "simulator_versions": runtime,
         "state_audit": "mjSTATE_INTEGRATION-v1",
         "exchange_audit": "bidirectional-sha256-v1",
+        "return_clock": "reply-to-request-us-v1",
         "chunk_camera": True,
         "data_revision": args.revision,
         "code": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files},

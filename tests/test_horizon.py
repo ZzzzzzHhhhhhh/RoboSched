@@ -25,7 +25,7 @@ def example(names="abc", replicas=1, concurrency=3, **priors):
 class HorizonTest(unittest.TestCase):
     def test_late_long_chains_brought_forward_even_with_multiple_warm_hints(self):
         q, n, e = example("abc", a=60, b=250, c=90)
-        q.sim_cache[("n", 0)] = ("suite", ("a", "b"))
+        q.sim_cache[("n", 0)] = (("suite", "a"), ("suite", "b"))
         q.resident[("n", 0)] = ("default", "suite", "a")
         rows = []
         self.assertEqual(q.reserve("n", 1, 1, "default", node=n, estimator=e, emit=rows.append),

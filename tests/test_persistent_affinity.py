@@ -33,6 +33,21 @@ def two_models():
 
 
 class PersistentRoutes(unittest.TestCase):
+    def test_explicit_cross_suite_cache_never_matches_an_unrelated_group(self):
+        items = {str(i): dict(checkpoint_id="a", suite_id=suite, group_id=g, ordinal=i)
+                 for i, (suite, g) in enumerate([("s", "a"), ("s", "b"), ("t", "b")])}
+        for hint, expected in [
+            ([["s", "a"], ["t", "b"]], ("2", "hit")),
+            ([["t", "b"]], ("1", "cold")),
+            ([["s", "a"], ["t", "b"], ["s", "a"]], ("1", "cold")),
+            ([["s", "a"], ["b"]], ("1", "cold")),
+        ]:
+            q = AffinityQueue(items)
+            q.load(items)
+            q.reserve("n", 1, 1, "a")
+            q.complete("0", {"robosched_env_cache_v2": hint})
+            self.assertEqual(q.reserve("n", 1, 1, "a")[0][1:], expected)
+
     def test_stage_barrier_drains_even_if_next_suite_has_idle_workers(self):
         items = {str(i): dict(checkpoint_id="a", suite_id="one" if i < 2 else "two",
                               group_id=str(i), ordinal=i) for i in range(5)}

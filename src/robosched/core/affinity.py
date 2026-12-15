@@ -9,6 +9,28 @@ from .adaptive import Controller
 from .horizon import HorizonController
 
 
+def cache_entries(metadata, key):
+    """Explicit suite/group pairs avoid reinterpreting all cached tasks as
+    belonging to the last suite. Unknown or malformed hints are ignored.
+    """
+    if not isinstance(metadata, dict):
+        return ()
+    if "robosched_env_cache_v2" in metadata:
+        rows = metadata["robosched_env_cache_v2"]
+        if not (isinstance(rows, list) and 0 < len(rows) <= 128 and all(
+                isinstance(row, list) and len(row) == 2
+                and all(isinstance(x, str) and x for x in row) for row in rows)):
+            return ()
+        entries = tuple(map(tuple, rows))
+    else:
+        names = metadata.get("robosched_env_cache_v1")
+        if not (isinstance(names, list) and 0 < len(names) <= 128
+                and all(isinstance(g, str) and g for g in names)):
+            return ()
+        entries = tuple((key[1], g) for g in names)
+    return entries if key[1:] in entries and len(set(entries)) == len(entries) else ()
+
+
 class AffinityQueue:
     """Only call while holding the coordinator lock.
 
@@ -81,10 +103,9 @@ class AffinityQueue:
         key = self.key(iid)
         self.resident[slot] = key
         self.sim_cache.pop(slot, None)
-        cached = metadata.get("robosched_env_cache_v1") if isinstance(metadata, dict) else None
-        if (isinstance(cached, list) and 0 < len(cached) <= 128
-                and all(isinstance(g, str) for g in cached) and key[2] in cached):
-            self.sim_cache[slot] = (key[1], tuple(cached))
+        entries = cache_entries(metadata, key)
+        if entries:
+            self.sim_cache[slot] = entries
 
     def _match_cached(self, idle, groups, checkpoint):
         """Pick an actual warm task, including on a drained checkpoint change.
@@ -97,8 +118,7 @@ class AffinityQueue:
         for slot in idle:
             if slot not in self.sim_cache:
                 continue
-            suite, names = self.sim_cache[slot]
-            keys = [(checkpoint, suite, g) for g in names]
+            keys = [(checkpoint, suite, g) for suite, g in self.sim_cache[slot]]
             choices[slot] = [key for key in keys if key in groups]
         covered = set()
         for slot in sorted(choices, key=lambda w: len(choices[w])):

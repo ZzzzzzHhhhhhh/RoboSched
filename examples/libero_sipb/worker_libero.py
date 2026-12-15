@@ -404,6 +404,13 @@ def _cache_groups():
     return groups
 
 
+def _cache_hint():
+    groups = _cache_groups()
+    if _STATE["suite_name"] == "libero_all":
+        return {"robosched_env_cache_v2": [[g.split("/", 1)[0], g] for g in groups]}
+    return {"robosched_env_cache_v1": groups}
+
+
 _OBS_HASH_FIELDS = (
     "agentview_image",
     "robot0_eye_in_hand_image",
@@ -578,7 +585,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
         "metadata": {
             "robosched_clock": {"start": t_ep0, "ready": ready_s, "request": first_request_s,
                                 "reply": first_reply_s, "end": t_ep0 + elapsed_s},
-            "robosched_env_cache_v1": _cache_groups(),
+            **_cache_hint(),
             "elapsed_s": elapsed_s - build_s,
             "inference_wait_s": t_policy_s,
             "robosched_service": {

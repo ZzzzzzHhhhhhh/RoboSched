@@ -18,8 +18,7 @@ from .adaptive import Controller
 def cached(queue, slot, key):
     if queue.resident.get(slot) == key:
         return True
-    suite, groups = queue.sim_cache.get(slot, (None, ()))
-    return key[1] == suite and key[2] in groups
+    return key[1:] in queue.sim_cache.get(slot, ())
 
 
 def projected_units(estimator, key, live):

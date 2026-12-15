@@ -22,16 +22,22 @@ from robosched.core.assets import encode
 from robosched.core.spotcheck import decode_rank, sample_ranks, zero_upper
 
 GROUPS = tuple((s, i) for s in bench.HORIZONS for i in range(10))
+PROFILES = {
+    "portable": ("stock", "serial", "original"),
+    "overlap": ("fused", "ahead", "dense"),
+    "direct": ("fused", "serial", "direct"),
+    "direct-ahead": ("fused", "ahead", "direct"),
+}
 
 
 def primary(size, workers, profile, separate, threads):
     require(type(size) is int and 1 <= size <= 50 and type(separate) is bool
-            and profile in ("portable", "overlap"), "Invalid evaluation profile")
-    overlap = profile == "overlap"
+            and profile in PROFILES, "Invalid evaluation profile")
+    control, stage, layout = PROFILES[profile]
     return dict(name="primary", scheduler="capacity", simulation="optimized", workers=workers,
                 suite="libero_all", tasks="0-9", episode_start=0, episodes=size, lp_threads=threads,
-                mesh_passes="separate" if separate else "combined", controller="fused" if overlap else "stock",
-                input_stage="ahead" if overlap else "serial", input_layout="dense" if overlap else "original")
+                mesh_passes="separate" if separate else "combined", controller=control,
+                input_stage=stage, input_layout=layout)
 
 
 def rerun(size, quota, workers, ranks):
@@ -201,7 +207,8 @@ def main():
     ap.add_argument("--episodes", type=int, default=50, help="Initial states per task, starting at zero")
     ap.add_argument("--seed", type=int, default=97)
     ap.add_argument("--verify", default="all", help="Fresh reruns per task after the primary trial, all by default")
-    ap.add_argument("--profile", choices=("portable", "overlap"), default="portable")
+    ap.add_argument("--profile", choices=PROFILES, default="portable",
+                    help="Direct modes compile a CPU pixel packer with cc on the policy host")
     ap.add_argument("--lp-threads", type=int, default=2)
     ap.add_argument("--pass-library", type=Path, help="Optional trusted draw.so from mesa/build.py")
     args = ap.parse_args()

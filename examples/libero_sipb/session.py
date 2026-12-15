@@ -37,7 +37,7 @@ def difference(current, previous):
     out = dict(current)
     for name in ("calls", "real_queries", "padded_slots", "prep_ms_total", "gpu_ms_total",
                  "decode_ms_total", "wait_ms_total", "overlapped_batches", "cold_head_loads",
-                 "hot_head_swaps", "packed_images", "packed_batches", "interleaved_views",
+                 "hot_head_swaps", "packed_images", "packed_batches", "interleaved_views", "direct_images",
                  "model_rows", "model_hash_s"):
         if name in current:
             out[name] = current[name] - previous.get(name, 0)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import shutil
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -11,7 +12,7 @@ from robosched.cli.pairs import validate_exchange
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples/libero_sipb"
 with patch.object(sys, "path", [str(EXAMPLES), *sys.path]):
     from compare import check_layout
-    from input_layout import image_order, model_inputs, arrange
+    from input_layout import PixelTable, image_order, model_inputs, arrange
     from sequence import validate
     from session import difference, split_command
 
@@ -65,9 +66,48 @@ class LayoutCase(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_exchange(item, row, "abc")
 
+    def test_direct_counts_match_request_histogram_per_job(self):
+        job = dict(name="warm", input_layout="direct", episodes=1)
+        self.assertEqual(validate([job]), [job])
+        cfg = dict(adapter="native", input_layout="direct", audit_model_inputs=True)
+        engine = dict(real_queries=5, model_rows=5, model_hash_s=.1, packed_batches=2, packed_images=10,
+                      direct_images=10, pixel_binary_sha256="a"*64, checked_pixel_shapes=2)
+        srv = dict(requests=5, batches=2, batch_histogram={"2":1, "3":1})
+        check_layout(cfg, engine, srv)
+        for key, bad in [("direct_images", 5), ("pixel_binary_sha256", ""), ("checked_pixel_shapes", 1)]:
+            with self.assertRaises(ValueError):
+                check_layout(cfg, dict(engine, **{key: bad}), srv)
+        with self.assertRaises(ValueError):
+            check_layout(dict(cfg, input_layout="dense"), engine, srv)
+
 
 @unittest.skipIf(torch is None,"Optional tensor runtime")
 class TensorCases(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("cc"), "Optional C compiler")
+    def test_table_matches_every_byte_and_strided_tiles(self):
+        table = PixelTable()
+
+        def normalize(data):
+            means = torch.tensor([.3, .1, .7]).view(1, 3, 1, 1)
+            return (data.float() / 255 - means) / .125
+
+        for p, m, t in [(1,1,1), (2,3,2), (16,2,2), (8,2,4)]:
+            h, w = 2*p*m, 3*p*m
+            source = torch.arange(2*3*h*w).to(torch.uint8).reshape(2,3,w,h).transpose(-1,-2)
+            out, grid = table.apply(source, p, m, t, normalize)
+            ref, shape = arrange(normalize(source), p, m, t)
+            self.assertEqual(shape, grid)
+            self.assertEqual(out.dtype, torch.bfloat16)
+            self.assertTrue(torch.equal(out.view(torch.int16), ref.bfloat16().view(torch.int16)))
+        self.assertEqual(len(table.checked), 4)
+        with self.assertRaises(ValueError):
+            table.apply(source, 0, 1, 1, normalize)
+        with self.assertRaises(ValueError):
+            table.apply(source.float(), 1, 1, 1, normalize)
+        with self.assertRaisesRegex(ValueError, "changed the model input"):
+            table.apply(source, 1, 1, 1, lambda data: data.float()+data.shape[0])
+        self.assertNotEqual(table.fn(None, 12, None, 1536, None, 24, 1, 2, 2, 1, 1, 1), 0)
+
     def test_pixel_order_for_known_values_and_strides(self):
         for p,m,t in [(1,1,1),(2,2,2),(1,3,2),(2,3,3)]:
             h,w = 2*p*m, 3*p*m

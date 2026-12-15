@@ -155,6 +155,7 @@ def protocol(args):
     if args.adapter == "native":
         files.append(HERE.parent / "groot_libero_sipb_policy.py")
         files.append(HERE / "input_layout.py")
+        files.append(HERE / "pack_pixels.c")
     elif args.adapter == "pi05":
         files.append(HERE.parent / "pi05_libero_batched_policy.py")
     from importlib.metadata import PackageNotFoundError, version
@@ -278,8 +279,8 @@ def main(argv=None, *, session=None, selection=None, pool=None):
     parser.add_argument("--adaptive-wait", action="store_true")
     parser.add_argument("--input-stage", choices=("serial", "ahead"), default="serial",
                         help="Prepare only the next full batch while executing a frozen policy")
-    parser.add_argument("--input-layout", choices=("original", "dense"), default="original",
-                        help="Use dense CPU image packing on a supported native GR00T processor")
+    parser.add_argument("--input-layout", choices=("original", "dense", "direct"), default="original",
+                        help="Select CPU image packing. Direct builds pack_pixels.c with cc and requires tensor hashes")
     parser.add_argument("--audit-model-inputs", action="store_true",
                         help="Hash canonical native GR00T model tensors and row seeds")
     parser.add_argument("--batch-order", choices=("fifo", "remaining", "drain", "caps", "slots"), default="fifo",
@@ -425,6 +426,8 @@ def main(argv=None, *, session=None, selection=None, pool=None):
         parser.error("The selected adapter serves one immutable checkpoint")
     if (args.input_layout != "original" or args.audit_model_inputs) and args.adapter != "native":
         parser.error("CPU input layout and tensor hashes require the native GR00T adapter")
+    if args.input_layout == "direct" and not args.audit_model_inputs:
+        parser.error("Direct image packing requires --audit-model-inputs")
     if args.input_stage != "serial" and (args.adapter == "pi05" or len(args.checkpoints) != 1
                                          or args.sim_slots or args.reference_runtime):
         parser.error("Input overlap requires one GR00T checkpoint without a simulation window")

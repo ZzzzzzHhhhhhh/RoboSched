@@ -11,10 +11,13 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import tempfile
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
 _QWEN = "09bfa9b17df7c3f0c6159bc34008ee50f21d2472cd5bae7e5c21ba1ca13a423c"
+_NORMALIZE = "038a4aa9e57716be46a18822f5f2f977c8a5b9d0e9cc3db63f032cddafd7d1ac"
 _PIL = "9f68a7ae7a09c8670b9d675b39b65067622f1486800e0c4dca385242ae74412e"
 _TENSOR = "77fd0e1f6972cdcf0334f18f2e84724629f6746612721b6b27135ccb23f00b3f"
 
@@ -47,7 +50,62 @@ def arrange(batch, patch, merge, repeat):
     return tiled.contiguous().view(n*gh*gw, c*repeat*patch*patch), (1, gh, gw)
 
 
-def attach(policy, *, enabled=lambda: True):
+class PixelTable:
+    """Pack normalized bytes into the exact bfloat16 camera rows used by GR00T.
+
+    Build from this checkout on explicit opt-in. Keep the loaded library in
+    this process only. No model code, headers or GPU compiler are needed.
+    """
+
+    def __init__(self):
+        import ctypes
+
+        source = Path(__file__).with_name("pack_pixels.c")
+        with tempfile.TemporaryDirectory(prefix="rs_pixels_") as td:
+            path = Path(td) / "pixels.so"
+            subprocess.run(["cc", "-std=c11", "-O3", "-fPIC", "-shared", str(source.absolute()),
+                            "-o", str(path)], check=True, timeout=60)
+            self.sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.fn = ctypes.CDLL(str(path)).pack_pixels
+        self.fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t]*3 + [ctypes.c_int]*6
+        self.fn.restype = ctypes.c_int
+        self.checked = set()
+
+    def apply(self, pixels, p, m, t, normalize):
+        import torch
+
+        if pixels.device.type != "cpu" or pixels.dtype != torch.uint8 or pixels.ndim != 4:
+            raise ValueError("Expected resized RGB bytes on the CPU")
+        n, channels, h, w = pixels.shape
+        if (not all(type(x) is int for x in (p,m,t)) or not 0 < p <= 32 or not 0 < m <= 8
+                or not 0 < t <= 4 or not 0 < n <= 32 or channels != 3 or not 0 < h <= 512
+                or not 0 < w <= 512 or h % (p*m) or w % (p*m)):
+            raise ValueError("Unexpected byte packing dimensions")
+        # Evaluate the actual channel transform on its entire finite domain.
+        # No algebraic rearrangement of normalization or rounding constants.
+        values = torch.arange(256, dtype=torch.uint8, device="cpu").view(1, 1, 16, 16)
+        lut = normalize(values.expand(1, 3, 16, 16).contiguous())
+        if lut.dtype != torch.float32 or lut.device.type != "cpu" or lut.shape != (1, 3, 16, 16):
+            raise ValueError("Unexpected normalization output")
+        lut = lut.to(torch.bfloat16).contiguous()
+        source = pixels.contiguous()
+        grid = (1, h//p, w//p)
+        out = torch.empty((n*grid[1]*grid[2], 3*t*p*p), dtype=lut.dtype, device="cpu")
+        if self.fn(source.data_ptr(), source.nbytes, lut.data_ptr(), lut.nbytes, out.data_ptr(),
+                   out.nbytes, n, h, w, p, m, t):
+            raise ValueError("Invalid pixel buffers")
+        # Cross-check the first actual batch for each shape in every new job.
+        shape = n, h, w, p, m, t
+        if shape not in self.checked:
+            expected, ref_grid = arrange(normalize(pixels), p, m, t)
+            ref = expected.to(torch.bfloat16)
+            if grid != ref_grid or not torch.equal(out.view(torch.int16), ref.view(torch.int16)):
+                raise ValueError("CPU pixel packing changed the model input")
+            self.checked.add(shape)
+        return out, grid
+
+
+def attach(policy, *, enabled=lambda: True, direct=lambda: None):
     """Install on this loaded adapter instance only. Fail closed on unknown implementations."""
     import torch
     from transformers.feature_extraction_utils import BatchFeature
@@ -87,11 +145,18 @@ def attach(policy, *, enabled=lambda: True):
                                 max_pixels=size["longest_edge"])
             pixels = image.resize(image=pixels, size=SizeDict(height=h, width=w),
                                   interpolation=args["interpolation"])
-        normal = image.rescale_and_normalize(
-            pixels, args["do_rescale"], args["rescale_factor"], args["do_normalize"],
-            args["image_mean"], args["image_std"],
-        )
-        values, grid = arrange(normal, p, m, t)
+        def normalize(data):
+            return image.rescale_and_normalize(
+                data, args["do_rescale"], args["rescale_factor"], args["do_normalize"],
+                args["image_mean"], args["image_std"],
+            )
+
+        packer = direct()
+        if packer is None:
+            values, grid = arrange(normalize(pixels), p, m, t)
+        else:
+            values, grid = packer.apply(pixels, p, m, t, normalize)
+            counters["direct_images"] = counters.get("direct_images", 0) + len(images)
         counters["packed_batches"] += 1
         counters["packed_images"] += len(images)
         return BatchFeature(data=dict(pixel_values=values, image_grid_thw=torch.tensor([grid]*len(images))),
@@ -110,13 +175,29 @@ class Layout:
         self.policy = policy
         self.counters = {}
         self.dense = False
+        self.direct = None
+        self.table = None
 
     def select(self, mode):
-        if mode not in ("original", "dense"):
+        if mode not in ("original", "dense", "direct"):
             raise ValueError("Unknown CPU input layout")
-        if mode == "dense" and not self.counters:
-            self.counters = attach(self.policy, enabled=lambda: self.dense)
-        self.dense = mode == "dense"
+        if mode == "direct":
+            image = self.policy.collate_fn.processor.image_processor
+            if digest(image.rescale_and_normalize) != _NORMALIZE:
+                raise ValueError("Unverified byte normalization implementation")
+            if self.table is None:
+                self.table = PixelTable()
+            self.table.checked.clear()
+        if mode != "original" and not self.counters:
+            self.counters = attach(self.policy, enabled=lambda: self.dense, direct=lambda: self.direct)
+        self.dense = mode != "original"
+        self.direct = self.table if mode == "direct" else None
+
+    def summary(self):
+        if self.direct is None:
+            return self.counters.copy()
+        return dict(self.counters, pixel_binary_sha256=self.direct.sha256,
+                    checked_pixel_shapes=len(self.direct.checked))
 
 
 def model_inputs(payload, width):

@@ -159,12 +159,25 @@ def check_returns(proto, rows):
 
 def check_layout(args, engine, srv):
     layout = args.get("input_layout", "original")
-    require(layout in ("original", "dense"), "Unrecognized CPU input layout")
-    dense = layout == "dense"
+    require(layout in ("original", "dense", "direct"), "Unrecognized CPU input layout")
+    dense = layout != "original"
+    direct = layout == "direct"
     hashed = args.get("audit_model_inputs", False)
     require(type(hashed) is bool and (not (dense or hashed) or args["adapter"] == "native"),
             "Invalid CPU input audit settings")
     n = srv["requests"]
+    require(engine.get("direct_images", 0) == (2*n if direct else 0),
+            "Incorrect direct packing counts")
+    if direct:
+        token = engine.get("pixel_binary_sha256")
+        sizes = engine.get("checked_pixel_shapes")
+        require(hashed and type(token) is str and len(token) == 64
+                and all(x in "0123456789abcdef" for x in token) and token != hashlib.sha256(b"").hexdigest()
+                and type(sizes) is int and sizes == len(srv["batch_histogram"]) > 0,
+                "Missing image packing checks")
+    else:
+        require("pixel_binary_sha256" not in engine and "checked_pixel_shapes" not in engine,
+                "Unexpected direct packing metadata")
     require(engine.get("packed_batches", 0) == (srv["batches"] if dense else 0)
             and engine.get("packed_images", 0) == (2*n if dense else 0)
             and engine.get("interleaved_views", 0) in (0, 2*n if dense else 0)

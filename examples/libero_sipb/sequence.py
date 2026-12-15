@@ -65,7 +65,7 @@ def validate(rows):
         if "input_stage" in row:
             require(row["input_stage"] in ("serial", "ahead"), "Unknown input pipeline")
         if "input_layout" in row:
-            require(row["input_layout"] in ("original", "dense"), "Unknown CPU input layout")
+            require(row["input_layout"] in ("original", "dense", "direct"), "Unknown CPU input layout")
         if "controller" in row:
             require(row["controller"] in ("stock", "fused"), "Unknown controller mode")
         if "batch_order" in row:

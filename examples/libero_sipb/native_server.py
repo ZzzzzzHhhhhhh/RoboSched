@@ -56,7 +56,7 @@ def main():
     ap.add_argument("--wait-ms", type=float, default=15)
     ap.add_argument("--adaptive-wait", action="store_true")
     ap.add_argument("--input-stage", choices=("serial", "ahead"), default="serial")
-    ap.add_argument("--input-layout", choices=("original", "dense"), default="original")
+    ap.add_argument("--input-layout", choices=("original", "dense", "direct"), default="original")
     ap.add_argument("--audit-model-inputs", action="store_true")
     ap.add_argument("--batch-order", choices=("fifo", "remaining", "drain", "caps", "slots"), default="fifo")
     ap.add_argument("--order-workers", type=int, default=0)
@@ -123,7 +123,7 @@ def main():
             if (engine["real_queries"], engine["calls"]) != (policy._total_items, policy._batch_calls):
                 raise RuntimeError("Disagreement with the pi05 model's service counters")
             return engine
-        return dict(policy.summary(), boot_s=boot_s, **layout.counters, **audited)
+        return dict(policy.summary(), boot_s=boot_s, **layout.summary(), **audited)
 
     from robosched.serving.ahead import InputStages
 

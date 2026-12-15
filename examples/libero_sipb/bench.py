@@ -17,6 +17,38 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 # Conventional LIBERO rollout limits, excluding the ten warm-up actions.
 HORIZONS = {"libero_10": 520, "libero_object": 280, "libero_spatial": 220, "libero_goal": 300}
+SIMULATIONS = ("fresh", "cached", "optimized")
+
+
+def simulation_settings(profile, suite):
+    """Expand a complete simulation profile into the audited switches.
+
+    The numerical protocol, policy, scheduler, wait window and parallelism
+    remain explicit. A profile is never inferred from the GPU name.
+    """
+    if profile not in SIMULATIONS:
+        raise ValueError(f"Unknown simulation profile {profile!r}")
+    fast = profile == "optimized"
+    layouts = fast and suite in ("libero_goal", "libero_spatial", "libero_all")
+    return dict(pipeline="shared", renderer="osmesa", single_build=False,
+                share_models=False, reference_runtime=False, fresh_reset=profile == "fresh",
+                preload="layouts" if layouts else "imports", reuse_layouts=layouts,
+                fast_physics=fast, cull_meshes=fast)
+
+
+def expand_simulation(args):
+    """Keep settings and comparisons identical for equivalent manual flags."""
+    profile = vars(args).pop("simulation")
+    if profile:
+        for name, value in simulation_settings(profile, args.suite).items():
+            current = getattr(args, name)
+            if current is not None and current is not False and current != value:
+                raise ValueError(f"--simulation {profile} conflicts with --{name.replace('_', '-')}")
+            setattr(args, name, value)
+    if args.pipeline is None:
+        args.pipeline = "standard"
+    if args.preload is None:
+        args.preload = "off"
 
 
 def service_script(adapter):
@@ -138,7 +170,9 @@ def main(argv=None, *, session=None):
     parser.add_argument("--egl-samples", type=int, choices=(0, 2, 4),
                         help="NVIDIA EGL multisampling. A change defines a new evaluation protocol.")
     parser.add_argument("--cache", type=int, default=2)
-    parser.add_argument("--preload", choices=("off", "imports", "scene", "layouts"), default="off",
+    parser.add_argument("--simulation", choices=SIMULATIONS,
+                        help="Shared Linux OSMesa profile. Leave unset for manual simulation flags")
+    parser.add_argument("--preload", choices=("off", "imports", "scene", "layouts"),
                         help="Linux CPU workers only. Preload the simulator before creating GL contexts")
     parser.add_argument("--share-models", action="store_true",
                         help="Compile a scene XML once per sweep and load private copies")
@@ -163,7 +197,6 @@ def main(argv=None, *, session=None):
     parser.add_argument(
         "--pipeline",
         choices=("standard", "shared"),
-        default="standard",
         help="Use one numeric state catalog, a single scene build and concurrent shutdown",
     )
     parser.add_argument(
@@ -177,6 +210,10 @@ def main(argv=None, *, session=None):
         help="Load policy before workers, keep reset images, use fixed coalescing",
     )
     args = parser.parse_args(argv)
+    try:
+        expand_simulation(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     if session is not None and (args.replicas != 1 or len(args.checkpoints) != 1
                                 or args.pipeline != "shared" or args.reference_runtime):
         parser.error("A session requires --pipeline shared, one replica and one checkpoint")

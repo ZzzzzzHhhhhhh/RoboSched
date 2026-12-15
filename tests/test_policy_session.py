@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from robosched.serving.microbatch import MicroBatchPolicyClient
@@ -17,6 +18,7 @@ EXAMPLES = HERE / "examples/libero_sipb"
 with patch.object(sys, "path", [str(EXAMPLES), *sys.path]):
     from session import PolicyProcess, difference, split_command
     from sequence import validate
+    from bench import expand_simulation, simulation_settings
 
 
 SCRIPT = """
@@ -44,9 +46,31 @@ class TestSession(unittest.TestCase):
         self.assertEqual(validate([good]), [good])
         for plan in [[], [good, good], [dict(good, name="../x")], [dict(good, gpu=1)],
                      [dict(good, wait_ms=float("nan"))], [dict(good, episode_start=50)],
-                     [dict(good, scheduler="--gpu")], [dict(good, episodes=True)]]:
+                     [dict(good, scheduler="--gpu")], [dict(good, episodes=True)],
+                     [dict(good, simulation="unknown")], [dict(good, simulation="fresh", preload="scene")]]:
             with self.assertRaises(ValueError):
                 validate(plan)
+
+    def test_expanded_simulation_profiles_preserve_manual_defaults(self):
+        for suite in ("libero_all", "libero_goal", "libero_spatial", "libero_object", "libero_10"):
+            for profile in ("fresh", "optimized", "cached", None):
+                flags = dict.fromkeys(simulation_settings("fresh", suite), False)
+                flags.update(pipeline=None, preload=None, renderer="osmesa")
+                args = SimpleNamespace(suite=suite, simulation=profile, **flags)
+                expand_simulation(args)
+                self.assertNotIn("simulation", vars(args))
+                self.assertEqual(args.pipeline, "shared" if profile else "standard")
+                self.assertEqual(args.fresh_reset, profile == "fresh")
+                self.assertEqual(args.fast_physics, profile == "optimized")
+                self.assertEqual(args.cull_meshes, profile == "optimized")
+                self.assertEqual(args.reuse_layouts, profile == "optimized"
+                                 and suite not in ("libero_10", "libero_object"))
+                self.assertEqual(args.preload, "layouts" if args.reuse_layouts
+                                 else ("imports" if profile else "off"))
+        for conflict in (dict(pipeline="standard"), dict(renderer="egl"),
+                         dict(preload="scene"), dict(fast_physics=True)):
+            with self.assertRaises(ValueError):
+                expand_simulation(SimpleNamespace(suite=suite, simulation="fresh", **(flags | conflict)))
 
     def test_guard_crossed_counts(self):
         counter = dict(calls=4, real_queries=8, real_b_hist={"2":4}, padded_slots=4, canonical_b=3)

@@ -22,7 +22,8 @@ from session import PolicyProcess
 def validate(rows):
     """Restrict the per-job interface. Policy and device belong to the session."""
     options = {"name", "suite", "partition", "episode_start", "episodes", "tasks",
-               "scheduler", "workers", "preload", "wait_ms", "cycle_wait_ms", "sim_slots", "sim_order"}
+               "scheduler", "workers", "preload", "simulation", "wait_ms", "cycle_wait_ms",
+               "sim_slots", "sim_order"}
     require(type(rows) is list and rows, "Expected a nonempty list of jobs")
     names = set()
     for row in rows:
@@ -49,6 +50,9 @@ def validate(rows):
             require(type(row["sim_slots"]) is int and row["sim_slots"] >= 0, "Invalid slot count")
         if "sim_order" in row:
             require(row["sim_order"] in ("fcfs", "caas", "tail"), "Invalid simulation order")
+        if "simulation" in row:
+            require(row["simulation"] in bench.SIMULATIONS and "preload" not in row,
+                    "Use a simulation profile or an explicit preload mode")
     return rows
 
 
@@ -99,7 +103,11 @@ def inspect(path):
         cfg, _, queries, row = read_run(folder)
         require(abs(measured["elapsed_s"] - row["seconds"]) < 1e-6, "Incorrect job timing")
         for k, val in job.items():
-            if k != "name":
+            if k == "simulation":
+                expanded = bench.simulation_settings(val, cfg["args"]["suite"])
+                require(all(cfg["args"][key] == v for key, v in expanded.items()),
+                        "Simulation switches differ from plan")
+            elif k != "name":
                 actual = row["rule"] if k == "scheduler" else cfg["args"][k]
                 require(val == actual, f"Job differs from plan on {k}")
         stats = json.loads((folder / "stats.json").read_text())

@@ -186,6 +186,7 @@ def protocol(args):
         "simulator_versions": runtime,
         "state_audit": "mjSTATE_INTEGRATION-v1",
         "exchange_audit": "bidirectional-sha256-v1",
+        **({"action_record": "float32-le-libero-v1"} if getattr(args, "record_actions", False) else {}),
         **({"tensor_audit": "canonical-cpu-sha256-v1"} if getattr(args, "audit_model_inputs", False) else {}),
         "return_clock": "reply-to-request-us-v1",
         "chunk_camera": True,
@@ -204,6 +205,8 @@ def main(argv=None, *, session=None, selection=None, pool=None):
     parser.add_argument("--checkpoints", type=Path, nargs="+", required=True)
     parser.add_argument("--fingerprint-assets", action="store_true",
                         help="Hash checkpoint files and all named --asset inputs before loading")
+    parser.add_argument("--record-actions", action="store_true",
+                        help="Store executed controls for offline replay on stock LIBERO")
     parser.add_argument("--asset", action="append", default=[], metavar="NAME=PATH",
                         help="Additional immutable inputs such as a base model, tokenizer or initial states")
     parser.add_argument("--revision", required=True)
@@ -303,6 +306,9 @@ def main(argv=None, *, session=None, selection=None, pool=None):
         help="Load policy before workers, keep reset images, use fixed coalescing",
     )
     args = parser.parse_args(argv)
+    if args.record_actions and (not args.fingerprint_assets or args.renderer != "osmesa"
+                                or sys.byteorder != "little"):
+        parser.error("Recording controls requires --fingerprint-assets and little-endian OSMesa")
     from robosched.serving.routing import Reservations, policy_devices
 
     try:
@@ -520,6 +526,7 @@ def main(argv=None, *, session=None, selection=None, pool=None):
             EXP_SIM_SLOTS=str(args.sim_slots),
             EXP_BATCH_ORDER=args.batch_order,
             EXP_AUDIT_MODEL_INPUTS=str(int(args.audit_model_inputs)),
+            EXP_RECORD_ACTIONS=str(int(args.record_actions)),
             EXP_RESET_FRAMES="1" if args.reference_runtime else "0",
             EXP_CHUNK_CAMERA="1",
             EXP_CLEAN_SOFT_RESET="0" if args.fresh_reset else "1",

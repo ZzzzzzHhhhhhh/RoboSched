@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import functools
 import hashlib
 import json
@@ -508,6 +509,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
 
     h_in = hashlib.sha256()
     h_act = hashlib.sha256()
+    commands = bytearray() if os.environ.get("EXP_RECORD_ACTIONS") == "1" else None
     exchange = {"inputs": hashlib.sha256(), "chunks": hashlib.sha256()}
     if os.environ.get("EXP_AUDIT_MODEL_INPUTS") == "1":
         exchange["model_inputs"] = hashlib.sha256()
@@ -637,7 +639,10 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             action_queue = [chunk[k] for k in range(replan_steps)]
 
         act = action_queue.pop(0)
-        h_act.update(np.ascontiguousarray(act, dtype=np.float32).tobytes())
+        command = np.ascontiguousarray(act, dtype=np.float32).tobytes()
+        h_act.update(command)
+        if commands is not None:
+            commands.extend(command)
         if slot.gate is not None:
             # No policy observes a frame taken exactly at the episode horizon.
             slot.gate.enabled = not action_queue and step_i + 1 < max_steps
@@ -726,6 +731,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
                 **{name: stream.hexdigest() for name, stream in exchange.items()},
             },
             "robosched_routes_v1": {"requests": lanes, "changes": changes},
+            **({"robosched_commands_v1": base64.b64encode(commands).decode("ascii")}
+               if commands is not None else {}),
             "robosched_trajectory_v1": {
                 record_id: {
                     "inputs": h_in.hexdigest(),

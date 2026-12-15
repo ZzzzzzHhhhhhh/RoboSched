@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import math
+import struct
 from pathlib import Path
 
 from robosched.backends.command import parse_task_list
@@ -110,6 +112,31 @@ def check_identity(manifest, entries):
                 "Completion differs from the episode lease")
     require(seen == specs.keys(), "Missing episode")
     return specs
+
+
+def decode_commands(text, count, expected):
+    """Decode only complete, finite, digest-bound seven-axis controls."""
+    require(type(text) is str and type(count) is int and 1 <= count <= 520
+            and len(text) == 4 * ((28 * count + 2) // 3), "Wrong action payload size")
+    raw = base64.b64decode(text, validate=True)
+    require(len(raw) == 28 * count and base64.b64encode(raw).decode("ascii") == text
+            and hashlib.sha256(raw).hexdigest() == expected
+            and all(math.isfinite(x) for (x,) in struct.iter_unpack("<f", raw)),
+            "Corrupt or nonfinite recorded controls")
+    return raw
+
+
+def check_actions(args, proto, rows):
+    enabled = args.get("record_actions", False)
+    require(type(enabled) is bool and proto.get("action_record") ==
+            ("float32-le-libero-v1" if enabled else None), "Inconsistent action recording mode")
+    for row in rows:
+        meta = row["metadata"]
+        require(("robosched_commands_v1" in meta) == enabled, "Incorrect command recording coverage")
+        if enabled:
+            rec = row["records"][0]
+            digest = meta["robosched_trajectory_v1"][rec["record_id"]]["actions"]
+            decode_commands(meta["robosched_commands_v1"], rec["steps"], digest)
 
 
 def check_returns(proto, rows):
@@ -479,6 +506,7 @@ def read_run(path):
                 "Simulator worker escaped CPU placement")
     check_threads(args, cfg["protocol"], rows)
     require(all(len(row["records"]) == 1 for row in rows), "Expected one record per lease")
+    check_actions(args, cfg["protocol"], rows)
     check_mesh_passes(args, rows)
     for row in rows:
         rec = row["records"][0]

@@ -19,6 +19,16 @@ HERE = Path(__file__).resolve().parent
 HORIZONS = {"libero_10": 520, "libero_object": 280, "libero_spatial": 220, "libero_goal": 300}
 
 
+def cpu_masks(cpus, policy_cpus):
+    """Give the policy a disjoint subset of the inherited logical CPUs."""
+    cpus = sorted(set(cpus))
+    if not 0 <= policy_cpus < len(cpus):
+        raise ValueError("Reserve at least one logical CPU for simulation")
+    if not policy_cpus:
+        return cpus, cpus
+    return cpus[:-policy_cpus], cpus[-policy_cpus:]
+
+
 def write_items(path, tasks, start, count, *, suites=()):
     """Use explicit, stable IDs to separate evaluation from duration calibration."""
     from robosched.backends.command import parse_task_list
@@ -103,6 +113,8 @@ def main():
     parser.add_argument("--length", type=int, default=180)
     parser.add_argument("--wait-ms", type=float, default=15)
     parser.add_argument("--lp-threads", type=int, default=1)
+    parser.add_argument("--policy-cpus", type=int, default=0,
+                        help="Pin the service to the last N CPUs within taskset and simulation to the rest")
     parser.add_argument("--renderer", choices=("osmesa", "egl"), default="osmesa")
     parser.add_argument("--render-batch", type=int, default=0,
                         help="Experimental EGL atlas, maximum tables per readback (0 disables it)")
@@ -147,6 +159,17 @@ def main():
         help="Load policy before workers, keep reset images, use fixed coalescing",
     )
     args = parser.parse_args()
+    allowed = sorted(os.sched_getaffinity(0))
+    try:
+        sim_cpus, policy_cpus = cpu_masks(allowed, args.policy_cpus)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    def pinned(cpus, command):
+        if cpus == allowed:
+            return command
+        return ["taskset", "-c", ",".join(map(str, cpus)), *command]
+
     shared = args.pipeline == "shared"
     if args.service_wait:
         args.adaptive_wait = True
@@ -220,7 +243,8 @@ def main():
     record = {
         "args": vars(args),
         "protocol": proto,
-        "cpus": sorted(os.sched_getaffinity(0)),
+        "cpus": allowed,
+        "placement": dict(sim=sim_cpus, policy=policy_cpus),
         "cost_cache_sha256": hashlib.sha256(args.cost_cache.read_bytes()).hexdigest()
         if args.cost_cache else None,
     }
@@ -344,7 +368,7 @@ def main():
         try:
             if args.render_batch:
                 auxiliary = subprocess.Popen(
-                    [sys.executable, "-u", str(HERE / "render_batch.py"), str(out / "render.json")],
+                    pinned(sim_cpus, [sys.executable, "-u", str(HERE / "render_batch.py"), str(out / "render.json")]),
                     env=dict(sim_env, CUDA_VISIBLE_DEVICES=str(args.gpu),
                              MUJOCO_EGL_DEVICE_ID=str(args.gpu)),
                     stdout=files.enter_context((out / "render.log").open("w")),
@@ -352,7 +376,7 @@ def main():
                 )
             elif args.preload != "off":
                 auxiliary = subprocess.Popen(
-                    [sys.executable, "-u", str(HERE / "preload.py"), args.preload, str(out / "pool.json")],
+                    pinned(sim_cpus, [sys.executable, "-u", str(HERE / "preload.py"), args.preload, str(out / "pool.json")]),
                     env=dict(sim_env, CUDA_VISIBLE_DEVICES="", ROBOSCHED_GPU=str(args.gpu),
                              ROBOSCHED_WORKER_ID="0"),
                     stdin=subprocess.DEVNULL,
@@ -361,7 +385,7 @@ def main():
                 )
             if shared:
                 catalog = subprocess.Popen(
-                    [sys.executable, str(HERE / "catalog.py"), temp],
+                    pinned(sim_cpus, [sys.executable, str(HERE / "catalog.py"), temp]),
                     env=dict(sim_env, CUDA_VISIBLE_DEVICES=""),
                 )
             for lane in range(args.replicas):
@@ -407,7 +431,7 @@ def main():
                 )
                 processes.append(
                     subprocess.Popen(
-                        command,
+                        pinned(policy_cpus, command),
                         env=dict(
                             env,
                             CUDA_VISIBLE_DEVICES=str(args.gpu),
@@ -426,7 +450,7 @@ def main():
                         raise RuntimeError("Reference server failed to start")
                     time.sleep(0.05)
             sweep_start = time.monotonic()
-            with subprocess.Popen(cmd, env=sim_env) as sweep:
+            with subprocess.Popen(pinned(sim_cpus, cmd), env=sim_env) as sweep:
                 while sweep.poll() is None:
                     if (auxiliary is not None and auxiliary.poll() is not None) or any(
                         p.poll() is not None for p in processes

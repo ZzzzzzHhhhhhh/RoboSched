@@ -104,6 +104,12 @@ def read_run(path):
     timing = load("timing.json")
     stats = load("stats.json")
     args = cfg["args"]
+    if "policy_cpus" in args:
+        limit, cpus = args["policy_cpus"], cfg["cpus"]
+        require(cpus == sorted(set(cpus)) and 0 <= limit < len(cpus)
+                and cfg["placement"] == dict(sim=cpus[:-limit] if limit else cpus,
+                                              policy=cpus[-limit:] if limit else cpus),
+                "Invalid CPU placement")
     rule = args.pop("scheduler")
     args.pop("out")
     cfg["startup_width"] = timing["startup_width"]
@@ -154,6 +160,9 @@ def read_run(path):
     entries = [json.loads(x) for x in (d / "completed.jsonl").read_text().splitlines()]
     specs = check_identity(manifest, entries)
     rows = [entry["result"] for entry in entries]
+    if "policy_cpus" in args:
+        require(all(row["metadata"]["robosched_cpus"] == cfg["placement"]["sim"] for row in rows),
+                "Simulator worker escaped CPU placement")
     require(all(len(row["records"]) == 1 for row in rows), "Expected one record per lease")
     metrics = [row["records"][0]["metrics"] for row in rows]
     if args.get("fresh_reset") and cfg["protocol"].get("reset_target") == "libero-fresh-instance-hard-reset-v2":
@@ -248,6 +257,8 @@ def read_run(path):
             "Replica totals disagree")
     for lane in lanes:
         srv = lane["server"]
+        if "policy_cpus" in args:
+            require(lane["cpus"] == cfg["placement"]["policy"], "Policy CPU placement mismatch")
         check_batches(srv, args["batch"])
         require(
             srv["current_checkpoint"] == args["checkpoints"][-1], "Wrong checkpoint"
@@ -316,9 +327,13 @@ def compare_suites(references, candidate):
 
 
 def compare(reference: Path, candidate: Path, *, include_pipeline=False, include_simulation=False,
-            include_wait=False):
+            include_wait=False, include_placement=False):
     a, left, q1, ref = read_run(reference)
     b, right, q2, new = read_run(candidate)
+    if include_placement:
+        for cfg in (a, b):
+            cfg["args"].pop("policy_cpus", None)
+            cfg.pop("placement", None)
     if include_pipeline:
         # Only the initialization and shutdown controls can differ. Keep
         # workers, devices, evaluation protocol and service settings fixed.
@@ -351,6 +366,8 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
+    parser.add_argument("--include-placement", action="store_true",
+                        help="Compare how the same logical CPUs are divided between service and simulation")
     parser.add_argument("--other-part", type=Path, action="append",
                         help="Additional disjoint libero_all reference partition (repeat three times)")
     parser.add_argument(
@@ -371,7 +388,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         if args.other_part:
-            require(not (args.include_pipeline or args.include_wait or args.include_simulation),
+            require(not (args.include_pipeline or args.include_wait or args.include_simulation or args.include_placement),
                     "Suite fusion requires matching execution settings")
             print(json.dumps(compare_suites([args.reference, *args.other_part], args.candidate), indent=2))
             raise SystemExit(0)
@@ -381,6 +398,7 @@ if __name__ == "__main__":
                     args.reference,
                     args.candidate,
                     include_pipeline=args.include_pipeline,
+                    include_placement=args.include_placement,
                     include_simulation=args.include_simulation,
                     include_wait=args.include_wait,
                 ),

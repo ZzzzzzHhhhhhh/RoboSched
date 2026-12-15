@@ -433,7 +433,8 @@ def main() -> None:
             stop_ev.wait(0.25)
     finally:
         server.stop()
-        st = {"engine": engine.summary(), "server": server.stats()}
+        st = {"engine": engine.summary(), "server": server.stats(),
+              "cpus": sorted(os.sched_getaffinity(0))}
         if args.stats_out is not None:
             args.stats_out.parent.mkdir(parents=True, exist_ok=True)
             args.stats_out.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")

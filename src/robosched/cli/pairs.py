@@ -11,6 +11,13 @@ from typing import Any
 from robosched.core.wal import validate_result
 
 
+def _check_sha256(name, value, key):
+    if (not isinstance(value, str) or len(value) != 64
+            or any(c not in "0123456789abcdef" for c in value)
+            or value == hashlib.sha256().hexdigest()):
+        raise ValueError(f"Invalid {name} digest for {key}")
+
+
 def _read(run: Path):
     summary = json.loads((run / "summary.json").read_text())
     manifest = json.loads((run / "manifest.json").read_text())
@@ -38,7 +45,14 @@ def _read(run: Path):
             spec = specs[iid]
             result = entry["result"]
             validate_result(spec, result)
-            traces = (result.get("metadata") or {}).get("robosched_trajectory_v1", {})
+            metadata = result.get("metadata") or {}
+            traces = metadata.get("robosched_trajectory_v1", {})
+            state = metadata.get("robosched_integration_v1")
+            if state is not None:
+                if (len(result["records"]) != 1 or not isinstance(state, dict)
+                        or type(state.get("samples")) is not int or state["samples"] <= 0):
+                    raise ValueError(f"Invalid integration metadata for {iid}")
+                _check_sha256("public state", state.get("public_state_sha256"), iid)
             for rec in result["records"]:
                 key = (iid, str(rec["record_id"]))
                 if key in records:
@@ -47,15 +61,8 @@ def _read(run: Path):
                 if key[1] in traces:
                     sample = traces[key[1]]
                     for name in ("inputs", "actions", "states"):
-                        value = sample.get(name, "")
-                        if (
-                            not isinstance(value, str)
-                            or len(value) != 64
-                            or len(bytes.fromhex(value)) != 32
-                            or value == hashlib.sha256().hexdigest()
-                        ):
-                            raise ValueError(f"Invalid {name} digest for {key}")
-                    digests[key] = sample
+                        _check_sha256(name, sample.get(name), key)
+                    digests[key] = dict(sample, public_state=state)
     if len(records) != summary["total_episodes"] or not records:
         raise ValueError("incomplete record file")
     if (sum(ok for ok, _ in records.values()) != summary["successes"]
@@ -148,7 +155,7 @@ def _compare(reference, candidate):
                 if ref_traces[key][name] != new_traces[key][name]
             ]
         )
-        for name in ("inputs", "actions", "states")
+        for name in ("inputs", "actions", "states", "public_state")
     }
     # Fail closed even when both runs lack audit metadata.
     identical = (

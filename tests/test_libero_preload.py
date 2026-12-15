@@ -15,6 +15,14 @@ PRELOAD = runpy.run_path(str(ROOT / "preload.py"))
 
 
 class PreloadCase(unittest.TestCase):
+    def test_disjoint_cpu_masks_never_add_unassigned_cores(self):
+        split = runpy.run_path(str(ROOT / "bench.py"))["cpu_masks"]
+        self.assertEqual(split({8, 1, 6}, 0), ([1, 6, 8], [1, 6, 8]))
+        self.assertEqual(split([6, 30, 1, 23], 2), ([1, 6], [23, 30]))
+        for n in [-1, 2, 7]:
+            with self.assertRaises(ValueError):
+                split([1, 3], n)
+
     def test_preload_shared_layouts_only_and_bound_dormant_slots(self):
         ids = PRELOAD["representatives"]
         keys = list("AABBBCDEFF")

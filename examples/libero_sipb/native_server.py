@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import threading
 from pathlib import Path
@@ -85,7 +86,8 @@ def main():
         policy.unload()
         engine = json.loads(args.stats_out.read_text())
         args.stats_out.write_text(
-            json.dumps({"engine": engine, "server": server.stats()}, indent=2)
+            json.dumps({"engine": engine, "server": server.stats(),
+                        "cpus": sorted(os.sched_getaffinity(0))}, indent=2)
         )
 
 

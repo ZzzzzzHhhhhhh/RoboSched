@@ -583,6 +583,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             "sim_s": round(t_sim_s, 4),
         },
         "metadata": {
+            "robosched_cpus": sorted(os.sched_getaffinity(0)),
             "robosched_clock": {"start": t_ep0, "ready": ready_s, "request": first_request_s,
                                 "reply": first_reply_s, "end": t_ep0 + elapsed_s},
             **_cache_hint(),

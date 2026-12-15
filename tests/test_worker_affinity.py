@@ -447,6 +447,20 @@ class TestTrajectoryGate(unittest.TestCase):
             for other in ("c", "d", "e"):
                 self.assertFalse(audit_pairs(p / "a", p / other)["trajectory_verified"])
             self.assertFalse(audit_pairs(p / "d", p / "d")["trajectory_verified"])
+            path = p / "b" / "completed.jsonl"
+            origin = path.read_text()
+            data = json.loads(origin)
+            extra = {"samples": 12, "public_state_sha256": hashlib.sha256(b"example").hexdigest()}
+            data["result"]["metadata"]["robosched_integration_v1"] = extra
+            path.write_text(json.dumps(data) + "\n")
+            mismatch = audit_pairs(p / "a", p / "b")
+            self.assertFalse(mismatch["trajectory_verified"])
+            self.assertEqual(mismatch["trajectory_differences"]["public_state"], [["0", "0"]])
+            extra["public_state_sha256"] = hashlib.sha256().hexdigest()
+            path.write_text(json.dumps(data) + "\n")
+            with self.assertRaisesRegex(ValueError, "public state"):
+                audit_pairs(p / "b", p / "b")
+            path.write_text(origin)
             self.assertEqual(
                 audit_pairs(p / "a", p / "c")["trajectory_differences"]["inputs"],
                 [["0", "0"]],

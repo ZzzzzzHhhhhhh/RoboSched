@@ -1,4 +1,4 @@
-"""Serve the unchanged LIBERO_PANDA SIPB adapter over local shared memory."""
+"""Serve the existing LIBERO_PANDA or pi0.5 adapter over local shared memory."""
 
 from __future__ import annotations
 
@@ -7,13 +7,42 @@ import json
 import os
 import signal
 import threading
+import time
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-from groot_libero_sipb_policy import GrootN17LiberoSIPBPolicy
 
 from robosched.serving.microbatch import MicroBatchPolicyServer
+
+
+def policy_input(row, *, pi05_seed=None):
+    # Both adapters consume the same first nine state coordinates as the
+    # native Kit observation. Its extra arm joints are audited in the worker.
+    state = np.asarray(row["state"][:3] + row["quat"] + row["state"][-2:], dtype=np.float32)
+    key = row["episode_key"]
+    if pi05_seed is not None:
+        # The unmodified pi05 adapter hashes (episode_id, step) internally.
+        key = f"{pi05_seed}/{key}"
+    return SimpleNamespace(
+        episode_id=key,
+        step=row["step"],
+        features={
+            "images.primary": row["frames"]["agentview"],
+            "images.wrist": row["frames"]["wrist"],
+            "state.proprioception": state,
+            "language.instruction": row["prompt"],
+        },
+    )
+
+
+def pi05_summary(histogram, width, length, boot_s):
+    calls = sum(histogram.values())
+    n = sum(k * count for k, count in histogram.items())
+    return dict(mode="pi05", real_queries=n, calls=calls,
+                padded_slots=calls*width - n, real_b_hist=dict(histogram),
+                canonical_b=width, canonical_l=length, avg_real_b=n/max(calls, 1), boot_s=boot_s)
 
 
 def main():
@@ -27,16 +56,32 @@ def main():
     ap.add_argument("--wait-ms", type=float, default=15)
     ap.add_argument("--adaptive-wait", action="store_true")
     ap.add_argument("--service-wait", action="store_true")
+    ap.add_argument("--pi05", action="store_true")
     args = ap.parse_args()
-    policy = GrootN17LiberoSIPBPolicy(
-        mode="sipb_sync",
-        canonical_b=args.canonical_b,
-        canonical_l=args.canonical_l,
-        base_seed=args.base_seed,
-        stats_path=str(args.stats_out),
-    )
+    t0 = time.monotonic()
+    widths = Counter()
+    if args.pi05:
+        if args.canonical_l != 200 or os.environ.get("PI05_STOCHASTIC_NOISE", "0") != "0":
+            ap.error("Inconsistent pi05 request protocol")
+        from pi05_libero_batched_policy import Pi05BatchedLiberoPolicy
+
+        policy = Pi05BatchedLiberoPolicy(
+            execute_horizon=5, max_batch_size=args.canonical_b, num_steps=10,
+            canonical_batch=True, compile_full_batch=False,
+        )
+    else:
+        from groot_libero_sipb_policy import GrootN17LiberoSIPBPolicy
+
+        policy = GrootN17LiberoSIPBPolicy(
+            mode="sipb_sync",
+            canonical_b=args.canonical_b,
+            canonical_l=args.canonical_l,
+            base_seed=args.base_seed,
+            stats_path=str(args.stats_out),
+        )
     current = args.initial_checkpoint.resolve()
     policy.load(SimpleNamespace(checkpoint_path=current))
+    boot_s = time.monotonic() - t0
 
     def switch(path):
         if Path(path).resolve() != current:
@@ -45,24 +90,9 @@ def main():
             )
 
     def infer(rows):
-        batch = []
-        for x in rows:
-            state = np.asarray(
-                x["state"][:3] + x["quat"] + x["state"][-2:], dtype=np.float32
-            )
-            batch.append(
-                SimpleNamespace(
-                    episode_id=x["episode_key"],
-                    step=x["step"],
-                    features={
-                        "images.primary": x["frames"]["agentview"],
-                        "images.wrist": x["frames"]["wrist"],
-                        "state.proprioception": state,
-                        "language.instruction": x["prompt"],
-                    },
-                )
-            )
-        return [chunk.actions.tolist() for chunk in policy.act_batch(tuple(batch))]
+        batch = tuple(policy_input(x, pi05_seed=args.base_seed if args.pi05 else None) for x in rows)
+        widths[len(batch)] += 1
+        return [chunk.actions.tolist() for chunk in policy.act_batch(batch)]
 
     server = MicroBatchPolicyServer(
         infer,
@@ -84,7 +114,13 @@ def main():
     finally:
         server.stop()
         policy.unload()
-        engine = json.loads(args.stats_out.read_text())
+        if args.pi05:
+            engine = pi05_summary(widths, args.canonical_b, args.canonical_l, boot_s)
+            if (engine["real_queries"], engine["calls"]) != (policy._total_items, policy._batch_calls):
+                raise RuntimeError("Disagreement with the pi05 model's service counters")
+        else:
+            engine = json.loads(args.stats_out.read_text())
+            engine["boot_s"] = boot_s
         args.stats_out.write_text(
             json.dumps({"engine": engine, "server": server.stats(),
                         "cpus": sorted(os.sched_getaffinity(0))}, indent=2)

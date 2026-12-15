@@ -15,6 +15,33 @@ PRELOAD = runpy.run_path(str(ROOT / "preload.py"))
 
 
 class PreloadCase(unittest.TestCase):
+    def test_existing_pi05_adapter_has_its_own_stride_and_seed_namespace(self):
+        import numpy as np
+
+        bench = runpy.run_path(str(ROOT / "bench.py"))
+        args = Obj(adapter="pi05", seed=19, batch=8, length=200, revision="test",
+                   renderer="osmesa", egl_samples=None)
+        meta = bench["protocol"](args)
+        self.assertEqual(meta["horizon"], 5)
+        self.assertIn("pi05_libero_batched_policy.py", meta["code"])
+        self.assertIn("native_server.py", meta["code"])
+        args.adapter = "native"
+        self.assertEqual(bench["protocol"](args)["horizon"], 8)
+        server = runpy.run_path(str(ROOT / "native_server.py"))
+        key = "libero_goal/01/0005"
+        row = dict(state=[0,1,2,9,9,9,7,8], quat=[3,4,5,6], frames={"agentview": 0, "wrist": 1},
+                   episode_key=key, step=10, prompt="open")
+        unmodified = server["policy_input"](row)
+        pi = server["policy_input"](row, pi05_seed=19)
+        self.assertEqual(unmodified.episode_id, key)
+        self.assertEqual(pi.episode_id, "19/" + key)
+        self.assertEqual(pi.step, 10)
+        for obs in (pi, unmodified):
+            np.testing.assert_array_equal(obs.features["state.proprioception"], np.arange(9, dtype=np.float32))
+        account = server["pi05_summary"]({2: 4, 8: 1}, 8, 200, 7.5)
+        self.assertEqual(account["padded_slots"], 24)
+        self.assertAlmostEqual(account["avg_real_b"], 3.2)
+
     def test_disjoint_cpu_masks_never_add_unassigned_cores(self):
         split = runpy.run_path(str(ROOT / "bench.py"))["cpu_masks"]
         self.assertEqual(split({8, 1, 6}, 0), ([1, 6, 8], [1, 6, 8]))

@@ -19,6 +19,10 @@ HERE = Path(__file__).resolve().parent
 HORIZONS = {"libero_10": 520, "libero_object": 280, "libero_spatial": 220, "libero_goal": 300}
 
 
+def service_script(adapter):
+    return HERE / ("head_server.py" if adapter == "head" else "native_server.py")
+
+
 def cpu_masks(cpus, policy_cpus):
     """Give the policy a disjoint subset of the inherited logical CPUs."""
     cpus = sorted(set(cpus))
@@ -60,19 +64,21 @@ def protocol(args):
         HERE / "render_batch.py",
         HERE / "preload.py",
         HERE / "sim_fast.py",
-        HERE / (args.adapter + "_server.py"),
+        service_script(args.adapter),
         HERE.parents[1] / "src/robosched/backends/libero_boot.py",
         HERE.parents[1] / "src/robosched/serving/sipb.py",
         HERE.parents[1] / "src/robosched/serving/microbatch.py",
     ]
     if args.adapter == "native":
         files.append(HERE.parent / "groot_libero_sipb_policy.py")
+    elif args.adapter == "pi05":
+        files.append(HERE.parent / "pi05_libero_batched_policy.py")
     suite = getattr(args, "suite", "libero_goal")
     return {
         "suite": suite,
         "rendering": args.renderer,
         "egl_samples": args.egl_samples,
-        "horizon": 8,
+        "horizon": 5 if args.adapter == "pi05" else 8,
         "settle": 10,
         "max_steps": HORIZONS if suite == "libero_all" else HORIZONS[suite],
         "size": 224,
@@ -91,7 +97,7 @@ def protocol(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--adapter", choices=["native", "head"], required=True)
+    parser.add_argument("--adapter", choices=["native", "head", "pi05"], required=True)
     parser.add_argument("--policy-python", required=True)
     parser.add_argument("--checkpoints", type=Path, nargs="+", required=True)
     parser.add_argument("--revision", required=True)
@@ -110,7 +116,7 @@ def main():
     parser.add_argument("--cost-cache", type=Path)
     parser.add_argument("--seed", type=int, default=97)
     parser.add_argument("--batch", type=int, default=8)
-    parser.add_argument("--length", type=int, default=180)
+    parser.add_argument("--length", type=int, help="Token length, 200 for pi05 or 180 otherwise by default")
     parser.add_argument("--wait-ms", type=float, default=15)
     parser.add_argument("--lp-threads", type=int, default=1)
     parser.add_argument("--policy-cpus", type=int, default=0,
@@ -159,6 +165,11 @@ def main():
         help="Load policy before workers, keep reset images, use fixed coalescing",
     )
     args = parser.parse_args()
+    if args.length is None:
+        args.length = 200 if args.adapter == "pi05" else 180
+    if args.adapter == "pi05":
+        if args.length != 200 or os.environ.get("PI05_STOCHASTIC_NOISE", "0") != "0":
+            parser.error("The pi05 adapter requires fixed length 200 and deterministic noise")
     allowed = sorted(os.sched_getaffinity(0))
     try:
         sim_cpus, policy_cpus = cpu_masks(allowed, args.policy_cpus)
@@ -218,8 +229,8 @@ def main():
         parser.error("The reference runtime uses a fixed wait window")
     if min(args.workers, args.cache, args.batch, args.length, args.lp_threads) <= 0:
         parser.error("Resource limits and canonical dimensions must be positive")
-    if args.adapter == "native" and len(args.checkpoints) != 1:
-        parser.error("native mode needs one checkpoint")
+    if args.adapter in ("native", "pi05") and len(args.checkpoints) != 1:
+        parser.error("The selected adapter serves one immutable checkpoint")
     if not 1 <= args.replicas <= args.workers:
         parser.error("replicas must be between 1 and workers")
     checkpoints = [str(p.resolve(strict=True)) for p in args.checkpoints]
@@ -281,7 +292,7 @@ def main():
             EXP_CLEAN_SOFT_RESET="0" if args.fresh_reset else "1",
             EXP_IMAGE_SIZE="224",
             EXP_SETTLE_STEPS="10",
-            EXP_REPLAN_STEPS="8",
+            EXP_REPLAN_STEPS=str(proto["horizon"]),
             EXP_MAX_STEPS=str(0 if combined else HORIZONS[args.suite]),
             TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1",
         )
@@ -404,7 +415,7 @@ def main():
                 command = [
                     args.policy_python,
                     "-u",
-                    str(HERE / (args.adapter + "_server.py")),
+                    str(service_script(args.adapter)),
                     "--initial-checkpoint",
                     checkpoints[0],
                     "--sock",
@@ -420,6 +431,8 @@ def main():
                     "--stats-out",
                     str(paths[-1]),
                 ]
+                if args.adapter == "pi05":
+                    command.append("--pi05")
                 if args.adaptive_wait:
                     command.append("--adaptive-wait")
                 if args.service_wait:
@@ -492,13 +505,8 @@ def main():
             stats = [json.loads(path.read_text()) for path in paths]
             counts = {
                 k: sum(r["engine"][k] for r in stats)
-                for k in (
-                    "real_queries",
-                    "padded_slots",
-                    "calls",
-                    "gpu_ms_total",
-                    "prep_ms_total",
-                )
+                for k in ("real_queries", "padded_slots", "calls", "gpu_ms_total", "prep_ms_total")
+                if all(k in r["engine"] for r in stats)
             }
             counts["avg_real_b"] = round(
                 counts["real_queries"] / max(1, counts["calls"]), 3

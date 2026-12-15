@@ -198,6 +198,11 @@ def read_run(path):
                 "Render service accounting mismatch")
     queries = {row["item_id"]: m["queries"] for row, m in zip(rows, metrics)}
     proto = cfg["protocol"]
+    require(proto["adapter"] == args["adapter"]
+            and proto["horizon"] == (5 if args["adapter"] == "pi05" else 8),
+            "Policy adapter or action cadence mismatch")
+    if args["adapter"] == "pi05":
+        require(proto["L"] == args["length"] == 200, "Incorrect pi05 tokenizer length")
     if "state_audit" in proto:
         require(proto["state_audit"] == "mjSTATE_INTEGRATION-v1"
                 and all(row["metadata"]["robosched_integration_v1"]["samples"]

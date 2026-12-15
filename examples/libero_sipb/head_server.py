@@ -393,6 +393,7 @@ def main() -> None:
     ap.add_argument("--memory-fraction", type=float, default=0.85)
     ap.add_argument("--stats-out", type=Path, default=None)
     ap.add_argument("--adaptive-wait", action="store_true")
+    ap.add_argument("--service-wait", action="store_true")
     args = ap.parse_args()
 
     engine = GrootSIPBEngine(
@@ -412,6 +413,8 @@ def main() -> None:
         reload_fn=engine.reload,
         canonical_batch=False,
         adaptive_wait=args.adaptive_wait,
+        service_wait=args.service_wait,
+        record_timing=True,
         initial_checkpoint=str(args.initial_checkpoint.resolve()),
     )
 

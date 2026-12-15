@@ -25,6 +25,7 @@ def main():
     ap.add_argument("--base-seed", default="97")
     ap.add_argument("--wait-ms", type=float, default=15)
     ap.add_argument("--adaptive-wait", action="store_true")
+    ap.add_argument("--service-wait", action="store_true")
     args = ap.parse_args()
     policy = GrootN17LiberoSIPBPolicy(
         mode="sipb_sync",
@@ -68,6 +69,8 @@ def main():
         max_batch_size=args.canonical_b,
         max_wait_ms=args.wait_ms,
         adaptive_wait=args.adaptive_wait,
+        service_wait=args.service_wait,
+        record_timing=True,
         initial_checkpoint=str(current),
         reload_fn=switch,
     )

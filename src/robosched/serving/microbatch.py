@@ -29,6 +29,7 @@ import socket
 import struct
 import threading
 import time
+from bisect import bisect_right
 from collections import deque
 from dataclasses import dataclass, field
 from multiprocessing import shared_memory
@@ -132,6 +133,62 @@ class ReturnWindow:
         return deadline
 
 
+class ServiceWindow(ReturnWindow):
+    """Buy additional batch slots only when their estimated service share pays for waiting.
+
+    A recomputation only uses past, same-episode round trips. The hard bound
+    is relative to the oldest request, including time queued behind inference.
+    An approximate cost of one slot is service / capacity. Late clients and
+    those in the current batch must not contribute phantom future requests.
+    """
+
+    def __init__(self, capacity):
+        super().__init__()
+        self.capacity = capacity
+        self._ordered = []
+
+    def observe(self, batch, start, finish):
+        super().observe(batch, start, finish)
+        self._ordered = sorted(self.gaps)
+
+    def deadline(self, batch, opened, limit):
+        hard = min(opened, batch[0].arrived) + limit
+        if self.service_s is None or len(self._ordered) < 8:
+            return super().deadline(batch, opened, limit)
+        now = max(opened, batch[-1].arrived)
+        missing = self.capacity - len(batch)
+        if hard <= now or missing <= 0:
+            return min(hard, now)
+        occupied = {r.client for r in batch}
+        gaps = self._ordered
+        # Estimate residual time from the conditional empirical distribution
+        # given that each unserved client has not yet returned.
+        ages = []
+        for key, (sent, _, _) in self.replies.items():
+            if key in occupied:
+                continue
+            age = max(0.0, now - sent)
+            idx = bisect_right(gaps, age)
+            if idx < len(gaps):
+                ages.append((age, idx))
+        if not ages:
+            return now
+        unit = self.service_s / self.capacity
+        # A conservative fixed grid bounds planning work even in a long tail.
+        best, end = 0.0, now
+        budget = min(hard - now, unit * min(len(ages), missing))
+        for i in range(1, 9):
+            delay = budget * i / 8
+            expected = sum(
+                (bisect_right(gaps, age + delay) - idx) / (len(gaps) - idx)
+                for age, idx in ages
+            )
+            gain = unit * min(missing, expected) - delay
+            if gain > best:
+                best, end = gain, now + delay
+        return min(hard, end)
+
+
 class MicroBatchPolicyServer:
     """Unix-domain-socket + POSIX-SHM dynamic micro-batching inference server."""
 
@@ -147,6 +204,8 @@ class MicroBatchPolicyServer:
         initial_checkpoint: str | None = None,
         adaptive_wait: bool = False,
         bucket_key_fn: Callable[[dict[str, Any]], Any] | None = None,
+        service_wait: bool = False,
+        record_timing: bool = False,
     ) -> None:
         self.act_batch_fn = act_batch_fn
         self.socket_path = Path(socket_path)
@@ -156,6 +215,11 @@ class MicroBatchPolicyServer:
         self.canonical_batch = bool(canonical_batch)
         self.bucket_key_fn = bucket_key_fn
         self._window = ReturnWindow() if adaptive_wait else None
+        if service_wait:
+            if not adaptive_wait or bucket_key_fn is not None:
+                raise ValueError("Service waits require adaptive waits and one eligible request class")
+            self._window = ServiceWindow(self.max_batch_size)
+        self._timing = deque(maxlen=20000) if record_timing else None
         self._collect_s = 0.0
         self._prediction_batches = 0
 
@@ -314,6 +378,9 @@ class MicroBatchPolicyServer:
                         self._window.observe(batch, t0, finish)
                         self._prediction_batches += int(predicted)
                     self._collect_s += t0 - opened
+                    if self._timing is not None:
+                        self._timing.append([round(first.arrived, 6), round(opened, 6),
+                                             round(t0, 6), round(finish, 6), b_len])
                     self._batches += 1
                     self._requests += b_len
                     self._padded_slots += pad_n
@@ -459,6 +526,8 @@ class MicroBatchPolicyServer:
             return {
                 "batches": self._batches,
                 "adaptive_wait": self._window is not None,
+                "service_wait": isinstance(self._window, ServiceWindow),
+                **({"batch_timing": list(self._timing)} if self._timing is not None else {}),
                 "collect_s": round(self._collect_s, 5),
                 "gap_samples": self._window.gap_samples if self._window else 0,
                 "prediction_batches": self._prediction_batches,

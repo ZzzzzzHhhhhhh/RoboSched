@@ -6,6 +6,7 @@ from collections import Counter, deque
 from typing import Any
 
 from .adaptive import Controller
+from .horizon import HorizonController
 
 
 class AffinityQueue:
@@ -17,12 +18,14 @@ class AffinityQueue:
     """
 
     def __init__(self, items: dict[str, dict[str, Any]], *, tail="split"):
-        if tail not in ("split", "wait", "adaptive", "joint"):
-            raise ValueError("affinity tail must be split, wait, adaptive or joint")
+        if tail not in ("split", "wait", "adaptive", "joint", "horizon"):
+            raise ValueError("affinity tail must be split, wait, adaptive, joint or horizon")
         self.tail = tail
         self.controller = (
             Controller(joint=tail == "joint") if tail in ("adaptive", "joint") else None
         )
+        if tail == "horizon":
+            self.controller = HorizonController()
         self.items = items
         self.pending = {}
         self.routes = {}
@@ -142,7 +145,7 @@ class AffinityQueue:
                 groups.remove(key)
             self.resident.pop(slot, None)
             self.sim_cache.pop(slot, None)
-            if self.tail == "joint" and reason != "hit":
+            if self.tail in ("joint", "horizon") and reason != "hit":
                 self.controller.cold.add(iid)
             self.routes[iid] = slot
             active[key] += 1
@@ -150,8 +153,15 @@ class AffinityQueue:
 
         # Bound coordinator lock time for large manifests. Use the existing
         # linear-time rule outside the planning window and learn throughout.
+        if (self.tail == "horizon" and node is not None and estimator is not None
+                and width <= 64 and len(groups) <= 128):
+            self.controller.dispatch(
+                self, node, estimator, now, idle, groups, want, bind, emit
+            )
+            return pairs
         if (
             self.controller is not None
+            and self.tail != "horizon"
             and node is not None
             and estimator is not None
             and width <= (32 if self.tail == "joint" else 16)

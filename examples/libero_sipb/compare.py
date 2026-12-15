@@ -73,6 +73,22 @@ def read_run(path):
         for x in (d / "completed.jsonl").read_text().splitlines()
     ]
     metrics = [row["records"][0]["metrics"] for row in rows]
+    pool = {}
+    if args.get("preload", "off") != "off":
+        pool = load("pool.json")
+        require(pool["mode"] == args["preload"] and not pool["failed"]
+                and pool["children"] == args["workers"]
+                and pool["scenes"] == int(args["preload"] == "scene"),
+                "Simulator preload accounting mismatch")
+    if args.get("render_batch"):
+        render = load("render.json")
+        rt, rs = render["engine"], render["server"]
+        require(rt["contexts"] >= 1 and rt["views"] == 2 * rt["tables"]
+                and rt["tables"] == rs["requests"]
+                and sum(m["camera_frames"] for m in metrics) <= rt["views"]
+                and 1 <= rt["readbacks"] == rs["batches"] <= rt["tables"]
+                and 0 < rs["max_batch_size_seen"] <= args["render_batch"],
+                "Render service accounting mismatch")
     queries = {row["item_id"]: m["queries"] for row, m in zip(rows, metrics)}
     require(
         len(rows)
@@ -122,6 +138,8 @@ def read_run(path):
             srv.get("adaptive_wait", False) == args.get("adaptive_wait", False),
             "Batch window mismatch",
         )
+        require(srv.get("service_wait", False) == args.get("service_wait", False),
+                "Service wait mismatch")
     if args.get("adaptive_wait"):
         samples = sum(x["server"].get("gap_samples", 0) for x in lanes)
         require(samples > 0 or valid == len(rows), "No within-episode timing samples")
@@ -137,7 +155,9 @@ def read_run(path):
             "seconds": wall,
             "eval_s": summary["makespan_s"],
             "outside_eval_s": round(wall - summary["makespan_s"], 4),
-            "builds": sum(m["env_created"] for m in metrics),
+            "builds": sum(m["env_created"] for m in metrics) + pool.get("scenes", 0),
+            "parent_prepare_s": pool.get("prepare_s", 0.0),
+            "context_worker_s": round(sum(m.get("context_setup_s", 0) for m in metrics), 4),
             "build_worker_s": round(sum(m["build_s"] for m in metrics), 4),
             "queries": valid,
             "padded_slots": eng["padded_slots"],
@@ -159,7 +179,7 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
     if include_simulation:
         # The rasterizer and sample count remain part of the strict protocol.
         for cfg in (a, b):
-            for flag in ("share_models", "fast_physics", "reuse_layouts",
+            for flag in ("share_models", "fast_physics", "reuse_layouts", "preload",
                          "render_batch", "render_wait_ms"):
                 cfg["args"].pop(flag, None)
     require(a == b, "Unequal resources, startup width or evaluation settings")

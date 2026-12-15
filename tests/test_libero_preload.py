@@ -1,0 +1,74 @@
+"""The launcher remains a single command across all audited execution variants."""
+import os
+import runpy
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as Obj
+from unittest.mock import patch
+
+from robosched.backends.command import load_items_jsonl
+
+ROOT = Path(__file__).resolve().parents[1] / "examples/libero_sipb"
+PRELOAD = runpy.run_path(str(ROOT / "preload.py"))
+
+
+class PreloadCase(unittest.TestCase):
+    def test_no_fork_gpu_threaded_or_non_linux(self):
+        guard = PRELOAD["check_parent"]
+        with patch.object(sys, "platform", "linux"), patch.dict(os.environ, CUDA_VISIBLE_DEVICES="", MUJOCO_GL="osmesa"):
+            with patch.object(os, "listdir", return_value=["only"]):
+                guard()
+                with patch.dict(os.environ, CUDA_VISIBLE_DEVICES="4"), self.assertRaises(RuntimeError):
+                    guard()
+                with patch.dict(os.environ, MUJOCO_GL="egl"), self.assertRaises(RuntimeError):
+                    guard()
+            with patch.object(os, "listdir", return_value=["one", "two"]), self.assertRaises(RuntimeError):
+                guard()
+        with patch.object(sys, "platform", "darwin"), self.assertRaises(RuntimeError):
+            guard()
+
+    def test_deferred_graphics_context_invokes_exactly_one_forward(self):
+        class Sim:
+            calls = 0
+
+            def forward(self):
+                self.calls += 1
+
+            def add_render_context(self, ctx):
+                self.context = ctx
+
+        sim = Sim()
+        option = lambda: Obj(geomgroup=[1, 1, 1])
+        with patch.dict(sys.modules, {"mujoco": Obj(MjvOption=option)}):
+            deferred = PRELOAD["Deferred"](sim, -1)
+        sim.context.vopt.geomgroup[0] = 0
+
+        def constructor(s, device_id):
+            self.assertEqual(device_id, -1)
+            s.forward()
+            ctx = Obj(vopt=option())
+            s.add_render_context(ctx)
+            return ctx
+
+        with patch.dict(sys.modules, {"robosuite.utils.binding_utils": Obj(MjRenderContextOffscreen=constructor)}):
+            deferred.materialize(sim)
+        self.assertEqual(sim.context.vopt.geomgroup, [0, 1, 1])
+        self.assertEqual(sim.calls, 1)
+        self.assertNotIn("forward", vars(sim))
+        sim.forward()
+        self.assertEqual(sim.calls, 2)
+
+    def test_disjoint_initial_states_are_explicit_in_manifest(self):
+        write = runpy.run_path(str(ROOT / "bench.py"))["write_items"]
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "items.jsonl"
+            write(dest, "0-1", 10, 2)
+            items = load_items_jsonl(dest)
+            self.assertEqual([row.payload["episode"] for row in items], [10, 10, 11, 11])
+            self.assertEqual(items[3].item_id, "task-0001-ep-0011")
+            self.assertEqual(items[1].payload["seed"], 10)
+            self.assertEqual(len(set(row.item_id for row in items)), 4)
+            with self.assertRaises(ValueError):
+                write(Path(temp)/"dup", "0-2,0-1", 0, 3)

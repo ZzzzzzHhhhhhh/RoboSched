@@ -11,6 +11,11 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
+if __name__ == "__main__" and os.environ.get("EXP_PRELOAD", "off") != "off":
+    from preload import attach
+
+    raise SystemExit(attach(Path(os.environ["EXP_SOCK_DIR"])))
+
 os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
@@ -163,16 +168,18 @@ class _TaskSlot:
 _STATE: dict[str, Any] = {}
 
 
+def _policy_path() -> Path:
+    gpu_id = os.environ.get("ROBOSCHED_GPU", "0")
+    lane = int(os.environ["ROBOSCHED_WORKER_ID"]) % int(os.environ.get("EXP_REPLICAS", "1"))
+    return Path(os.environ["EXP_SOCK_DIR"]) / f"groot_gpu{gpu_id}_r{lane}.sock"
+
+
 def _setup() -> None:
     remote_render = int(os.environ.get("EXP_RENDER_BATCH", "0")) > 0
     if not remote_render:
         renderer.configure_worker()
     suite_name = os.environ.get("EXP_SUITE", "libero_goal")
     sock_dir = Path(os.environ["EXP_SOCK_DIR"])
-    gpu_id = os.environ.get("ROBOSCHED_GPU", "0")
-    replicas = int(os.environ.get("EXP_REPLICAS", "1"))
-    lane = int(os.environ["ROBOSCHED_WORKER_ID"]) % replicas
-    sock_path = sock_dir / f"groot_gpu{gpu_id}_r{lane}.sock"
     if suite_name != "libero_goal":
         raise ValueError("This adapter is restricted to LIBERO-Goal")
     if os.environ.get("EXP_SHARE_MODELS") == "1":
@@ -220,7 +227,7 @@ def _setup() -> None:
         name_to_tid=name_to_tid,
         init_states_cache=init_states_cache,
         client=None,
-        socket_path=sock_path,
+        socket_path=_policy_path(),
         clean_soft_reset=clean_soft_reset,
         chunk_camera=chunk_camera,
         cache_size=max(1, cache_size),
@@ -410,6 +417,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
     steps = 0
     queries = 0
     t_policy_s = 0.0
+    first_request_s = None
+    first_reply_s = None
     waits = []
     batches = []
     service_times = []
@@ -446,6 +455,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             )
 
             tp0 = time.perf_counter()
+            if not queries:
+                first_request_s = tp0
             resp = client.act(
                 {
                     "state": st.tolist(),
@@ -458,6 +469,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
                 expected_checkpoint=ctx.checkpoint,
             )
             waits.append(time.perf_counter() - tp0)
+            if not queries:
+                first_reply_s = tp0 + waits[-1]
             batches.append(int(resp["batch_size"]))
             service_times.append(float(resp["service_s"]))
             t_policy_s += waits[-1]
@@ -497,6 +510,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             **(_STATE["models"].take_stats() if "models" in _STATE else {}),
             "env_created": int(env_created),
             "layout_switch": int(_STATE["rebound"]),
+            "context_setup_s": round(_STATE.pop("materialize_s", 0.0), 6),
             "build_s": round(build_s, 5),
             "reset_s": round(t_reset_s, 4),
             "settle_s": round(t_settle_s, 4),
@@ -504,6 +518,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             "sim_s": round(t_sim_s, 4),
         },
         "metadata": {
+            "robosched_clock": {"start": t_ep0, "request": first_request_s,
+                                "reply": first_reply_s, "end": t_ep0 + elapsed_s},
             "robosched_env_cache_v1": _cache_groups(),
             "elapsed_s": elapsed_s - build_s,
             "inference_wait_s": t_policy_s,

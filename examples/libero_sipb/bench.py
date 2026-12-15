@@ -17,6 +17,20 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 
+def write_items(path, tasks, start, count):
+    """Use explicit, stable IDs to separate evaluation from duration calibration."""
+    from robosched.backends.command import parse_task_list
+
+    names = parse_task_list(tasks)
+    if len(set(names)) != len(names) or start < 0 or count < 1:
+        raise ValueError("Expected nonduplicated tasks and a positive episode range")
+    with path.open("x") as f:
+        for ep in range(start, start + count):
+            for task in names:
+                row = dict(task=task, episode=ep, seed=ep, item_id=f"{task}-ep-{ep:04d}")
+                f.write(json.dumps(row) + "\n")
+
+
 def protocol(args):
     # The socket, parallelism and scheduling knobs are execution details.
     # Stamp the evaluator and checkpoint metadata separately from them.
@@ -25,6 +39,7 @@ def protocol(args):
         HERE / "catalog.py",
         HERE / "renderer.py",
         HERE / "render_batch.py",
+        HERE / "preload.py",
         HERE / "sim_fast.py",
         HERE / (args.adapter + "_server.py"),
         HERE.parents[1] / "src/robosched/serving/sipb.py",
@@ -41,6 +56,7 @@ def protocol(args):
         "max_steps": 300,
         "size": 224,
         "seed": args.seed,
+        "episode_start": getattr(args, "episode_start", 0),
         "adapter": args.adapter,
         "B": args.batch,
         "L": args.length,
@@ -61,6 +77,8 @@ def main():
     parser.add_argument("--gpu", type=int, required=True)
     parser.add_argument("--workers", type=int, default=10)
     parser.add_argument("--episodes", type=int, default=4)
+    parser.add_argument("--episode-start", type=int, default=0,
+                        help="First initial state index for each task. Useful for held-out tests")
     parser.add_argument("--tasks", default="0-9")
     parser.add_argument("--replicas", type=int, default=1)
     parser.add_argument("--replica-peak-gib", type=float, default=0.0)
@@ -77,6 +95,8 @@ def main():
     parser.add_argument("--egl-samples", type=int, choices=(0, 2, 4),
                         help="NVIDIA EGL multisampling. A change defines a new evaluation protocol.")
     parser.add_argument("--cache", type=int, default=2)
+    parser.add_argument("--preload", choices=("off", "imports", "scene"), default="off",
+                        help="Linux CPU workers only. Preload the simulator before creating GL contexts")
     parser.add_argument("--share-models", action="store_true",
                         help="Compile a scene XML once per sweep and load private copies")
     parser.add_argument("--reuse-layouts", action="store_true",
@@ -85,10 +105,12 @@ def main():
                         help="Reuse MuJoCo substep work with the validated Panda controller")
     parser.add_argument(
         "--scheduler",
-        choices=["fifo", "split", "adaptive", "wait", "joint"],
+        choices=["fifo", "split", "adaptive", "wait", "joint", "horizon"],
         required=True,
     )
     parser.add_argument("--adaptive-wait", action="store_true")
+    parser.add_argument("--service-wait", action="store_true",
+                        help="Use expected additional service share to price coalescing delays")
     parser.add_argument(
         "--pipeline",
         choices=("standard", "shared"),
@@ -107,6 +129,14 @@ def main():
     )
     args = parser.parse_args()
     shared = args.pipeline == "shared"
+    if args.service_wait:
+        args.adaptive_wait = True
+    if args.episode_start < 0 or args.episodes <= 0 or args.episode_start + args.episodes > 50:
+        parser.error("LIBERO-Goal needs a nonempty range of initial states within 0..49")
+    if args.preload != "off" and (not shared or args.renderer != "osmesa" or sys.platform != "linux"):
+        parser.error("Preload requires Linux, --pipeline shared and --renderer osmesa")
+    if args.preload == "scene" and not args.reuse_layouts:
+        parser.error("Scene preload requires --reuse-layouts")
     if (args.fast_physics or args.share_models or args.reuse_layouts) and not shared:
         parser.error("Simulation optimizations require --pipeline shared")
     if args.renderer == "egl":
@@ -154,6 +184,8 @@ def main():
         "args": vars(args),
         "protocol": proto,
         "cpus": sorted(os.sched_getaffinity(0)),
+        "cost_cache_sha256": hashlib.sha256(args.cost_cache.read_bytes()).hexdigest()
+        if args.cost_cache else None,
     }
     (out / "settings.json").write_text(json.dumps(record, default=str, indent=2))
     fifo = args.scheduler == "fifo"
@@ -163,6 +195,7 @@ def main():
             MUJOCO_GL=args.renderer,
             PYOPENGL_PLATFORM=args.renderer,
             EXP_RENDERER=args.renderer,
+            EXP_PRELOAD=args.preload,
             EXP_RENDER_BATCH=str(args.render_batch),
             EXP_RENDER_WAIT=str(args.render_wait_ms),
             EXP_EGL_SAMPLES=str(args.egl_samples),
@@ -197,7 +230,12 @@ def main():
                 "ICD": {"library_path": "libEGL_nvidia.so.0"},
             }))
             sim_env.setdefault("__EGL_VENDOR_LIBRARY_FILENAMES", str(vendor))
-        worker = shlex.join([sys.executable, "-u", str(HERE / "worker_libero.py")])
+        worker = "exec " + shlex.join([sys.executable, "-u", str(HERE / "worker_libero.py")])
+        work = ["--tasks", args.tasks]
+        if args.episode_start:
+            path = out / "items.jsonl"
+            write_items(path, args.tasks, args.episode_start, args.episodes)
+            work = ["--items-jsonl", str(path)]
         cmd = [
             sys.executable,
             "-m",
@@ -208,8 +246,7 @@ def main():
             "persistent-cmd",
             "--cmd",
             worker,
-            "--tasks",
-            args.tasks,
+            *work,
             "--episodes",
             str(args.episodes),
             "--suite",
@@ -261,16 +298,25 @@ def main():
         print(f"Replica startup width {width}")
         paths = []
         processes = []
-        render_process = None
+        auxiliary = None
         sockets = []
         catalog = None
         try:
             if args.render_batch:
-                render_process = subprocess.Popen(
+                auxiliary = subprocess.Popen(
                     [sys.executable, "-u", str(HERE / "render_batch.py"), str(out / "render.json")],
                     env=dict(sim_env, CUDA_VISIBLE_DEVICES=str(args.gpu),
                              MUJOCO_EGL_DEVICE_ID=str(args.gpu)),
                     stdout=files.enter_context((out / "render.log").open("w")),
+                    stderr=subprocess.STDOUT,
+                )
+            elif args.preload != "off":
+                auxiliary = subprocess.Popen(
+                    [sys.executable, "-u", str(HERE / "preload.py"), args.preload, str(out / "pool.json")],
+                    env=dict(sim_env, CUDA_VISIBLE_DEVICES="", ROBOSCHED_GPU=str(args.gpu),
+                             ROBOSCHED_WORKER_ID="0"),
+                    stdin=subprocess.DEVNULL,
+                    stdout=files.enter_context((out / "pool.log").open("w")),
                     stderr=subprocess.STDOUT,
                 )
             if shared:
@@ -312,6 +358,8 @@ def main():
                 ]
                 if args.adaptive_wait:
                     command.append("--adaptive-wait")
+                if args.service_wait:
+                    command.append("--service-wait")
                 log = files.enter_context(
                     (out / ("server.log" if not lane else f"server_{lane}.log")).open(
                         "w"
@@ -340,7 +388,7 @@ def main():
             sweep_start = time.monotonic()
             with subprocess.Popen(cmd, env=sim_env) as sweep:
                 while sweep.poll() is None:
-                    if (render_process is not None and render_process.poll() is not None) or any(
+                    if (auxiliary is not None and auxiliary.poll() is not None) or any(
                         p.poll() is not None for p in processes
                     ) or (
                         catalog is not None and catalog.poll() not in (None, 0)
@@ -357,11 +405,11 @@ def main():
                 raise RuntimeError("Failed to publish state catalog")
             if any(p.poll() is not None for p in processes):
                 raise RuntimeError("Unexpected policy exit")
-            if render_process is not None and render_process.poll() is not None:
-                raise RuntimeError("Unexpected renderer exit")
+            if auxiliary is not None and auxiliary.poll() is not None:
+                raise RuntimeError("Unexpected simulation service exit")
         finally:
-            if render_process is not None:
-                processes.append(render_process)
+            if auxiliary is not None:
+                processes.append(auxiliary)
             if catalog is not None and catalog.poll() is None:
                 catalog.kill()
                 catalog.wait()
@@ -401,6 +449,7 @@ def main():
     )
     stats = json.loads((out / "stats.json").read_text())["engine"]
     timing = {
+        "origin_s": t0,
         "total_s": round(elapsed, 4),
         "sweep_process_s": round(sweep_end - sweep_start, 4),
         "before_sweep_s": round(sweep_start - t0, 4),

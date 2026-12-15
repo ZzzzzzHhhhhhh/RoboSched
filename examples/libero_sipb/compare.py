@@ -168,6 +168,18 @@ def check_threads(args, proto, rows):
             "Worker thread settings differ from plan")
 
 
+def check_control(mode, metrics, steps):
+    fields = ("jacobian_updates", "gripper_updates")
+    if mode == "stock":
+        require(not any(k in metrics for k in fields), "Unexpected shared control reads")
+        return
+    expected = 25 * steps
+    require(mode == "fused" and steps > 0 and all(type(metrics.get(k)) is int for k in fields)
+            and metrics["gripper_updates"] == expected
+            and expected - 1 <= metrics["jacobian_updates"] <= expected,
+            "Panda substep counts disagree with the recorded episode")
+
+
 def check_mesh_passes(args, rows):
     """Tie every episode, including fallback frames, to one requested renderer."""
     library = args.get("pass_library")
@@ -380,6 +392,9 @@ def read_run(path):
     check_threads(args, cfg["protocol"], rows)
     require(all(len(row["records"]) == 1 for row in rows), "Expected one record per lease")
     check_mesh_passes(args, rows)
+    for row in rows:
+        rec = row["records"][0]
+        check_control(args.get("controller", "stock"), rec["metrics"], rec["steps"] + cfg["protocol"].get("settle", 0))
     metrics = [row["records"][0]["metrics"] for row in rows]
     if args.get("fresh_reset") and cfg["protocol"].get("reset_target") == "libero-fresh-instance-hard-reset-v2":
         require(all(m["env_created"] == 1 for m in metrics), "Fresh instance reused across episodes")
@@ -627,7 +642,8 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
         # The rasterizer and sample count remain part of the strict protocol.
         for cfg in (a, b):
             for flag in ("share_models", "fast_physics", "reuse_layouts", "preload", "cull_meshes", "fresh_reset",
-                         "render_batch", "render_wait_ms", "mesh_passes", "pass_library", "pass_sha256"):
+                         "render_batch", "render_wait_ms", "mesh_passes", "pass_library", "pass_sha256",
+                         "controller"):
                 cfg["args"].pop(flag, None)
     require(a == b, "Unequal resources, startup width or evaluation settings")
     require(q1 == q2, "Per-episode query counts differ")

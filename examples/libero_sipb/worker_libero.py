@@ -131,10 +131,19 @@ class _TaskSlot:
             if self.gate is not None:
                 self.gate.attach(inner)
 
-        self.step = (
+        self.control = None
+        self.advance = (
             sim_fast.make_step(env, _OBS_HASH_FIELDS)
             if _STATE.get("fast_physics") else env.step
         )
+
+    def step(self, action):
+        if self.control is not None:
+            return self.control.step(self.advance, action)
+        return self.advance(action)
+
+    def control_stats(self):
+        return self.control.stats() if self.control is not None else {}
 
     def reset_for_episode(self, ep_idx: int) -> dict[str, Any]:
         if _STATE.get("cull_meshes") and self.visibility is None:
@@ -176,6 +185,14 @@ class _TaskSlot:
         else:
             self.env.reset()
         obs = self.env.set_init_state(self.init_states[ep_idx])
+        if _STATE.get("controller") == "fused":
+            if not _STATE.get("fast_physics") or not self.clean_soft_reset:
+                raise RuntimeError("Shared control reads need persistent fast stepping")
+            import mujoco
+            from control_reads import SharedReads
+
+            inner = self.env.env
+            self.control = SharedReads(inner.robots[0], inner.sim, mujoco)
         if self.gate is not None:
             self.gate.attach(self.env.env)
         return obs
@@ -269,6 +286,7 @@ def _setup() -> None:
         tasks=tasks,
         single_build=os.environ.get("EXP_SINGLE_BUILD") == "1",
         fast_physics=os.environ.get("EXP_FAST_PHYSICS") == "1",
+        controller=os.environ.get("EXP_CONTROLLER", "stock"),
         cull_meshes=os.environ.get("EXP_CULL_MESHES") == "1",
         bddl_root=bddl_root,
         name_to_tid=name_to_tid,
@@ -637,6 +655,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             "camera_s": round(slot.gate.camera_s, 6) if slot.gate else None,
             "camera_frames": slot.gate.frames if slot.gate else None,
             **(slot.visibility.take_stats() if slot.visibility else {}),
+            **slot.control_stats(),
             **(_STATE["models"].take_stats() if "models" in _STATE else {}),
             "env_created": int(env_created),
             "layout_switch": int(_STATE["rebound"]),

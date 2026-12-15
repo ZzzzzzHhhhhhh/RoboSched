@@ -24,7 +24,7 @@ def validate(rows):
     options = {"name", "suite", "partition", "episode_start", "episodes", "tasks",
                "scheduler", "workers", "preload", "simulation", "wait_ms", "cycle_wait_ms",
                "sim_slots", "sim_order", "period_wait_ms", "routing", "mesh_passes", "lp_threads",
-               "input_stage"}
+               "input_stage", "controller"}
     require(type(rows) is list and rows, "Expected a nonempty list of jobs")
     names = set()
     for row in rows:
@@ -55,6 +55,8 @@ def validate(rows):
             require(row["mesh_passes"] in ("combined", "separate", "sampled"), "Unknown rendering mode")
         if "input_stage" in row:
             require(row["input_stage"] in ("serial", "ahead"), "Unknown input pipeline")
+        if "controller" in row:
+            require(row["controller"] in ("stock", "fused"), "Unknown controller mode")
         if "sim_slots" in row:
             require(type(row["sim_slots"]) is int and row["sim_slots"] >= 0, "Invalid slot count")
         if "sim_order" in row:

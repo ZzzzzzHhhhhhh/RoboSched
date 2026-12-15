@@ -110,6 +110,7 @@ def protocol(args):
         HERE / "preload.py",
         HERE / "session.py",
         HERE / "sim_fast.py",
+        HERE / "control_reads.py",
         service_script(args.adapter),
         HERE.parents[1] / "src/robosched/backends/libero_boot.py",
         HERE.parents[1] / "src/robosched/serving/sipb.py",
@@ -223,6 +224,8 @@ def main(argv=None, *, session=None):
                         help="Rebind compatible Goal or Spatial tasks on a clean resident tabletop")
     parser.add_argument("--fast-physics", action="store_true",
                         help="Reuse MuJoCo substep work with the validated Panda controller")
+    parser.add_argument("--controller", choices=("stock", "fused"), default="stock",
+                        help="Share Jacobian reads within stock Panda control updates (experimental)")
     parser.add_argument("--fresh-reset", action="store_true",
                         help="Reference with a native hard reset on every episode, without model caching")
     parser.add_argument("--cull-meshes", action="store_true",
@@ -322,6 +325,8 @@ def main(argv=None, *, session=None):
         parser.error("The native hard-reset reference requires OSMesa and stock simulation")
     if args.cull_meshes and (not shared or args.renderer != "osmesa"):
         parser.error("Mesh culling requires --pipeline shared and OSMesa")
+    if args.controller == "fused" and not args.fast_physics:
+        parser.error("Fused control reads require --fast-physics or --simulation optimized")
     args.mesh_passes = args.mesh_passes or ("separate" if args.pass_library else "combined")
     if args.mesh_passes in ("separate", "sampled"):
         if not args.cull_meshes or args.pass_library is None or sys.platform != "linux":
@@ -428,6 +433,7 @@ def main(argv=None, *, session=None):
             EXP_SHARE_MODELS="1" if args.share_models else "0",
             EXP_REUSE_LAYOUTS="1" if args.reuse_layouts else "0",
             EXP_FAST_PHYSICS="1" if args.fast_physics else "0",
+            EXP_CONTROLLER=args.controller,
             EXP_CULL_MESHES="1" if args.cull_meshes else "0",
             EXP_PASS_LIBRARY=args.pass_library or "",
             EXP_PASS_SHA256=args.pass_sha256 or "",

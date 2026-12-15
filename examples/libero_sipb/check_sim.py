@@ -19,6 +19,7 @@ import subprocess
 import sys
 
 from bench import HORIZONS, simulation_settings
+from compare import check_control
 from robosched.backends.command import parse_task_list
 
 OBS = ("agentview_image", "robot0_eye_in_hand_image", "robot0_eef_pos",
@@ -100,6 +101,7 @@ def collect(out, suite, plan, native):
                           EXP_ENV_CACHE_SIZE="2", EXP_CLEAN_SOFT_RESET="1", EXP_SINGLE_BUILD="1",
                           EXP_REUSE_LAYOUTS=str(int(common["reuse_layouts"])),
                           EXP_FAST_PHYSICS=str(int(common["fast_physics"])),
+                          EXP_CONTROLLER=plan.get("controller", "stock"),
                           EXP_CULL_MESHES=str(int(common["cull_meshes"])),
                           EXP_CHUNK_CAMERA="1", EXP_RESET_FRAMES="0", EXP_RENDERER="osmesa",
                           EXP_PASS_LIBRARY=plan["library"], EXP_PASS_SHA256=plan["pass_sha256"],
@@ -134,6 +136,7 @@ def collect(out, suite, plan, native):
                     trace = replay(slot.env, slot.lang, slot.step, slot.gate,
                                    tid, index, plan["steps"], plan["chunk"])
                     stats = slot.visibility.take_stats() if slot.visibility else {}
+                    stats.update(slot.control_stats())
                 row = dict(task=tid, episode=index, trace=trace, counters=stats)
                 print(json.dumps(row, allow_nan=False, sort_keys=True), file=output, flush=True)
     finally:
@@ -175,6 +178,8 @@ def audit(out, suite, plan):
     if plan.get("mesh_passes") == "sampled":
         samples = dict(sample_views=0, tested_faces=0, submitted_faces=0)
     for ref, other in zip(read("native"), read("candidate")):
+        check_control("stock", ref["counters"], len(ref["trace"]) - 1)
+        check_control(plan.get("controller", "stock"), other["counters"], len(other["trace"]) - 1)
         total += 1
         separate += other["counters"].get("split_views", 0)
         for name in samples:
@@ -203,6 +208,7 @@ def main():
     parser.add_argument("--chunk", type=int, choices=(5, 8), default=8)
     parser.add_argument("--lp-threads", type=int, default=2)
     parser.add_argument("--simulation", choices=("cached", "optimized"), default="optimized")
+    parser.add_argument("--controller", choices=("stock", "fused"), default="stock")
     parser.add_argument("--pass-library", type=Path)
     parser.add_argument("--mesh-passes", choices=("combined", "separate", "sampled"))
     parser.add_argument("--_child", choices=("native", "candidate"), help=argparse.SUPPRESS)
@@ -213,6 +219,8 @@ def main():
         parser.error("Specify a valid prefix length and nonnegative LP thread count")
     if args.pass_library and args.simulation != "optimized":
         parser.error("The optional pass library requires optimized simulation")
+    if args.controller == "fused" and args.simulation != "optimized":
+        parser.error("Shared control reads require optimized simulation")
     mode = args.mesh_passes or ("separate" if args.pass_library else "combined")
     if (mode != "combined") != bool(args.pass_library):
         parser.error("Only separate and sampled rendering require --pass-library")
@@ -220,7 +228,7 @@ def main():
         # Native code can only be named explicitly on the command line.
         plan = json.loads((out / f"{args.suite}.plan.json").read_text())
         if (plan["library"] != (str(args.pass_library.resolve(strict=True)) if args.pass_library else "")
-                or plan["mesh_passes"] != mode):
+                or plan["mesh_passes"] != mode or plan["controller"] != args.controller):
             raise ValueError("Unexpected renderer")
         collect(out, args.suite, plan, args._child == "native")
         return
@@ -234,14 +242,15 @@ def main():
     reports = []
     for suite in suites:
         plan = dict(cases=items, steps=args.steps, chunk=args.chunk, lp_threads=args.lp_threads,
-                    mesh_passes=mode,
+                    mesh_passes=mode, controller=args.controller,
                     switches=simulation_settings(args.simulation, suite),
                     library=str(lib) if lib else "",
                     pass_sha256=hashlib.sha256(lib.read_bytes()).hexdigest() if lib else "")
         (out / f"{suite}.plan.json").write_text(json.dumps(plan, indent=2))
         for phase in ("native", "candidate"):
             cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "--out", str(out),
-                   "--suite", suite, "--_child", phase, "--mesh-passes", mode]
+                   "--suite", suite, "--_child", phase, "--mesh-passes", mode,
+                   "--controller", args.controller]
             if lib:
                 cmd.extend(["--pass-library", str(lib)])
             log = out / f"{suite}.{phase}.log"

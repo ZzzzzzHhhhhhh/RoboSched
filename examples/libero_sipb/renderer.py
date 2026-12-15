@@ -45,7 +45,7 @@ def verify_current_gpu():
 
 
 @contextmanager
-def creation_options():
+def creation_options(*, remote=False):
     """Set MSAA before robosuite allocates the context, within this worker only."""
     if os.environ.get("EXP_RENDERER") != "egl":
         yield
@@ -62,7 +62,12 @@ def creation_options():
             raise RuntimeError(f"Requested {samples} EGL samples, got {ctx.con.offSamples}")
         return ctx
 
-    base.MjRenderContextOffscreen = build
+    if remote:
+        from render_batch import RemoteContext
+
+        base.MjRenderContextOffscreen = RemoteContext
+    else:
+        base.MjRenderContextOffscreen = build
     try:
         yield
     finally:
@@ -71,4 +76,6 @@ def creation_options():
 
 def activate(env):
     """MuJoCo 3 / robosuite 1.4 render through the thread's current GL context."""
-    env.env.sim._render_context_offscreen.gl_ctx.make_current()
+    ctx = env.env.sim._render_context_offscreen
+    if not int(os.environ.get("EXP_RENDER_BATCH", "0")):
+        ctx.gl_ctx.make_current()

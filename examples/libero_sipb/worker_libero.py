@@ -155,6 +155,8 @@ class _TaskSlot:
 
     def close(self) -> None:
         renderer.activate(self.env)
+        if _STATE["remote_render"]:
+            self.env.env.sim._render_context_offscreen.close()
         self.env.close()
 
 
@@ -162,7 +164,9 @@ _STATE: dict[str, Any] = {}
 
 
 def _setup() -> None:
-    renderer.configure_worker()
+    remote_render = int(os.environ.get("EXP_RENDER_BATCH", "0")) > 0
+    if not remote_render:
+        renderer.configure_worker()
     suite_name = os.environ.get("EXP_SUITE", "libero_goal")
     sock_dir = Path(os.environ["EXP_SOCK_DIR"])
     gpu_id = os.environ.get("ROBOSCHED_GPU", "0")
@@ -207,6 +211,7 @@ def _setup() -> None:
 
     _STATE.update(
         suite_name=suite_name,
+        remote_render=remote_render,
         layouts=layouts,
         tasks=tasks,
         single_build=os.environ.get("EXP_SINGLE_BUILD") == "1",
@@ -314,14 +319,15 @@ def _get_slot(tid: int) -> tuple[_TaskSlot, bool]:
 
         np.random.seed(0)
         random.seed(0)
-    with renderer.creation_options():
+    with renderer.creation_options(remote=_STATE["remote_render"]):
         env = OffScreenRenderEnv(
             hard_reset=not _STATE["single_build"],
             bddl_file_name=bddl_file,
             camera_heights=img_sz,
             camera_widths=img_sz,
         )
-    if os.environ.get("EXP_RENDERER") == "egl" and not _STATE.get("egl_verified"):
+    if (not _STATE["remote_render"] and os.environ.get("EXP_RENDERER") == "egl"
+            and not _STATE.get("egl_verified")):
         renderer.verify_current_gpu()
         _STATE["egl_verified"] = True
     lang = str(getattr(env, "language_instruction", "") or task.language)

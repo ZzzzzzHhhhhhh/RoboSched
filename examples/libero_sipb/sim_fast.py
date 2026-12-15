@@ -87,11 +87,15 @@ class SweepModels:
         self.hits = self.misses = 0
         self.elapsed = 0.0
 
+    @staticmethod
+    def key(xml):
+        return hashlib.sha256(os.fsencode(os.getcwd()) + b"\x00" + xml.encode()).hexdigest()
+
     def compile(self, xml):
         import fcntl
 
         t0 = time.monotonic()
-        key = hashlib.sha256(os.fsencode(os.getcwd()) + b"\x00" + xml.encode()).hexdigest()
+        key = self.key(xml)
         target = self.root / (key + ".mjb")
         try:
             # On a cache hit there is no lock or wait for other readers. On a
@@ -141,7 +145,12 @@ def install_sweep_models(root):
         def factory(xml):
             return MjSim(store.compile(xml))
 
-    MjSim.from_xml_string = staticmethod(factory)
+    def build(xml):
+        sim = factory(xml)
+        sim.robosched_xml_key = store.key(xml)
+        return sim
+
+    MjSim.from_xml_string = staticmethod(build)
     return store
 
 

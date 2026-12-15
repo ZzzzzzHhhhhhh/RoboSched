@@ -159,7 +159,8 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
     if include_simulation:
         # The rasterizer and sample count remain part of the strict protocol.
         for cfg in (a, b):
-            for flag in ("share_models", "fast_physics", "reuse_layouts"):
+            for flag in ("share_models", "fast_physics", "reuse_layouts",
+                         "render_batch", "render_wait_ms"):
                 cfg["args"].pop(flag, None)
     require(a == b, "Unequal resources, startup width or evaluation settings")
     require(q1 == q2, "Per-episode query counts differ")

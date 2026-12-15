@@ -24,6 +24,7 @@ def protocol(args):
         HERE / "worker_libero.py",
         HERE / "catalog.py",
         HERE / "renderer.py",
+        HERE / "render_batch.py",
         HERE / "sim_fast.py",
         HERE / (args.adapter + "_server.py"),
         HERE.parents[1] / "src/robosched/serving/sipb.py",
@@ -70,6 +71,9 @@ def main():
     parser.add_argument("--wait-ms", type=float, default=15)
     parser.add_argument("--lp-threads", type=int, default=1)
     parser.add_argument("--renderer", choices=("osmesa", "egl"), default="osmesa")
+    parser.add_argument("--render-batch", type=int, default=0,
+                        help="Experimental EGL atlas, maximum tables per readback (0 disables it)")
+    parser.add_argument("--render-wait-ms", type=float, default=1.0)
     parser.add_argument("--egl-samples", type=int, choices=(0, 2, 4),
                         help="NVIDIA EGL multisampling. A change defines a new evaluation protocol.")
     parser.add_argument("--cache", type=int, default=2)
@@ -112,6 +116,12 @@ def main():
             args.egl_samples = 4
     elif args.egl_samples is not None:
         parser.error("--egl-samples requires --renderer egl")
+    if not 0 <= args.render_batch <= 64 or not 0 <= args.render_wait_ms <= 1000:
+        parser.error("Invalid render batch or wait")
+    if args.render_batch:
+        if args.renderer != "egl":
+            parser.error("--render-batch requires --renderer egl")
+        args.share_models = True
     if args.reference_runtime and (shared or args.single_build):
         parser.error("The serial reference requires standard initialization")
     if args.reference_runtime and args.adaptive_wait:
@@ -153,6 +163,8 @@ def main():
             MUJOCO_GL=args.renderer,
             PYOPENGL_PLATFORM=args.renderer,
             EXP_RENDERER=args.renderer,
+            EXP_RENDER_BATCH=str(args.render_batch),
+            EXP_RENDER_WAIT=str(args.render_wait_ms),
             EXP_EGL_SAMPLES=str(args.egl_samples),
             LP_NUM_THREADS=str(args.lp_threads),
             EXP_SUITE="libero_goal",
@@ -249,9 +261,18 @@ def main():
         print(f"Replica startup width {width}")
         paths = []
         processes = []
+        render_process = None
         sockets = []
         catalog = None
         try:
+            if args.render_batch:
+                render_process = subprocess.Popen(
+                    [sys.executable, "-u", str(HERE / "render_batch.py"), str(out / "render.json")],
+                    env=dict(sim_env, CUDA_VISIBLE_DEVICES=str(args.gpu),
+                             MUJOCO_EGL_DEVICE_ID=str(args.gpu)),
+                    stdout=files.enter_context((out / "render.log").open("w")),
+                    stderr=subprocess.STDOUT,
+                )
             if shared:
                 catalog = subprocess.Popen(
                     [sys.executable, str(HERE / "catalog.py"), temp],
@@ -319,7 +340,9 @@ def main():
             sweep_start = time.monotonic()
             with subprocess.Popen(cmd, env=sim_env) as sweep:
                 while sweep.poll() is None:
-                    if any(p.poll() is not None for p in processes) or (
+                    if (render_process is not None and render_process.poll() is not None) or any(
+                        p.poll() is not None for p in processes
+                    ) or (
                         catalog is not None and catalog.poll() not in (None, 0)
                     ):
                         (Path(temp) / "failed").touch()
@@ -334,7 +357,11 @@ def main():
                 raise RuntimeError("Failed to publish state catalog")
             if any(p.poll() is not None for p in processes):
                 raise RuntimeError("Unexpected policy exit")
+            if render_process is not None and render_process.poll() is not None:
+                raise RuntimeError("Unexpected renderer exit")
         finally:
+            if render_process is not None:
+                processes.append(render_process)
             if catalog is not None and catalog.poll() is None:
                 catalog.kill()
                 catalog.wait()
@@ -348,7 +375,7 @@ def main():
                     server.wait()
         elapsed = time.monotonic() - t0
         if any(p.returncode for p in processes):
-            raise RuntimeError("Failed policy teardown")
+            raise RuntimeError("Failed service teardown")
         if args.replicas > 1:
             stats = [json.loads(path.read_text()) for path in paths]
             counts = {

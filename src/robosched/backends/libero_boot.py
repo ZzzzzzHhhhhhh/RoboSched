@@ -13,6 +13,7 @@ import sys
 import time
 from collections import OrderedDict
 from dataclasses import replace
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -141,13 +142,99 @@ def _snapshot_writable_model_arrays(model) -> dict[str, Any]:
     return snap
 
 
-def install_clean_soft_reset(worker, args=None):
-    """Snapshot all writable MjModel arrays + gripper + RNG seed once after the first
-    seeded reset, then restore mutated arrays in place before each soft reset.
+@contextmanager
+def capture_initial_model(enabled):
+    """Capture the compiled model BEFORE robosuite moves the static fixtures.
 
-    Verified 0/43.25M pixel diffs and exact physics/proprioception on `libero_goal`
-    and `libero_10`. Gated to verified suites unless
-    `ROBOSCHED_LIBERO_CLEAN_SOFT_RESET_FORCE=1` is explicitly set.
+    A snapshot taken after env.reset() already contains sampled body positions
+    and rotations. Reusing those changes the first solver passes and can
+    affect subsequent conditional placements. The hook is scoped to one
+    single-threaded environment constructor. Preserve the installed factory
+    verbatim, including classmethod or template-cache wrappers.
+    """
+    if not enabled:
+        yield
+        return
+    from robosuite.utils.binding_utils import MjSim
+
+    descriptor = vars(MjSim)["from_xml_string"]
+    constructor = MjSim.from_xml_string
+
+    def capture(*a, **kw):
+        sim = constructor(*a, **kw)
+        sim.robosched_initial_model = _snapshot_writable_model_arrays(sim.model._model)
+        return sim
+
+    MjSim.from_xml_string = staticmethod(capture)
+    try:
+        yield
+    finally:
+        MjSim.from_xml_string = descriptor
+
+
+def restore_solver(env, reset_fn=None, *args, **kwargs):
+    """Recreate the two solves performed before a native hard reset.
+
+    In robosuite 1.4, _initialize_sim and MjRenderContext.__init__ each
+    call forward() before robot/placement reset. mj_resetData alone misses
+    both. A different warm start can change the very first integrated state
+    even with byte-identical qpos, qvel and commands. Keep the call order on
+    every placement retry and restore the instance if reset raises.
+    """
+    inner, sim = env.env, env.env.sim
+    if inner.hard_reset or "reset" in vars(sim):
+        raise RuntimeError("Expected the stock MjSim soft reset")
+    original = sim.reset
+
+    def reset():
+        original()
+        sim.forward()
+        sim.forward()
+
+    sim.reset = reset
+    try:
+        return (env.reset if reset_fn is None else reset_fn)(*args, **kwargs)
+    finally:
+        del sim.reset
+
+
+class StateAudit:
+    """Full MuJoCo integration state plus the old public-state digest for diagnostics."""
+
+    def __init__(self, env):
+        import hashlib
+        import numpy as np
+        import mujoco as mj
+
+        self.env = env
+        sim = env.env.sim
+        self.model, self.data = sim.model._model, sim.data._data
+        self.fields = mj.mjtState.mjSTATE_INTEGRATION
+        self.values = np.empty(mj.mj_stateSize(self.model, self.fields), dtype=np.float64)
+        self.read = mj.mj_getState
+        self.public = hashlib.sha256()
+        self.full = hashlib.sha256(b"mjSTATE_INTEGRATION-v1")
+        self.count = 0
+        self.record()
+
+    def record(self, reward=None, done=None):
+        import struct
+
+        self.read(self.model, self.data, self.values, self.fields)
+        self.full.update(self.values)
+        self.public.update(self.env.get_sim_state().tobytes())
+        self.count += 1
+        if reward is not None:
+            flags = struct.pack("<dd", float(reward), float(done))
+            self.full.update(flags)
+            self.public.update(flags)
+
+
+def install_clean_soft_reset(worker, args=None):
+    """Restore pristine model arrays, initial solver passes and the Panda gripper.
+
+    This opt-in Kit hook is restricted to pinned versions. Verify against a
+    hard reset with the same construction seed and suite before timing.
     """
     from importlib.metadata import version
 
@@ -164,7 +251,8 @@ def install_clean_soft_reset(worker, args=None):
     create = worker.create_task_runtime
 
     def make_runtime(task_suite, task_id, seed, *args, **kwargs):
-        runtime = create(task_suite, task_id, seed, *args, **kwargs)
+        with capture_initial_model(True):
+            runtime = create(task_suite, task_id, seed, *args, **kwargs)
         env = runtime.env
         inner = env.env
         if not hasattr(inner, "hard_reset") or len(inner.robots) != 1:
@@ -174,7 +262,10 @@ def install_clean_soft_reset(worker, args=None):
         if type(gripper).__name__ != "PandaGripper":
             runtime.env.close()
             raise RuntimeError("Unsupported gripper for clean soft reset")
-        model_snap = _snapshot_writable_model_arrays(inner.sim.model._model)
+        model_snap = vars(inner.sim).pop("robosched_initial_model", None)
+        if not model_snap:
+            runtime.env.close()
+            raise RuntimeError("Could not capture model before object placement")
         gripper_snap = gripper.current_action.copy()
         inner.hard_reset = False
         orig_reset = env.reset
@@ -191,7 +282,7 @@ def install_clean_soft_reset(worker, args=None):
                     sim_data.ctrl[:] = 0.0
             inner.robots[0].gripper.current_action = gripper_snap.copy()
             env.seed(seed)
-            return orig_reset(*a, **kw)
+            return restore_solver(env, orig_reset, *a, **kw)
 
         env.reset = clean_reset
         return runtime
@@ -380,14 +471,20 @@ def audit_trajectories(worker):
         runtime = create(*args, **kwargs)
         env = runtime.env
 
+        state = None
+
         def trace(fn, is_step):
             def measured(*a, **kw):
+                nonlocal state
                 result = fn(*a, **kw)
                 if active is not None:
-                    digest = active[1]["states"]
-                    digest.update(np.ascontiguousarray(env.get_sim_state()).tobytes())
                     if is_step:
-                        digest.update(struct.pack("<dd", result[1], result[2]))
+                        if state is None or state.full is not active[1]["states"]:
+                            raise RuntimeError("No initial state for this LIBERO episode")
+                        state.record(result[1], result[2])
+                    else:
+                        state = StateAudit(env)
+                        active[1]["states"] = state.full
                 return result
 
             return measured

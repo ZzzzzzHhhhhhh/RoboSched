@@ -11,103 +11,16 @@ import json
 import os
 import tempfile
 import time
-from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
+
+from robosched.backends.libero_boot import StateAudit, capture_initial_model, restore_solver
 
 
 def check_versions():
     versions = version("robosuite"), version("mujoco")
     if versions not in {("1.4.0", "3.2.3"), ("1.4.0", "3.3.2")}:
         raise RuntimeError(f"Unvalidated LIBERO fast path for robosuite and MuJoCo {versions}")
-
-
-@contextmanager
-def capture_initial_model(enabled):
-    """Capture the compiled model BEFORE robosuite moves the static fixtures.
-
-    A snapshot taken after env.reset() already contains sampled body positions
-    and rotations. Reusing those changes the first solver passes and can
-    affect subsequent conditional placements. The hook is scoped to one
-    single-threaded environment constructor. Preserve the installed factory
-    verbatim, including classmethod or template-cache wrappers.
-    """
-    if not enabled:
-        yield
-        return
-    from robosuite.utils.binding_utils import MjSim
-    from robosched.backends.libero_boot import _snapshot_writable_model_arrays
-
-    descriptor = vars(MjSim)["from_xml_string"]
-    constructor = MjSim.from_xml_string
-
-    def capture(*a, **kw):
-        sim = constructor(*a, **kw)
-        sim.robosched_initial_model = _snapshot_writable_model_arrays(sim.model._model)
-        return sim
-
-    MjSim.from_xml_string = staticmethod(capture)
-    try:
-        yield
-    finally:
-        MjSim.from_xml_string = descriptor
-
-
-def restore_solver(env):
-    """Recreate the two solves performed before a native hard reset.
-
-    In robosuite 1.4, _initialize_sim and MjRenderContext.__init__ each
-    call forward() before robot/placement reset. mj_resetData alone misses
-    both. A different warm start can change the very first integrated state
-    even with byte-identical qpos, qvel and commands. Keep the call order on
-    every placement retry and restore the instance if reset raises.
-    """
-    inner, sim = env.env, env.env.sim
-    if inner.hard_reset or "reset" in vars(sim):
-        raise RuntimeError("Expected the stock MjSim soft reset")
-    original = sim.reset
-
-    def reset():
-        original()
-        sim.forward()
-        sim.forward()
-
-    sim.reset = reset
-    try:
-        return env.reset()
-    finally:
-        del sim.reset
-
-
-class StateAudit:
-    """Full MuJoCo integration state plus the old public-state digest for diagnostics."""
-
-    def __init__(self, env):
-        import numpy as np
-        import mujoco as mj
-
-        self.env = env
-        sim = env.env.sim
-        self.model, self.data = sim.model._model, sim.data._data
-        self.fields = mj.mjtState.mjSTATE_INTEGRATION
-        self.values = np.empty(mj.mj_stateSize(self.model, self.fields), dtype=np.float64)
-        self.read = mj.mj_getState
-        self.public = hashlib.sha256()
-        self.full = hashlib.sha256(b"mjSTATE_INTEGRATION-v1")
-        self.count = 0
-        self.record()
-
-    def record(self, reward=None, done=None):
-        import struct
-
-        self.read(self.model, self.data, self.values, self.fields)
-        self.full.update(self.values)
-        self.public.update(self.env.get_sim_state().tobytes())
-        self.count += 1
-        if reward is not None:
-            flags = struct.pack("<dd", float(reward), float(done))
-            self.full.update(flags)
-            self.public.update(flags)
 
 
 def layout_key(tokens, *, movable=()):

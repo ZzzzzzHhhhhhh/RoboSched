@@ -213,15 +213,28 @@ class TestBoot(unittest.TestCase):
         reset_snapshots = []
 
         def fake_reset():
+            inner.sim.reset()
             reset_snapshots.append(
                 (model.body_pos.copy(), gripper.current_action.copy())
             )
             return "ok"
 
+        class Sim:
+            @classmethod
+            def from_xml_string(cls, xml):
+                return cls()
+
+            def __init__(self):
+                self.model = SimpleNamespace(_model=model)
+                self.forward = Mock()
+
+            def reset(self):
+                pass
+
         inner = SimpleNamespace(
             hard_reset=True,
             robots=[SimpleNamespace(gripper=gripper)],
-            sim=SimpleNamespace(model=SimpleNamespace(_model=model)),
+            sim=None,
         )
         env = SimpleNamespace(
             env=inner,
@@ -240,7 +253,16 @@ class TestBoot(unittest.TestCase):
                 boot.install_clean_soft_reset(worker, ["--suite", "libero_spatial"])
             boot.install_clean_soft_reset(worker, ["--suite", "libero_goal"])
 
-        runtime = worker.create_task_runtime("libero_goal", 3, 97)
+        def create(*args):
+            inner.sim = Sim.from_xml_string("table")
+            model.body_pos[:] = [-6, -7]  # placement occurs after compilation
+            return original.return_value
+
+        original.side_effect = create
+        # Import the optional array backend outside the temporary module map.
+        boot._snapshot_writable_model_arrays(model)
+        with patch.dict(sys.modules, {"robosuite.utils.binding_utils": SimpleNamespace(MjSim=Sim)}):
+            runtime = worker.create_task_runtime("libero_goal", 3, 97)
         self.assertIs(runtime, original.return_value)
         self.assertFalse(inner.hard_reset)
 
@@ -248,6 +270,7 @@ class TestBoot(unittest.TestCase):
         model.body_pos[:] = [9.0, 9.0]
         gripper.current_action[:] = [-1.0, 1.0]
         self.assertEqual(env.reset(), "ok")
+        self.assertEqual(inner.sim.forward.call_count, 2)
         self.assertEqual(seeds, [97])
         self.assertEqual(reset_snapshots[-1], ([1.0, 2.0], [0.0, 0.0]))
         self.assertEqual(model.body_pos, [1.0, 2.0])

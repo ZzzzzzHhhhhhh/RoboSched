@@ -51,6 +51,7 @@ def protocol(args):
         HERE / "preload.py",
         HERE / "sim_fast.py",
         HERE / (args.adapter + "_server.py"),
+        HERE.parents[1] / "src/robosched/backends/libero_boot.py",
         HERE.parents[1] / "src/robosched/serving/sipb.py",
         HERE.parents[1] / "src/robosched/serving/microbatch.py",
     ]

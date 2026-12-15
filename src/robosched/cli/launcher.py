@@ -386,6 +386,10 @@ def run_distributed(
     if libero_env.get("ROBOSCHED_LIBERO_REUSE_MODEL") == "1" and eval_mode == "fast":
         # Never resume a hard-reset WAL into a run with different reset semantics.
         protocol.append("libero-soft-reset-v1")
+    if libero_env.get("ROBOSCHED_LIBERO_CLEAN_SOFT_RESET") == "1":
+        protocol.append("libero-clean-preplacement-reset-v2")
+    if libero_env.get("ROBOSCHED_LIBERO_AUDIT") == "1":
+        protocol.append("libero-mjstate-integration-v1")
     coord_cmd += ["--protocol-id", hashlib.sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()]
     coord_cmd += ["--max-flips", str(max_flips)]
     if selection_only:

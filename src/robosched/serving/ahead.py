@@ -1,7 +1,7 @@
 """Bounded, full-batch lookahead for an immutable policy.
 
-The FIFO has one consumer. While that consumer executes a batch, arrivals
-may reserve the next B entries in order. There is no additional timeout and
+The queue has one consumer. While that consumer executes a batch, arrivals
+may reserve the next B entries in the selected order. There is no additional timeout and
 no early commitment to half a batch. At most one future can exist. The two
 callbacks must be safe to overlap, and preparation may only read inputs and
 immutable metadata. In particular, it may not depend on model randomness.
@@ -47,7 +47,7 @@ class FullBatchAhead:
         return data, start, time.monotonic()
 
     def _reserve(self):
-        # Called under _lock. While _computing, the only FIFO reader is
+        # Called under _lock. While _computing, the only queue reader is
         # inside execute(), so a concurrent consumer cannot shrink qsize.
         if (self._computing and not self._closed and self._next is None
                 and self.fifo.qsize() >= self.capacity):

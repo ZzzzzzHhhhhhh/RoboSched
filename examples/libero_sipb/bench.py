@@ -115,6 +115,8 @@ def protocol(args):
         HERE.parents[1] / "src/robosched/backends/libero_boot.py",
         HERE.parents[1] / "src/robosched/serving/sipb.py",
         HERE.parents[1] / "src/robosched/serving/ahead.py",
+        HERE.parents[1] / "src/robosched/serving/remaining.py",
+        HERE.parents[1] / "src/robosched/core/calendar.py",
         HERE.parents[1] / "src/robosched/serving/microbatch.py",
         HERE.parents[1] / "src/robosched/serving/routing.py",
         HERE.parents[1] / "src/robosched/core/return_schedule.py",
@@ -237,7 +239,9 @@ def main(argv=None, *, session=None):
     )
     parser.add_argument("--adaptive-wait", action="store_true")
     parser.add_argument("--input-stage", choices=("serial", "ahead"), default="serial",
-                        help="Prepare only the next full FIFO batch while executing a frozen policy")
+                        help="Prepare only the next full batch while executing a frozen policy")
+    parser.add_argument("--batch-order", choices=("fifo", "remaining", "drain"), default="fifo",
+                        help="Rank queued requests by predicted remaining calls throughout or after all episodes start")
     parser.add_argument("--cycle-wait-ms", type=float, default=0.0,
                         help="Additional collection policy with a cap from window open (0 disables)")
     parser.add_argument("--period-wait-ms", type=float, default=0.0,
@@ -364,6 +368,9 @@ def main(argv=None, *, session=None):
         parser.error("Input overlap requires one GR00T checkpoint without a simulation window")
     if not 1 <= args.replicas <= args.workers:
         parser.error("replicas must be between 1 and workers")
+    if args.batch_order != "fifo" and (args.replicas != 1 or len(args.checkpoints) != 1
+                                       or args.sim_slots or args.reference_runtime):
+        parser.error("Remaining-work ordering requires one fixed replica without simulation slots")
     if not 0 <= args.sim_slots <= args.workers or (not args.sim_slots and args.sim_order != "fcfs"):
         parser.error("Use a positive --sim-slots up to the worker count for simulation ordering")
     if args.sim_slots and (args.replicas != 1 or len(args.checkpoints) != 1 or args.cycle_wait_ms
@@ -451,6 +458,7 @@ def main(argv=None, *, session=None):
             EXP_BATCH_CAPACITY=str(args.batch),
             EXP_CYCLE_WAIT="1" if args.cycle_wait_ms or args.period_wait_ms else "0",
             EXP_SIM_SLOTS=str(args.sim_slots),
+            EXP_BATCH_ORDER=args.batch_order,
             EXP_RESET_FRAMES="1" if args.reference_runtime else "0",
             EXP_CHUNK_CAMERA="1",
             EXP_CLEAN_SOFT_RESET="0" if args.fresh_reset else "1",
@@ -602,6 +610,11 @@ def main(argv=None, *, session=None):
                     command.append("--adaptive-wait")
                 if args.input_stage != "serial":
                     command.extend(["--input-stage", args.input_stage])
+                if args.batch_order != "fifo":
+                    from robosched.backends.command import parse_task_list
+
+                    count = len(parse_task_list(args.tasks)) * args.episodes * max(1, len(suites))
+                    command.extend(["--batch-order", args.batch_order, "--episode-count", str(count)])
                 if args.service_wait:
                     command.append("--service-wait")
                 if args.cycle_wait_ms:

@@ -39,6 +39,7 @@ from typing import Any, Callable
 from robosched.core.return_schedule import fastest_period
 
 from .ahead import FullBatchAhead, InputStages
+from .remaining import RemainingQueue
 from .turns import SimulationWindow
 
 _HDR = struct.Struct("!I")
@@ -102,6 +103,7 @@ class _PendingRequest:
     client: object = field(default_factory=object)
     arrived: float = field(default_factory=time.monotonic)
     expected_checkpoint: str | None = None
+    progress: tuple | list | None = None
 
 
 class ReturnWindow:
@@ -370,6 +372,8 @@ class MicroBatchPolicyServer:
         sim_slots: int = 0,
         sim_order: str = "fcfs",
         input_stages: InputStages | None = None,
+        batch_order: str = "fifo",
+        episode_count: int = 0,
     ) -> None:
         self.act_batch_fn = act_batch_fn
         self.socket_path = Path(socket_path)
@@ -401,9 +405,13 @@ class MicroBatchPolicyServer:
         self._collect_s = 0.0
         self._prediction_batches = 0
 
-        self._req_queue: queue.Queue[_PendingRequest | None] = queue.Queue()
+        if (batch_order != "fifo" and (not initial_checkpoint or sim_slots or bucket_key_fn is not None)
+                or batch_order == "fifo" and episode_count):
+            raise ValueError("Remaining-work ordering requires one class and a fixed policy")
+        self._priority = RemainingQueue(batch_order, episode_count) if batch_order != "fifo" else None
+        self._req_queue: queue.Queue[_PendingRequest | None] = self._priority or queue.Queue()
         if input_stages and (not initial_checkpoint or bucket_key_fn or canonical_batch or sim_slots):
-            raise ValueError("Input overlap requires a fixed checkpoint, FIFO and adapter-owned padding")
+            raise ValueError("Input overlap requires one checkpoint, one class and adapter-owned padding")
         self._ahead = (FullBatchAhead(input_stages, self._req_queue, self.max_batch_size,
                                       initial_checkpoint, record=record_timing)
                        if input_stages is not None else None)
@@ -632,15 +640,21 @@ class MicroBatchPolicyServer:
                             _send_msg(conn, {"ok": False, "error": str(exc)})
                             break
                     pending = _PendingRequest(
-                        obs=obs, client=client, expected_checkpoint=req.get("expected_checkpoint")
+                        obs=obs, client=client, expected_checkpoint=req.get("expected_checkpoint"),
+                        progress=req.get("sim_turn")
                     )
-                    if self._ahead:
-                        if pending.expected_checkpoint not in (None, self._current_checkpoint):
-                            _send_msg(conn, {"ok": False, "error": "Stale request for a different policy checkpoint"})
-                            continue
-                        self._ahead.put(pending)
-                    else:
-                        self._req_queue.put(pending)
+                    if ((self._ahead or self._priority)
+                            and pending.expected_checkpoint not in (None, self._current_checkpoint)):
+                        _send_msg(conn, {"ok": False, "error": "Stale request for a different policy checkpoint"})
+                        continue
+                    try:
+                        if self._ahead:
+                            self._ahead.put(pending)
+                        else:
+                            self._req_queue.put(pending)
+                    except ValueError as exc:
+                        _send_msg(conn, {"ok": False, "error": str(exc)})
+                        break
                     pending.event.wait()
                     if pending.error is not None:
                         _send_msg(conn, {"ok": False, "error": pending.error})
@@ -657,6 +671,12 @@ class MicroBatchPolicyServer:
                             response["exchange"] = {"inputs": proof, "chunks": chunk}
                         _send_msg(conn, response)
                 elif op == "episode_end":
+                    if self._priority is not None:
+                        try:
+                            self._priority.end(client)
+                        except ValueError as exc:
+                            _send_msg(conn, {"ok": False, "error": str(exc)})
+                            break
                     if self._turns is not None:
                         try:
                             self._turns.end(client)
@@ -670,6 +690,9 @@ class MicroBatchPolicyServer:
                 elif op == "reload":
                     ckpt = str(req.get("checkpoint", ""))
                     force = bool(req.get("force", False))
+                    if self._priority is not None and (force or ckpt != self._current_checkpoint):
+                        _send_msg(conn, {"ok": False, "error": "Remaining-work order uses a fixed checkpoint"})
+                        continue
                     if self._ahead and (force or ckpt != self._current_checkpoint):
                         _send_msg(conn, {"ok": False, "error": "Input overlap uses a fixed checkpoint"})
                         continue
@@ -708,6 +731,8 @@ class MicroBatchPolicyServer:
         finally:
             if self._turns is not None:
                 self._turns.end(client, disconnected=True)
+            if self._priority is not None:
+                self._priority.end(client, disconnected=True)
             try:
                 conn.close()
             except Exception:
@@ -781,6 +806,7 @@ class MicroBatchPolicyServer:
             return {
                 "batches": self._batches,
                 **({"input_stages": self._ahead.stats()} if self._ahead else {}),
+                **({"request_order": self._priority.stats()} if self._priority is not None else {}),
                 "adaptive_wait": self._window is not None,
                 "service_wait": isinstance(self._window, ServiceWindow),
                 "cycle_wait_ms": self._cycle_wait_ms,
@@ -845,7 +871,7 @@ class MicroBatchPolicyClient:
         *,
         frames: dict[str, Any] | None = None,
         expected_checkpoint: str | Path | None = None,
-        sim_turn: tuple[str, int, int] | None = None,
+        sim_turn: tuple[str, int, int] | tuple[str, int, int, str] | None = None,
         audit_exchange: bool = False,
     ) -> dict[str, Any]:
         """Submit one observation. Optional round-trip checks require finite JSON and NumPy frames."""

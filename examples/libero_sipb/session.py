@@ -84,6 +84,7 @@ def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolic
             service_wait=job["service_wait"], cycle_wait_ms=job["cycle_wait_ms"],
             period_wait_ms=job.get("period_wait_ms", 0.0),
             sim_slots=job["sim_slots"], sim_order=job["sim_order"],
+            batch_order=job.get("batch_order", "fifo"), episode_count=job.get("episode_count", 0),
             initial_checkpoint=initial, reload_fn=immutable, record_timing=True,
             **({"input_stages": stages} if ahead == "ahead" else {}),
         )
@@ -132,7 +133,8 @@ def split_command(command):
         job[name] = flag in fixed
         if job[name]:
             fixed.remove(flag)
-    for flag, name, default in (("--sim-slots", "sim_slots", 0), ("--sim-order", "sim_order", "fcfs")):
+    for flag, name, default in (("--sim-slots", "sim_slots", 0), ("--sim-order", "sim_order", "fcfs"),
+                                ("--batch-order", "batch_order", "fifo"), ("--episode-count", "episode_count", 0)):
         job[name] = default
         if flag in fixed:
             pos = fixed.index(flag)

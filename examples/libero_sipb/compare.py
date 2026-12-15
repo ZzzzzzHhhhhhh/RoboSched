@@ -514,6 +514,17 @@ def read_run(path):
             require(lane["cpus"] == cfg["placement"]["policy"], "Policy CPU placement mismatch")
         check_batches(srv, args["batch"])
         check_stages(args, srv)
+        order = args.get("batch_order", "fifo")
+        if order == "fifo":
+            require("request_order" not in srv, "Unexpected request ordering")
+        else:
+            from robosched.serving.remaining import audit_order
+
+            expected = {row["item_id"]: (row["group_id"], math.ceil(horizon(row) / proto["horizon"]),
+                                          queries[row["item_id"]]) for row in rows}
+            require(len(lanes) == 1 and srv["request_order"]["order"] == order
+                    and audit_order(srv["request_order"], expected)["decisions"] == valid,
+                    "Inconsistent service priority trace")
         check_simulation_window(args, srv, metrics)
         require(
             srv["current_checkpoint"] == args["checkpoints"][-1], "Wrong checkpoint"
@@ -636,7 +647,7 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
     if include_wait:
         for cfg in (a, b):
             for flag in ("service_wait", "adaptive_wait", "wait_ms", "cycle_wait_ms", "period_wait_ms",
-                         "sim_order", "sim_slots"):
+                         "sim_order", "sim_slots", "batch_order"):
                 cfg["args"].pop(flag, None)
     if include_simulation:
         # The rasterizer and sample count remain part of the strict protocol.

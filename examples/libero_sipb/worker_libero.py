@@ -543,6 +543,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
     changes = 0
     t_sim_s = 0.0
     use_slots = int(os.environ.get("EXP_SIM_SLOTS", "0")) > 0
+    ranked = os.environ.get("EXP_BATCH_ORDER", "fifo") != "fifo"
     turn_limit = (max_steps + replan_steps - 1) // replan_steps
     queue_s = 0.0
     previous_reply = None
@@ -586,6 +587,11 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
                 return_us.append(round(1_000_000 * gap))
             if not queries:
                 first_request_s = tp0
+            progress = None
+            if ranked:
+                progress = (ctx.group_id, queries + 1, turn_limit, ctx.item_id)
+            elif use_slots:
+                progress = (ctx.group_id, queries + 1, turn_limit)
             resp = client.act(
                 {
                     "state": st.tolist(),
@@ -596,7 +602,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
                 },
                 frames={"agentview": av, "wrist": wr},
                 expected_checkpoint=ctx.checkpoint,
-                sim_turn=(ctx.group_id, queries + 1, turn_limit) if use_slots else None,
+                sim_turn=progress,
                 audit_exchange=True,
             )
             previous_reply = time.perf_counter()
@@ -638,7 +644,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
         if slot.env.env.done and steps < max_steps:
             raise RuntimeError("Unexpected simulator termination before the evaluation limit")
 
-    if (use_slots and queries) or os.environ.get("EXP_CYCLE_WAIT") == "1":
+    if ((use_slots or ranked) and queries) or os.environ.get("EXP_CYCLE_WAIT") == "1":
         client.end_episode()
     elapsed_s = time.perf_counter() - t_ep0
     record_id = f"{ctx.item_id}-r0"

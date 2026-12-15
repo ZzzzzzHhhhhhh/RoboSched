@@ -23,7 +23,7 @@ def validate(rows):
     """Restrict the per-job interface. Policy and device belong to the session."""
     options = {"name", "suite", "partition", "episode_start", "episodes", "tasks",
                "scheduler", "workers", "preload", "simulation", "wait_ms", "cycle_wait_ms",
-               "sim_slots", "sim_order"}
+               "sim_slots", "sim_order", "period_wait_ms"}
     require(type(rows) is list and rows, "Expected a nonempty list of jobs")
     names = set()
     for row in rows:
@@ -40,7 +40,7 @@ def validate(rows):
             if key in row:
                 require(isinstance(row[key], str) and row[key] and not row[key].startswith("-"),
                         f"Invalid {key}")
-        for key in ("wait_ms", "cycle_wait_ms"):
+        for key in ("wait_ms", "cycle_wait_ms", "period_wait_ms"):
             if key in row:
                 v = row[key]
                 require(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 5000, f"Invalid {key}")

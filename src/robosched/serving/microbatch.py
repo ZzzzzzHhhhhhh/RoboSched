@@ -36,6 +36,8 @@ from pathlib import Path
 from statistics import median
 from typing import Any, Callable
 
+from robosched.core.return_schedule import fastest_period
+
 from .turns import SimulationWindow
 
 _HDR = struct.Struct("!I")
@@ -275,6 +277,76 @@ class CycleWindow(ReturnWindow):
         return end
 
 
+class PeriodWindow(CycleWindow):
+    """Use the two periodic rates to decide whether to extend ordinary collection.
+
+    Counts and timings here are predictions. They never change request order,
+    client eligibility, the action cadence or the canonical model shape.
+    """
+
+    def __init__(self, capacity, extra_s):
+        super().__init__(capacity, extra_s)
+        self.short = self.long = self.sufficient = 0
+        self._counted = None
+
+    def deadline(self, batch, opened, limit):
+        fallback = ReturnWindow.deadline(self, batch, opened, limit)
+        w, width = len(batch), self.capacity
+        if w >= width or len(self.gaps) < 4 or len(self.services) < 2:
+            return fallback
+        service = median(self.services)
+        if service <= 0:
+            return fallback
+        gaps = sorted(self.gaps)
+        gap = gaps[len(gaps)//2]
+        scatter = max(0.0, gaps[3*len(gaps)//4] - gap)
+        margin = min(0.12 * service, max(0.003, gap * 0.15, scatter))
+        occupied = {r.client for r in batch}
+        # Exclude active connections that are in long resets. An explicit
+        # episode_end also removes finished clients during collection.
+        returns = []
+        for key, (sent, _, cadence) in self.replies.items():
+            if key in occupied:
+                continue
+            eta = sent + (0.5 * gap + 0.5 * (cadence or gap))
+            if eta + max(3 * margin, gap) >= opened:
+                returns.append(max(eta, opened) + margin)
+        clients = w + len(returns)
+        s = max(1, round(service * 1e6))
+        g = max(0, round(gap * 1e6))
+        model = fastest_period(clients, width, s, g)
+        d = s + g
+        m = d // s
+        # A short period has m starts. Sending w now leaves (m-1)*B
+        # other positions. Only wait when this loses useful capacity.
+        target = model.requests - (m - 1) * width
+        if self._counted != opened:
+            self._counted = opened
+            if not model.pause:
+                self.long += 1
+            elif w >= target:
+                self.sufficient += 1
+            else:
+                self.short += 1
+        if not model.pause or w >= target:
+            return fallback
+        # Price the best competing rate if this short batch recurs. The
+        # normal pause is already included in the short period. Only charge
+        # enough *additional* waiting to break even against the alternative.
+        immediate = min(clients, (m - 1) * width + w) / d
+        continuous = min(clients, (m + 1) * width) / ((m + 1) * s)
+        slack = max(0.0, model.requests / max(immediate, continuous) - d)
+        cap = opened + min(self.extra_s, 0.9 * service, (d - m*s + slack) / 1e6)
+        end = sorted(returns)[target - w - 1]
+        if end > cap or end <= max(opened, fallback):
+            return fallback
+        if self.opened != opened:
+            self.extended += 1
+            self.opened = opened
+            self.target = target
+        return end
+
+
 class MicroBatchPolicyServer:
     """Unix-domain-socket + POSIX-SHM dynamic micro-batching inference server."""
 
@@ -293,6 +365,7 @@ class MicroBatchPolicyServer:
         service_wait: bool = False,
         record_timing: bool = False,
         cycle_wait_ms: float = 0.0,
+        period_wait_ms: float = 0.0,
         sim_slots: int = 0,
         sim_order: str = "fcfs",
     ) -> None:
@@ -308,15 +381,18 @@ class MicroBatchPolicyServer:
             if not adaptive_wait or bucket_key_fn is not None:
                 raise ValueError("Service waits require adaptive waits and one eligible request class")
             self._window = ServiceWindow(self.max_batch_size)
-        if not 0.0 <= cycle_wait_ms <= 5000 or not math.isfinite(cycle_wait_ms):
-            raise ValueError("Invalid cycle collection cap")
-        if cycle_wait_ms:
+        if (not 0.0 <= cycle_wait_ms <= 5000 or not 0.0 <= period_wait_ms <= 5000
+                or (cycle_wait_ms and period_wait_ms)):
+            raise ValueError("Use at most one valid cycle or period collection cap")
+        if cycle_wait_ms or period_wait_ms:
             if not adaptive_wait or service_wait or bucket_key_fn is not None:
                 raise ValueError("Cycle waits require one class, adaptive waits and no service waits")
-            self._window = CycleWindow(self.max_batch_size, cycle_wait_ms/1000.0)
+            kind = PeriodWindow if period_wait_ms else CycleWindow
+            self._window = kind(self.max_batch_size, (period_wait_ms or cycle_wait_ms)/1000.0)
         self._cycle_wait_ms = cycle_wait_ms
+        self._period_wait_ms = period_wait_ms
         if (type(sim_slots) is not int or sim_slots < 0 or (not sim_slots and sim_order != "fcfs")
-                or (sim_slots and (cycle_wait_ms or bucket_key_fn is not None or service_wait))):
+                or (sim_slots and (cycle_wait_ms or period_wait_ms or bucket_key_fn is not None or service_wait))):
             raise ValueError("Simulation slots require a single request class and ordinary collection")
         self._turns = SimulationWindow(sim_slots, sim_order, self.max_batch_size) if sim_slots else None
         self._timing = deque(maxlen=20000) if record_timing else None
@@ -423,7 +499,7 @@ class MicroBatchPolicyServer:
                         nxt = self._req_queue.get_nowait()
                     except queue.Empty:
                         predicted = len(self._window.gaps) >= 3
-                        if self._cycle_wait_ms:
+                        if isinstance(self._window, CycleWindow):
                             with self._stats_lock:  # paired with episode_end and disconnect
                                 deadline = self._window.deadline(batch, opened, self.max_wait_s)
                         else:
@@ -681,6 +757,9 @@ class MicroBatchPolicyServer:
                 "adaptive_wait": self._window is not None,
                 "service_wait": isinstance(self._window, ServiceWindow),
                 "cycle_wait_ms": self._cycle_wait_ms,
+                "period_wait_ms": self._period_wait_ms,
+                **({"period_may_wait": self._window.short, "period_continuous": self._window.long,
+                    "period_sufficient": self._window.sufficient} if isinstance(self._window, PeriodWindow) else {}),
                 **({"simulation_window": self._turns.stats()} if self._turns is not None else {}),
                 **({"cycle_extended": self._window.extended, "cycle_joined": self._window.joined,
                     "cycle_ends": self._window.ends} if isinstance(self._window, CycleWindow) else {}),

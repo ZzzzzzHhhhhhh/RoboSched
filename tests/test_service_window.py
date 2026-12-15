@@ -4,12 +4,65 @@ from pathlib import Path
 from types import SimpleNamespace as Obj
 
 from robosched.serving.microbatch import (
-    CycleWindow, ServiceWindow, MicroBatchPolicyServer, MicroBatchPolicyClient,
+    CycleWindow, PeriodWindow, ServiceWindow, MicroBatchPolicyServer, MicroBatchPolicyClient,
 )
 
 
 def pending(key, arrival, episode="trial"):
     return Obj(client=key, obs=dict(episode_key=episode), arrived=arrival)
+
+
+class PeriodWindowTest(unittest.TestCase):
+    def window(self, count, gap=.2, cap=1.0):
+        w = PeriodWindow(8, cap)
+        w.services.extend([1.0, 1.0])
+        w.gaps.extend([gap] * 12)
+        w.gap_samples = 12
+        w.service_s = 1.0
+        w.replies = {i: (12., "trial", gap) for i in range(count)}
+        return w
+
+    def test_population_changes_the_best_period(self):
+        batch = [pending(i, 11.) for i in range(4)]
+        w = self.window(12)
+        end = w.deadline(batch, 12., .07)
+        self.assertAlmostEqual(end, 12.23)
+        self.assertEqual(w.deadline(batch, 12., .07), end)
+        self.assertEqual((w.short, w.long, w.extended), (1, 0, 1))
+        w.observe([pending(i, 12.2) for i in range(8)], 12.2, 13.2)
+        self.assertEqual(w.joined, 1)
+        w = self.window(14)
+        self.assertLessEqual(w.deadline(batch, 12., .07), 12.)
+        self.assertEqual((w.short, w.long, w.extended), (0, 1, 0))
+        self.assertLessEqual(self.window(12, cap=.1).deadline(batch, 12., .07), 12.)
+
+    def test_more_than_one_service_of_return_and_departure(self):
+        w = self.window(13, gap=1.3)
+        batch = [pending(i, 12.) for i in range(4)]
+        self.assertGreater(w.deadline(batch, 13., .07), 13.)
+        self.assertEqual(w.target, 5)
+        w.forget(12)
+        self.assertLessEqual(w.deadline(batch, 13., .07), 13.)
+
+    def test_incompatible_modes_and_episode_end(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "period.sock"
+            for args in [dict(service_wait=True), dict(cycle_wait_ms=15), dict(sim_slots=1),
+                         dict(period_wait_ms=float("nan")), dict(adaptive_wait=False)]:
+                kw = dict(adaptive_wait=True, period_wait_ms=500)
+                with self.assertRaises(ValueError):
+                    MicroBatchPolicyServer(list, socket_path=path, **{**kw, **args})
+            srv = MicroBatchPolicyServer(lambda batch: [0] * len(batch), socket_path=path,
+                                         adaptive_wait=True, period_wait_ms=200)
+            srv.start()
+            try:
+                with MicroBatchPolicyClient(path) as client:
+                    client.act(dict(episode_key="trial"), audit_exchange=True)
+                    client.end_episode()
+                stat = srv.stats()
+                self.assertEqual((stat["cycle_ends"], stat["period_may_wait"]), (1, 0))
+            finally:
+                srv.stop()
 
 
 class CycleWindowTest(unittest.TestCase):

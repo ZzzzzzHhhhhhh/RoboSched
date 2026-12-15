@@ -63,6 +63,7 @@ def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolic
             infer, socket_path=Path(job["socket"]), max_batch_size=args.canonical_b,
             max_wait_ms=job["wait_ms"], adaptive_wait=job["adaptive_wait"],
             service_wait=job["service_wait"], cycle_wait_ms=job["cycle_wait_ms"],
+            period_wait_ms=job.get("period_wait_ms", 0.0),
             sim_slots=job["sim_slots"], sim_order=job["sim_order"],
             initial_checkpoint=initial, reload_fn=immutable, record_timing=True,
         )
@@ -97,8 +98,9 @@ def split_command(command):
     fixed = list(command)
     job = {}
     for flag, name in (("--sock", "socket"), ("--stats-out", "stats"),
-                       ("--wait-ms", "wait_ms"), ("--cycle-wait-ms", "cycle_wait_ms")):
-        if flag == "--cycle-wait-ms" and flag not in fixed:
+                       ("--wait-ms", "wait_ms"), ("--cycle-wait-ms", "cycle_wait_ms"),
+                       ("--period-wait-ms", "period_wait_ms")):
+        if flag in ("--cycle-wait-ms", "--period-wait-ms") and flag not in fixed:
             job[name] = 0.0
             continue
         pos = fixed.index(flag)

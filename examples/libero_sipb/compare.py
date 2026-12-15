@@ -328,7 +328,13 @@ def read_run(path):
                 "Service wait mismatch")
         require(srv.get("cycle_wait_ms", 0) == args.get("cycle_wait_ms", 0),
                 "Cycle wait mismatch")
-        if args.get("cycle_wait_ms"):
+        require(srv.get("period_wait_ms", 0) == args.get("period_wait_ms", 0),
+                "Period wait mismatch")
+        if args.get("period_wait_ms"):
+            modes = [srv[k] for k in ("period_may_wait", "period_continuous", "period_sufficient")]
+            require(not args.get("cycle_wait_ms") and all(type(n) is int and n >= 0 for n in modes)
+                    and sum(modes) <= srv["batches"], "Inconsistent period counts")
+        if args.get("cycle_wait_ms") or args.get("period_wait_ms"):
             require(0 <= srv["cycle_joined"] <= srv["cycle_extended"] <= srv["batches"]
                     and 0 <= srv["cycle_ends"] <= srv["requests"], "Invalid cycle counts")
     if args.get("adaptive_wait"):
@@ -407,7 +413,8 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
             cfg["args"].pop("single_build", None)
     if include_wait:
         for cfg in (a, b):
-            for flag in ("service_wait", "adaptive_wait", "wait_ms", "cycle_wait_ms", "sim_order", "sim_slots"):
+            for flag in ("service_wait", "adaptive_wait", "wait_ms", "cycle_wait_ms", "period_wait_ms",
+                         "sim_order", "sim_slots"):
                 cfg["args"].pop(flag, None)
     if include_simulation:
         # The rasterizer and sample count remain part of the strict protocol.

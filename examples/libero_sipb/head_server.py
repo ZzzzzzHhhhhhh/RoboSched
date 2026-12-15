@@ -395,6 +395,7 @@ def main() -> None:
     ap.add_argument("--adaptive-wait", action="store_true")
     ap.add_argument("--service-wait", action="store_true")
     ap.add_argument("--cycle-wait-ms", type=float, default=0.0)
+    ap.add_argument("--period-wait-ms", type=float, default=0.0)
     ap.add_argument("--sim-slots", type=int, default=0)
     ap.add_argument("--sim-order", default="fcfs")
     ap.add_argument("--session", action="store_true", help=argparse.SUPPRESS)
@@ -429,6 +430,7 @@ def main() -> None:
         adaptive_wait=args.adaptive_wait,
         service_wait=args.service_wait,
         cycle_wait_ms=args.cycle_wait_ms,
+        period_wait_ms=args.period_wait_ms,
         sim_slots=args.sim_slots, sim_order=args.sim_order,
         record_timing=True,
         initial_checkpoint=str(args.initial_checkpoint.resolve()),

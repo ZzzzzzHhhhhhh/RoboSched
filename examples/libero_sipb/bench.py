@@ -109,6 +109,7 @@ def protocol(args):
         HERE.parents[1] / "src/robosched/backends/libero_boot.py",
         HERE.parents[1] / "src/robosched/serving/sipb.py",
         HERE.parents[1] / "src/robosched/serving/microbatch.py",
+        HERE.parents[1] / "src/robosched/core/return_schedule.py",
         HERE.parents[1] / "src/robosched/serving/turns.py",
     ]
     if args.adapter == "native":
@@ -206,6 +207,8 @@ def main(argv=None, *, session=None):
     parser.add_argument("--adaptive-wait", action="store_true")
     parser.add_argument("--cycle-wait-ms", type=float, default=0.0,
                         help="Additional collection policy with a cap from window open (0 disables)")
+    parser.add_argument("--period-wait-ms", type=float, default=0.0,
+                        help="Compare periodic service rates before extending collection (0 disables)")
     parser.add_argument("--service-wait", action="store_true",
                         help="Use expected additional service share to price coalescing delays")
     parser.add_argument(
@@ -250,9 +253,10 @@ def main(argv=None, *, session=None):
         return ["taskset", "-c", ",".join(map(str, cpus)), *command]
 
     shared = args.pipeline == "shared"
-    if not 0 <= args.cycle_wait_ms <= 5000 or (args.cycle_wait_ms and args.service_wait):
-        parser.error("Cycle waiting needs a cap from 0 to 5000 ms and no service waiting")
-    if args.service_wait or args.cycle_wait_ms:
+    if (not 0 <= args.cycle_wait_ms <= 5000 or not 0 <= args.period_wait_ms <= 5000
+            or sum(map(bool, (args.cycle_wait_ms, args.period_wait_ms, args.service_wait))) > 1):
+        parser.error("Choose one service, cycle or period wait policy with a cap of 0 to 5000 ms")
+    if args.service_wait or args.cycle_wait_ms or args.period_wait_ms:
         args.adaptive_wait = True
     if args.episode_start < 0 or args.episodes <= 0 or args.episode_start + args.episodes > 50:
         parser.error("LIBERO needs a nonempty range of initial states within 0..49")
@@ -306,7 +310,7 @@ def main(argv=None, *, session=None):
     if not 0 <= args.sim_slots <= args.workers or (not args.sim_slots and args.sim_order != "fcfs"):
         parser.error("Use a positive --sim-slots up to the worker count for simulation ordering")
     if args.sim_slots and (args.replicas != 1 or len(args.checkpoints) != 1 or args.cycle_wait_ms
-                           or args.service_wait):
+                           or args.period_wait_ms or args.service_wait):
         parser.error("Simulation slots require a fixed policy, one replica and ordinary collection")
     checkpoints = [str(p.resolve(strict=True)) for p in args.checkpoints]
     args.checkpoints = checkpoints
@@ -379,7 +383,7 @@ def main(argv=None, *, session=None):
             EXP_SOCK_DIR=temp,
             EXP_REPLICAS=str(args.replicas),
             EXP_BATCH_CAPACITY=str(args.batch),
-            EXP_CYCLE_WAIT="1" if args.cycle_wait_ms else "0",
+            EXP_CYCLE_WAIT="1" if args.cycle_wait_ms or args.period_wait_ms else "0",
             EXP_SIM_SLOTS=str(args.sim_slots),
             EXP_RESET_FRAMES="1" if args.reference_runtime else "0",
             EXP_CHUNK_CAMERA="1",
@@ -533,6 +537,8 @@ def main(argv=None, *, session=None):
                     command.append("--service-wait")
                 if args.cycle_wait_ms:
                     command.extend(["--cycle-wait-ms", str(args.cycle_wait_ms)])
+                if args.period_wait_ms:
+                    command.extend(["--period-wait-ms", str(args.period_wait_ms)])
                 if args.sim_slots:
                     command.extend(["--sim-slots", str(args.sim_slots), "--sim-order", args.sim_order])
                 policy_env = dict(env, CUDA_VISIBLE_DEVICES=str(args.gpu),

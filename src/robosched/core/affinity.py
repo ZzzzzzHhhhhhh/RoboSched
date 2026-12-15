@@ -8,7 +8,7 @@ from typing import Any
 from .adaptive import Controller
 from .horizon import HorizonController
 
-HORIZON_TAILS = ("horizon", "capacity", "occupancy")
+HORIZON_TAILS = ("horizon", "capacity", "occupancy", "openings")
 AFFINITY_TAILS = ("split", "wait", "adaptive", "joint", *HORIZON_TAILS, "staged")
 
 
@@ -50,7 +50,8 @@ class AffinityQueue:
             Controller(joint=tail == "joint") if tail in ("adaptive", "joint") else None
         )
         if tail in HORIZON_TAILS:
-            self.controller = HorizonController(capacity=tail == "capacity", occupancy=tail == "occupancy")
+            self.controller = HorizonController(capacity=tail == "capacity", occupancy=tail == "occupancy",
+                                                openings=tail == "openings")
         self.items = items
         self.pending = {}
         self.routes = {}

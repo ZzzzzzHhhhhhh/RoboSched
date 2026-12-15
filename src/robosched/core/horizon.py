@@ -14,6 +14,7 @@ from statistics import median
 
 from .adaptive import Controller
 from .occupancy import Occupancy
+from .window import make_window
 
 
 def cached(queue, slot, key):
@@ -61,9 +62,10 @@ def warm_capacity(deadline, duration, releases):
 class HorizonController(Controller):
     """Charge whole service calls, previous setup and replica contention in seconds."""
 
-    def __init__(self, *, capacity=False, occupancy=False):
+    def __init__(self, *, capacity=False, occupancy=False, openings=False):
         super().__init__(joint=True)
-        self.capacity = capacity or occupancy
+        self.capacity = capacity or occupancy or openings
+        self.openings = openings
         self.populations = defaultdict(Occupancy) if occupancy else None
 
     def forget(self, node_id):
@@ -118,6 +120,8 @@ class HorizonController(Controller):
         # may find that group already warm, even on a different checkpoint.
         live = defaultdict(list)
         release = defaultdict(list)
+        grid = self.openings and lanes == 1 and curve is not None
+        owners = defaultdict(list)
         load = Counter()
         for (host, w), iid in local.items():
             lane = w % lanes
@@ -138,6 +142,14 @@ class HorizonController(Controller):
                 eta = max(0.1 * service, (build if iid in self.cold else 0.0) + service - age)
             release[key].append(eta)
             load[lane] += eta
+            if grid:
+                # Back out the number of outstanding calls at the measured
+                # service rate. Count a live lease at least once, even if
+                # the model thinks it should already have finished.
+                if count != 1 or curve.service < 1e-6:
+                    grid = False
+                else:
+                    owners[key].append(max(1, ceil(eta / cost(curve.stride, lane))))
 
         if self.capacity:
             heads = {k: queue.items[queue.pending[k][0]] for k in groups}
@@ -147,8 +159,12 @@ class HorizonController(Controller):
         # Assign flexible workers last. For replicas, fill the shorter queue
         # first so that a long cold-start chain does not stack on one lane.
         choices = {s: {k for k in groups if cached(queue, s, k)} for s in eligible}
-        ordered = lambda k: (queue.items[queue.pending[k][0]]["ordinal"], queue.pending[k][0])
+
+        def ordered(k):
+            return queue.items[queue.pending[k][0]]["ordinal"], queue.pending[k][0]
+
         target = 0.0
+        window = None
         if self.capacity and eligible:
             # A fluid completion target, measured in local worker-seconds.
             # A build is unavoidable only when there is no resident owner.
@@ -163,6 +179,14 @@ class HorizonController(Controller):
                 work += len(queue.pending[k]) * seconds + setup
                 target = max(target, seconds + setup)
             target = max(target, work / max(1, sum(population.values())))
+            if grid:
+                window = make_window(
+                    curve, sum(population.values()), reset, build, groups, owners,
+                    lambda k: len(queue.pending[k]), (h.get("expected_results", 1) for h in heads.values()),
+                    units, warm,
+                )
+                if window:
+                    target = window.ticks * window.tick
         while eligible and groups:
             slot = min(eligible, key=lambda s: (
                 len(choices[s] & groups) or len(groups) + 1, load[s[1] % lanes], s[1]
@@ -170,6 +194,8 @@ class HorizonController(Controller):
             eligible.remove(slot)
             lane = slot[1] % lanes
             options = []
+            warm_s = (max((reset + cost(units[k], lane) for k in choices[slot] & groups), default=0.0)
+                      if window else 0.0)
             for key in groups:
                 hit = key in choices[slot]
                 count = len(queue.pending[key])
@@ -187,13 +213,19 @@ class HorizonController(Controller):
                 # If owners already have enough slots, prefer serving other
                 # groups before creating another copy. A true cache hit costs
                 # no new setup. Do not idle just because of this forecast.
-                spare = warm_capacity(target, duration, release[key]) if self.capacity else 0
-                covered = not hit and spare >= count
-                rank = (covered, -score, not hit, active[key], -count, *ordered(key))
-                options.append((rank, key, duration, setup, hit, spare))
+                decision = None
+                if window:
+                    decision = window.decision(key, setup + reset, warm_s, hit)
+                    tier, limit, _, _ = decision
+                    spare = limit.capacity
+                else:
+                    spare = warm_capacity(target, duration, release[key]) if self.capacity else 0
+                    tier = int(not hit and spare >= count)
+                rank = (tier, -score, not hit, active[key], -count, *ordered(key))
+                options.append((rank, key, duration, setup, hit, spare, decision))
             if not options:
                 continue
-            rank, key, duration, setup, hit, spare = min(options)
+            rank, key, duration, setup, hit, spare, decision = min(options)
             reason = "hit" if hit else ("split" if active[key] else "cold")
             if emit is not None:
                 emit(dict(worker_id=slot[1], choice=reason, group_id=key[2], predicted_s=duration + setup,
@@ -201,7 +233,10 @@ class HorizonController(Controller):
                           **(dict(target_s=target, owner_slots=spare, pending=len(queue.pending[key]))
                              if self.capacity else {}),
                           active=active[key], lane=lane, lane_work_s=load[lane],
-                          batch_curve=curve.trace() if curve else None, **admission))
+                          batch_curve=curve.trace() if curve else None,
+                          **(dict(opening=window.trace(key, decision)) if window else {}), **admission))
+            if window:
+                window.assign(key)
             active[key] += 1
             load[lane] += duration + setup
             release[key].append(duration + setup)

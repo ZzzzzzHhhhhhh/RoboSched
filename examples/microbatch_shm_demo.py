@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two-line native zero-copy SHM dynamic micro-batching demo (zero GPUs required).
+"""Native SHM dynamic micro-batching demo (zero GPUs required).
 
 Shows how any batched VLA inference function is exposed over Unix Domain Socket +
 POSIX Shared Memory so K simulator workers automatically coalesce into GPU batches
@@ -23,7 +23,7 @@ from robosched.serving import MicroBatchPolicyClient, serve_policy
 def main() -> None:
     ckpt_state = {"path": "ckpt_step_10k"}
 
-    # Step 1: Define your batched VLA inference function (receives list[obs] with zero-copy frames).
+    # Step 1: Define your batched VLA inference function (receives list[obs] with owned frames).
     def mock_vla_act_batch(batch: list[dict[str, Any]]) -> list[list[float]]:
         # Sublinear batch latency simulating a real VLM+DiT forward pass:
         # B=1 takes 12ms, B=8 takes ~19ms (5x higher per-GPU throughput!).
@@ -36,7 +36,7 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         sock = Path(tmp) / "vla_policy.sock"
-        # Step 2: Two lines to serve any policy with zero-copy SHM frame passing!
+        # Step 2: Pass frame descriptors over the local socket.
         # Optional `bucket_key_fn` enables Length-Exact SIPB (zero sequence padding across prompts).
         server = serve_policy(
             mock_vla_act_batch,

@@ -1023,7 +1023,7 @@ def serve_policy(
     initial_checkpoint: str | None = None,
     blocking: bool = False,
 ) -> MicroBatchPolicyServer:
-    """Two-line helper to expose any batched VLA policy over local zero-copy SHM IPC."""
+    """Expose a batched policy over local sockets with shared-memory frame transport."""
     server = MicroBatchPolicyServer(
         act_batch_fn,
         socket_path=socket_path,

@@ -100,8 +100,8 @@ server = serve_policy(
 
 ### 3. Size Worker Concurrency $K$ to Match Your Simulator's Rendering Architecture
 
-- **Decoupled CPU-rendered simulators (MuJoCo/OSMesa, PyBullet, or dedicated render GPUs)**: Oversubscribe workers per GPU according to $K^*(B^*, g) = \lceil g B^* (1 + T_{\text{sim}} / L_{\text{cyc}}(B^*)) \rceil$ (`plan_sipb_pipeline`). Because rendering runs off the policy GPU, pushing $K$ to 16 to 20 per GPU saturates $B^* = 8$ to $12$ and yields 2.8x to 3.8x single-GPU serving speedups with lower VRAM than multi-replica serving.
-- **GPU-co-resident rendered simulators (SAPIEN 3 / Vulkan + cuRobo sharing the policy GPU)**: Prioritize warm asset/shader cache reuse (`close_env(clear_cache=False)`) and chunk-boundary rendering (`get_obs()` only on replan steps), and keep per-GPU $K$ moderate (`K = 4` to `8`) so simulator Vulkan kernels do not contend with policy CUDA kernels. When multiple GPUs are available, splitting simulator rendering and policy inference onto separate devices restores the decoupled SIPB regime.
+- **CPU rendering.** Measure the policy service time, simulator return delay and CPU consumption at several worker counts. [Deterministic saturation](replica_schedule.md) gives a starting point. Real CPU load can increase both durations as more workers join.
+- **GPU rendering.** The renderer and policy may compete for the same memory and compute. Check memory, callback time and whole-program throughput together. Warm assets and chunk-boundary cameras can help when the policy only consumes observations at replanning steps. Splitting work onto another device changes the resource budget.
 - **Verify Equivalence After Every Optimization**: Always compare candidate runs against a full reference run with:
 
 ```bash

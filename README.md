@@ -1,24 +1,24 @@
 # RoboSched
 
-**RoboSched** is a zero-dependency, benchmark-agnostic distributed evaluation scheduler, continuous multi-checkpoint screening runtime, and schedule-invariant shared-memory micro-batching toolkit for closed-loop embodied AI across MuJoCo, SAPIEN 3, Isaac Lab, ManiSkill3, RoboCasa, RoboTwin 2.0, LIBERO, OpenPI, and custom Python simulators.
+**RoboSched** runs closed-loop robot evaluations. Independent simulator workers send observations to a shared policy and immediately start the next episode when a slot opens. It can keep a checkpoint loaded across suites, reuse compatible environments, and compare the observations, actions and states of each episode against a reference. The Python control plane uses the standard library. Each simulator and policy has its own dependencies.
 
-RoboSched coordinates evaluators across local, heterogeneous, shared, and multi-site GPU clusters with verifiable per-episode trajectory auditing (`robosched audit-pairs --require-trajectory`). The standard-library control plane supports warm worker pools, Length-Exact SIPB micro-batching, hot checkpoint switching, elastic concurrency, finite-table paired screening, survival-based task scheduling, and WAL resume.
+**Start with [one local checkpoint on all four LIBERO suites](docs/libero_evaluation.md).** The example runs GR00T with Linux OSMesa. Start with one initial state for each of the 40 tasks. The default verification runs an independent fresh environment per episode and charges the extra work separately. A full run covers 2,000 initial states. For other models or workloads see [the worker API](#1-persistent-worker-api) and [batched experiments](examples/libero_sipb/README.md).
 
 - **Works across simulators and benchmarks.** See [Multi-Benchmark Integration Guide](docs/multi_benchmark.md) for plug-and-play patterns covering custom `--backend persistent-cmd` simulators, [SAPIEN 3 / RoboTwin 2.0](examples/robotwin_sapien_worker.py), [LIBERO / robosuite](examples/libero_sipb/README.md), [Gymnasium MuJoCo control](docs/mujoco_control.md), GPU-vectorized environments (`--backend vecenv`), OpenPI WebSocket, and RoboScope Kit.
-- **Full evaluation is the default.** Use `--budget-mode exact` to run the complete manifest. Compare throughput at fixed policy settings and verify equivalence with `robosched audit-pairs --require-trajectory`. See [SIPB and Clean-Snapshot Soft-Reset](docs/sipb_and_soft_reset.md) and [Fixed-Table Screening](docs/finite_screening.md).
+- **Full evaluation is the default.** Use `--budget-mode exact` to run the complete manifest. Compare throughput at fixed policy settings and verify the recorded fields with `robosched audit-pairs --require-trajectory`. This requires full paired coverage, the same nonempty protocol ID and per-episode digests. [Fixed-table screening](docs/finite_screening.md) is an optional, separate objective.
 - **Locate the bottleneck.** Add [`--profile`](docs/profiling.md) to a run or sweep for per-process timings, RPC counts, CPU time and peak resident memory.
 
 ![RoboSched Mechanism Contrast and Architecture Teaser](docs/figures/fig0_method_teaser.png)
 
 ---
 
-## Why Embodied Evaluation Breaks Generic Schedulers
+## What limits throughput?
 
-Evaluating Vision-Language-Action (VLA) models and visuomotor policies across real clusters exposes four domain-specific bottlenecks that classical batch schedulers (`modulo` sharding, centralized FIFO queues, HEFT, or naive speculative execution) fail to address.
+**More simulator workers only help until the limiting resource fills.** After a policy call, each simulator must execute its actions before producing a new observation. Additional workers can fill this gap. They also consume memory, compete for CPU time and may need new environments. A long rollout left alone at the end can keep a GPU busy on mostly padding. FIFO is a useful control and can be competitive. See the [closed-loop guide](docs/closed_loop.md), [opening a second environment](docs/openings.md), [ordering policy requests](docs/calendar.md) and [choosing replicas](docs/replica_frontier.md) for the conditions behind these decisions.
 
-1. **Censored-Bimodal Rollout Horizons (Mid-Episode Hazard Inversion)**: Closed-loop episodes either succeed early (often in 120 to 200 steps) or fail and run to `max_steps` (300 to 1,050 steps). Once an in-flight episode crosses the task's success window without terminating, its conditional expected remaining work $\mathbb{E}[T - s \mid T > s]$ rises toward $H_g - s$. Linear remaining-time estimators misclassify timeout-bound rollouts as almost finished and miss rebalance opportunities.
-2. **Statistical Selection Bias Under Naive Speculative Execution**: Because successful trajectories are much shorter than failing timeouts, racing an independent speculative backup copy and committing the first finisher systematically inflates reported success rates on stochastic policies. In our 4,000-trial stochastic audit, naive first-to-finish racing inflates reported SR from 54.43% to 79.80%, and on 100 real 3.64B $\pi_{0.5}$ stochastic rollouts it inflates reported SR from 43.0% to 50.0%.
-3. **Tail Batch Collapse ($B: K \to 1$) and Vectorized In-Batch Padding**: Modern VLM+DiT policies rely on micro-batching for 3.6× to 3.9× single-GPU throughput with minimal extra VRAM. As episodes finish in the tail, per-GPU concurrency collapses from $K=8$ to $1$ and cuts throughput sharply. In GPU-vectorized environments (ManiSkill3, Isaac Lab, SpatialRT), lockstep `all(done)` barriers leave finished slots idle while waiting on timeout stragglers.
+1. **Unequal horizons.** A timeout can take several times as long as a success. The conditional remaining work $\mathbb{E}[T-s\mid T>s]$ can rise as the episode passes the typical success window. The scheduler can use step progress and completed rollouts to estimate this work.
+2. **Statistical Selection Bias Under Naive Speculative Execution**: Because successful trajectories are much shorter than failing timeouts, racing an independent speculative backup copy and committing the first finisher systematically inflates reported success rates on stochastic policies. In a 4,000-trial calibrated simulation, naive first-to-finish racing inflates reported SR from 54.43% to 79.80%, and on 100 real 3.64B $\pi_{0.5}$ stochastic rollouts it inflates reported SR from 43.0% to 50.0%.
+3. **Partial batches and idle slots.** Independent tasks can share the same fixed-width policy call when the adapter supports them. Resetting a finished slot early or pooling multiple suites can reduce the time spent waiting for stragglers. The benefit depends on the workload.
 4. **Shared Multi-Tenant GPUs and Serial Multi-Checkpoint Cold Restarts**: On shared clusters, co-resident training jobs fluctuate free VRAM and SM availability mid-run and can crash static high-concurrency evaluators with CUDA OOM. Meanwhile, evaluating 4 to 20 checkpoints sequentially tears down and cold-starts simulator pools and repeats tail idle bubbles at every checkpoint boundary.
 
 ---
@@ -47,10 +47,10 @@ flowchart LR
     SIM <-->|"Local POSIX SHM Frames + UDS"| SRV
 ```
 
-### Core Capabilities (v1.2)
+### Core capabilities
 
-- **Length-Exact Schedule-Invariant Micro-Batching (`robosched.serving`)**: Zero-copy POSIX shared-memory + Unix domain socket batching (`serve_policy`) with stateless per-query SHA-256 seeds (`query_seed`), optional exact-length bucketing (`bucket_key_fn`, eliminating decoder-only VLM sequence-padding shifts), canonical width locking $B^*$, adaptive wait windows, and lock-serialized idempotent checkpoint reloads.
-- **Universal Trajectory Auditing (`TrajectoryDigest` + `robosched audit-pairs --require-trajectory`)**: Built-in standard-library SHA-256 input/action/state digest recorder on `EpisodeContext` works identically across any `--backend persistent-cmd` benchmark so every simulator or serving optimization can be audited bit-for-bit against an unoptimized reference.
+- **Micro-batching.** The [SIPB guide](docs/sipb_and_soft_reset.md) explains fixed shapes, per-query seeds and optional length buckets. A Unix socket carries descriptors. The service copies the shared frames into owned buffers before the worker can reuse them. A fixed shape still requires a paired test on the target model, software and hardware.
+- **Recorded trajectory checks.** The worker chooses which inputs, actions and states to feed into `TrajectoryDigest`. Check this scope before interpreting equality. For LIBERO the [independent replay](docs/stock_replay.md) can also check recorded actions against the unmodified simulator.
 - **Cross-Simulator Warm Reuse and Chunk-Boundary Rendering**: Supports Clean-Snapshot `MjModel` soft-resets + phase-preserving `_CameraGate` for robosuite/LIBERO, warm asset/shader cache reuse (`close_env(clear_cache=False)`) + chunk-boundary Vulkan rendering for SAPIEN 3 / RoboTwin 2.0, and selective-reset `AutoRefillVecEnvRunner` (`--backend vecenv`) for ManiSkill3 / Isaac Lab.
 - **Checkpoint-Partitioned Continuous Screening & Fail-Closed Barriers**: Keep simulator workers warm across hot adapter or action-head swaps while choosing between full evaluation (`exact`), finite-table paired screening (`finite-paired`, `finite-logical`, `--selection-only`, see [docs/finite_screening.md](docs/finite_screening.md)), or population anytime-valid screening (`adaptive-savi`).
 - **Censored-Bimodal Survival ERT, Elastic Shared-GPU Control, and Multi-Node Slurm**: Live intra-episode step progress feeds $\mathbb{E}[T - s \mid T > s]$ and $R_m(k)$ scheduling; `--elastic-gpu` adapts per-GPU concurrency under co-tenant VRAM pressure; `robosched slurm` generates multi-node `sbatch` jobs; and `GET /` serves a zero-dependency live dashboard.
@@ -76,9 +76,9 @@ robosched doctor --max-gpus 4
 
 ---
 
-## Quickstart: Six Ways to Plug In
+## Quickstart
 
-### 1. Five-Line Persistent Worker SDK (`robosched.worker`, Any Simulator or Policy)
+### 1. Persistent worker API
 
 Keep your model and simulator loaded once per GPU worker across all episodes and checkpoints with automatic stdout-to-stderr isolation, progress streaming, and active speculative cancellation (`examples/persistent_cmd_worker_demo.py`):
 
@@ -118,7 +118,7 @@ Optional checkpoint selection requires explicit flags. See [fixed-table screenin
 
 For quick one-shot scripts without a persistent loop, `--backend cmd` remains supported (`robosched run --config examples/configs/cmd_demo.json`).
 
-### 2. Two-Line Shared-Memory Micro-Batching Server (`robosched.serving`)
+### 2. Shared-memory micro-batching
 
 Expose any batched PyTorch or JAX VLA inference function over local Unix socket and POSIX shared memory so concurrent simulator workers coalesce into GPU batches automatically (`examples/microbatch_shm_demo.py`):
 
@@ -135,7 +135,7 @@ server = serve_policy(
     initial_checkpoint="/path/to/init_ckpt",
 )
 
-# Simulator worker process (RGB frames via zero-copy POSIX SHM):
+# Simulator worker process (RGB frames via POSIX shared memory):
 with MicroBatchPolicyClient("/tmp/vla.sock") as client:
     resp = client.act({"instruction": "pick up mug"}, frames={"images.primary": rgb_uint8})
     action = resp["action"]
@@ -149,7 +149,7 @@ Eliminate lockstep max-horizon padding waste in ManiSkill3, Isaac Lab, or Spatia
 PYTHONPATH=src python3 examples/vecenv_autorefill_demo.py
 # Bimodal 256-episode benchmark (E=32 slots):
 #   Naive Lockstep Batching slot utilization:  50.7%
-#   RoboSched Auto-Refill slot utilization:    86.3% (1.70x higher GPU occupancy)
+#   RoboSched Auto-Refill slot utilization:    86.3% (1.70x the slot utilization)
 ```
 
 ### 4. Multi-Benchmark Adapters: SAPIEN 3 / RoboTwin 2.0, LIBERO, Gymnasium MuJoCo, OpenPI, and RoboScope Kit
@@ -226,24 +226,37 @@ robosched agent \
 
 ---
 
-## Verified Benchmarks (16,000+ Real GPU Rollouts Across 3 Models, 3 Simulators, and 3 Clusters)
+## Full four-suite LIBERO comparisons
 
-### v1.2.0 Audited Multi-Benchmark Results (A100-SXM4-80GB, Same-Hardware Comparisons)
+In two single-GPU tests, each run evaluated the same 40 tasks and 50 initial states per task. Each pair used 24 workers, 24 logical CPUs, OSMesa, eight slots per call, one checkpoint and an eight-step action horizon. Both arms used adaptive collection and chunk-boundary rendering. At the recorded protocol, all 2,000 pairs in each comparison matched on observations, service requests and full replies, executed actions, per-step simulator states, reward, termination, length and success.
 
-All v1.2.0 comparisons run on identical NVIDIA A100-SXM4-80GB GPUs with unmodified `bf16` VLA weights, report peak GPU VRAM, and audit per-episode observation/action/state hashes via `robosched audit-pairs --require-trajectory`:
+| Test | Reference | Candidate | Time in seconds | Ratio |
+| --- | --- | --- | ---: | ---: |
+| RTX 4090, GR00T four-suite checkpoint | Fresh, split | Optimized, split | 2,380.16 → 1,924.18 | 1.24× |
+| A100, GR00T local action head | Fresh, split | Optimized, split | 2,160.61 → 1,787.26 | 1.21× |
+| RTX 4090, GR00T four-suite checkpoint | Optimized, split | Optimized, capacity | 2,148.79 → 1,969.42 | 1.09× |
+| A100, GR00T local action head | Optimized, split | Optimized, capacity | 1,983.66 → 1,950.11 | 1.02× |
 
-| Benchmark & Paradigm | Hardware & Scope | Reference Baseline | RoboSched Result | Speedup | Integrity & Peak VRAM |
-| --- | --- | --- | --- | ---: | --- |
-| **GR00T-N1.7** + LIBERO-Goal (4-ckpt screening, 800 ep) | 4× A100-80G (OSMesa) | `std B=1` exact: 2049.3 s | SimOpt `B=1`: 536.1 s / SIPB exact: 298.1 s / Finite-Paired: **214.5 s** (**211.0 s** sel-only) | **3.82×** / **6.88×** / **9.56×** (**9.71×**) | 800/800 zero diff (`std` vs `simopt`), 626/626 zero diff (FP vs exact), 8.92 GiB/GPU |
-| **GR00T-N1.7** Schedule-Invariance Audit (40 ep) | 1× A100-80G (`K=8` FIFO vs `K=20` CAR) | Dynamic batching: 40/40 diverged, 3/40 flips | **Length-Exact SIPB** (`bucket_key_fn`, `B*=8`): **53.3 s** at `K=20` | **1.89×** (`K=8→20`) | **40/40 `trajectory_verified=True`**, 0 flips, 0 length changes, 6.41 GiB |
-| **3.64B $\pi_{0.5}$** Single-GPU Serving Ladder (40 ep) | 1× A100-80G (OSMesa) | `std B=1`: 558.1 s / `g=2` MPS `B=1`: 253.0 s (`14.47 GiB`) | **SIPB `g=1, B*=12, K=20`**: **147.3 s** (50.0 st/s; 63.0 st/s at 200 ep) | **3.79×** vs `std`, **1.72×** vs `g=2` MPS | 40/40 zero diff (`std` vs `simopt`), **9.44 GiB** (**34.8% less VRAM** than `g=2`) |
-| **3.64B $\pi_{0.5}$** Multi-GPU Scaling & Full 500 ep | 1→2→4× A100-80G (OSMesa) | 1× A100 200 ep: 552.3 s (63.0 st/s) | 4× A100 500 ep: **375.9 s (6.26 min)**, 227.7 st/s (SR 70.2% vs 70.4% ref) | **3.61×** (**90.3% eff**) | **200/200 bit-exact** across `1 == 2 == 4` GPUs, 9.44 GiB/GPU |
-| **3.64B $\pi_{0.5}$** 4-Ckpt Hot-LoRA Screening (400 ep) | 4× A100-80G (OSMesa) | Warm exact: 639.0 s (17 reloads, avg $B=5.80$) | **Finite-Paired**: **422.6 s** (6 reloads, 215–587 ms swap, avg $B=7.49$) | **1.51×** vs warm exact | **356/356 zero diff**, exact winner `pi05_arm4` (67.0%), 9.44 GiB/GPU |
-| **SAPIEN 3 / RoboTwin 2.0** + 3.64B $\pi_{0.5}$ (4 tasks, 24 ep) | 1× A100-80G (Vulkan + cuRobo) | Cold + full-step cam: 731.8 s (2.00 ep/min) | Warm + chunk-cam: 226.6 s (16.17 ep/min) / +SIPB: **221.0 s** | **3.31×** (**8.09×** steady ep/min) | 24/24 verified; warm setup 0.44 s vs 36.2 s (**82.8×**); 7.24–7.84 GiB |
+The first two rows time one new process per arm through shutdown (seed 138877). The last two sum ten 200-episode blocks with a resident model and a different seed (90839). The scheduler alone was faster in 10/10 and 7/10 blocks respectively. Do not multiply these ratios. Filesystem cache and other users' GPU load were uncontrolled. The two hosts used different weights. The A100 head succeeded on 453/2,000 cold-run episodes and the RTX checkpoint on 1,934/2,000, so their workloads differ substantially. These are internal comparisons. See [the execution profiles](examples/libero_sipb/README.md) for the controls and [the timing breakdown](docs/closed_loop.md) for interpretation.
 
-### Earlier v1.1.0 Multi-Cluster Benchmarks (12,100+ Real GPU Rollouts)
+## Historical release measurements
 
-All real-cluster benchmarks below report 100% coverage-verified runs (`verified=True`, zero missing or duplicate records). To avoid conflating scheduler improvements with GPU count or micro-batching, we separate **Table 1 (Controlled Same-GPU, Same-Concurrency Scheduling Comparison)** from **Table 2 (Combined End-to-End Turnaround Reduction)**. Machine-readable results and plotting code live in [benchmarks/results_summary.json](benchmarks/results_summary.json) and [benchmarks/generate_figures.py](benchmarks/generate_figures.py), and every figure is exported as both 300-DPI PNG and vector PDF in `docs/figures/`.
+Older tables preserve the original timing context. A completed manifest establishes coverage. Matched success totals can hide different trajectories. Throughput across different episode counts, a checkpoint-selection sweep and a full same-work speedup answer different questions. The present full-pair check rejects missing protocol identifiers or incomplete coverage.
+
+### v1.2.0 A100-SXM4-80GB
+
+| Workload | Previously reported measurement | What was checked |
+| --- | --- | --- |
+| GR00T-N1.7 Goal, four checkpoints, 800 planned | 2,049.3 s standard B=1, 536.1 s simulator optimizations B=1, 298.1 s full SIPB, 214.5 s paired screening | 800 pairs for the simulator change. Screening compared 626 common episodes. |
+| GR00T-N1.7 schedule sensitivity, 40 episodes | Dynamic batching changed all 40 trajectories, including 3 outcome changes. Fixed width 8 with exact-length buckets took 53.3 s at K=20. | The fixed-protocol comparison reported 40 matches. |
+| π0.5, one GPU, 40 episodes | 558.1 s B=1, 253.0 s with two MPS replicas B=1, 147.3 s with one replica B=12 | The simulator comparison covered 40 episodes. These checks do not establish cross-width equality. |
+| π0.5, one to four GPUs | 63.0 steps/s on 200 episodes to 227.7 steps/s on 500 episodes, 3.61× throughput | 200 common episodes across device counts. |
+| π0.5, four checkpoints | 639.0 s for all 400 episodes, 422.6 s with paired screening | 356 common episodes. Same selected checkpoint in this run. |
+| RoboTwin 2.0, π0.5, 24 episodes | 731.8 s cold, 226.6 s warm with chunk cameras, 221.0 s with batching. The total rates are 1.97, 6.35 and 6.52 episodes/min. | The old state digest covered step count and termination only. The current worker also records PhysX and scene poses. |
+
+### v1.1.0 multi-cluster measurements
+
+The following historical results use the original coverage checks. [Measurement summaries](benchmarks/results_summary.json) and [plotting code](benchmarks/generate_figures.py) describe those experiments. The first table holds concurrency fixed. The second changes resources, batching or the number of completed episodes.
 
 ### A. Multi-Model, Multi-Simulator, and Controlled Same-Microbatch Evaluation
 
@@ -308,7 +321,7 @@ All real-cluster benchmarks below report 100% coverage-verified runs (`verified=
 - **Historical six-checkpoint simulation.** The previous 10.26× estimate used a label-filtered workload before scheduling. It omitted the cost of in-flight work after a stop. Use the current event-driven `robosched replay --sweep-sim` for simulation studies.
 - **Environment slot utilization (`E=32` slots, 256 bimodal episodes)**: Naive lockstep batching **50.7%** → RoboSched `AutoRefillVecEnvRunner` **86.3%** (**1.70×** higher slot utilization).
 
-### E. Exact Same-Checkpoint Cross-Cluster Balance and Canonical SR Parity
+### E. Cross-cluster balance and historical success rates
 
 ![Same-SHA256 Cross-Host Balance and Canonical SR Parity Verification](docs/figures/fig5_cross_host_and_sr_parity.png)
 
@@ -343,8 +356,8 @@ uv run --no-project --with matplotlib --with numpy python3 benchmarks/generate_f
 
 ## Scope and Ecosystem Positioning
 
-- **Complementary to Layer-1 Simulators** (MuJoCo, SAPIEN, ManiSkill3, Isaac Lab, Genesis, SpatialRT): Faster rendering makes VLA inference and episode-length skew even more dominant, amplifying RoboSched's scheduling gains.
+- **Complementary to Layer-1 Simulators** (MuJoCo, SAPIEN, ManiSkill3, Isaac Lab, Genesis, SpatialRT): Measure the limiting stage after any simulator change. A faster renderer may leave little wall time for the scheduler to recover.
 - **Complementary to Layer-2 Harnesses** (RoboScope Kit, `vla-eval`, OpenPI): RoboSched plugs directly into their protocols while adding heterogeneous cluster scheduling, elastic shared-GPU concurrency, optional tail replication, and barrier-free multi-checkpoint sweeps.
-- **Focused on Evaluation Orchestration**: RoboSched is designed specifically for distributed closed-loop evaluation and checkpoint sweeps rather than RL gradient training loops (such as RLinf or VeRL).
+- **Focused on Evaluation Orchestration**: RoboSched targets distributed closed-loop evaluation and checkpoint sweeps.
 
 Licensed under the [Apache License 2.0](LICENSE).

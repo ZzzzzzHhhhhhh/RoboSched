@@ -28,7 +28,18 @@ PYTHONPATH=src python examples/libero_sipb/evaluate.py --inspect results/full
 
 **The default also reruns the full grid.** This costs a second set of policy calls. The same loaded checkpoint serves both jobs with separate sockets, fresh counters, independent simulator pools and the same per-query seeds. The first job includes checkpoint startup. The second uses the resident policy. Dividing these two times would confound startup and runtime differences. `program_seconds` counts the two submissions, the first result check, and closing the session. `primary_seconds` counts just the first submission. The report never credits a saved rerun as an evaluation speedup.
 
-The portable setting enables capacity-aware assignment, shared preparation, compatible layout reuse, controller-stage physics reuse and conservative visibility checks. It requires no additional compiled rendering module. For a supported processor, `--profile overlap` enables shared controller reads, dense CPU image packing and preparation of the next full batch during the current call. `--pass-library /absolute/path/draw.so` enables separate direct and reflected visibility checks for the primary run. Use only a library produced by [the pinned build](../examples/libero_sipb/mesa/build.py) against the same local OSMesa and MuJoCo version. `--lp-threads 0` disables the llvmpipe thread pool for the primary run. Check these options on the actual target system. The reference uses the original input layout, serial preparation, stock controller, two llvmpipe threads and a fresh hard-reset environment every episode. It retains the policy adapter and observation cadence. A separate [stock replay](stock_replay.md) checks the simulator without this wrapper.
+The default `portable` setting enables capacity-aware assignment, shared preparation, compatible layout reuse, controller-stage physics reuse and conservative visibility checks. It requires no additional compiled rendering module. Each optional profile keeps the policy, width, horizon, precision, image dimensions and audit fields fixed.
+
+| `--profile` | Controller reads | CPU image preparation | Overlap a full batch |
+| --- | --- | --- | --- |
+| `portable` | stock | original processor | no |
+| `overlap` | shared | dense layout | yes |
+| `direct` | shared | byte lookup and direct packing | no |
+| `direct-ahead` | shared | byte lookup and direct packing | yes |
+
+**Start with the default on a new installation.** The other profiles check the supported processor and controller source revisions. Direct packing requires a C11 compiler named `cc` on the policy host and an executable temporary directory. It compiles [a small CPU function](../examples/libero_sipb/pack_pixels.c) for the life of this process. The [wrapper](../examples/libero_sipb/input_layout.py) evaluates the pinned channel transform at all 256 byte values, preserves the original resize, and checks the first batch of each shape against the reference packing in each job. The per-request audit additionally records the resulting model inputs on the CPU. A faster isolated input conversion can lose time to CPU contention during closed-loop evaluation. Compare whole jobs on the intended machine.
+
+An optional `--pass-library /absolute/path/draw.so` enables separate direct and reflected visibility checks for the primary run. Use only a library produced by [the pinned build](../examples/libero_sipb/mesa/build.py) against the same local OSMesa and MuJoCo version. `--lp-threads 0` disables the llvmpipe thread pool for the primary run. The reference uses the original input layout, serial preparation, stock controller, two llvmpipe threads and a fresh hard-reset environment every episode. It retains the policy adapter and observation cadence. A separate [stock replay](stock_replay.md) checks the simulator without this wrapper.
 
 ## How to read the verification scope
 

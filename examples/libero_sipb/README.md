@@ -1,4 +1,6 @@
-# LIBERO-Goal with persistent simulators and a shared policy
+# LIBERO with persistent simulators and a shared policy
+
+**For a first evaluation, use the [four-suite runner](../../docs/libero_evaluation.md).** It records the full manifest, fingerprints model and simulator assets, and checks the trajectories of a fresh reference. The instructions below expose the individual controls for a paired experiment on Goal. Use `--suite libero_all` for one pool across Spatial, Object, Goal and Long. Use a policy supporting the entire workload.
 
 Run the same complete evaluation twice to measure the effect of assigning a task to a particular worker. The example uses Linux, OSMesa, two Python environments, Unix sockets and POSIX shared memory. Each run starts new workers and policy processes. Allow enough host memory and shared memory for the requested concurrency.
 
@@ -35,7 +37,7 @@ Use the same host and immutable software and model versions for both runs. The c
 ## Controls and diagnostics
 
 * `fifo` shares the same reset, simulator cache, startup overlap, policy, batching and resource caps. `split` uses simple worker affinity. `adaptive` estimates cold setup, remaining work and per-replica contention before granting a lease. `wait` defers a split. See [worker affinity](../../docs/worker_affinity.md) for planning limits and fallback behavior. An optional compatible earlier `--cost-cache` can initialize cost estimates. The benchmark starts without one.
-* Each process retains up to `--cache` live environments and advertises the resident tasks after successful completion. The worker restores the clean snapshot, resets its seed and applies the requested initial state. It skips camera frames unused by this policy during reset, settling and open-loop actions. Keep this worker scoped to LIBERO-Goal and a policy that only observes replanning frames. The optional compiled MJCF cache depends on the MuJoCo version.
+* Each process retains up to `--cache` live environments and advertises the resident tasks after successful completion. The worker restores the clean snapshot, resets its seed and applies the requested initial state. It skips camera frames unused by this policy during reset, settling and open-loop actions. Use only a policy that observes replanning frames. The optional compiled MJCF cache depends on the MuJoCo version.
 * Startup overlaps policy loading with simulator initialization and initial settling. A worker waits for the correct policy before the first query. With multiple replicas, each worker routes to its ID modulo the replica count. Set `--replica-peak-gib` only for a measured peak on a reserved GPU. The launcher retries a failed parallel-start eligibility check once after 1.1 seconds and records `startup_width` in `timing.json`. Compare the realized width as well as the requested replica count.
 * A fixed collection window is the default. `--adaptive-wait` learns the interval between a reply and the next request from the same client within an episode. It drains queued requests first, caps extra collection by the oldest arrival and the measured batch service time, and keeps the policy tensor shape fixed. Inspect `server.gap_samples`, `server.prediction_batches` and `server.collect_s` in `stats.json`. Use the engine's real queries divided by calls and canonical width for slot utilization. Padding happens inside the adapter.
 * To test the collection rule alone, compare with `--wait-ms 15` and omit `--adaptive-wait`. To measure a serial-start reference that also renders unused reset frames, add `--reference-runtime` to that fixed configuration. The reference is a controlled variant of this runner.
@@ -86,6 +88,22 @@ evaluation intervals. The first result can include model startup.
   `completed.jsonl` records episode-level timings and batch shares.
   `timeline.jsonl` records the options and actual choice. Neither adds any
   policy query or changes the model, precision, horizon or tensor shape.
+
+## Choose the comparison before collecting timings
+
+Use the same resource mask, checkpoint and batch protocol in both arms. Add `--fingerprint-assets` with the asset paths, and `--record-actions` for replay. For native GR00T also use `--audit-model-inputs` in both arms. These settings have a cost. The paired runner in the guide above sets them automatically.
+
+| Question | Compare | Held fixed |
+| --- | --- | --- |
+| What does environment reuse save? | `--simulation fresh` vs `cached` | `--scheduler split` |
+| What do preparation, stepping and visibility save beyond reuse? | `--simulation cached` vs `optimized` | `--scheduler split` |
+| Does task assignment help? | `--scheduler fifo`, `split`, `capacity` | `--simulation optimized` |
+| Do requests at the back of the queue delay completion? | `--batch-order fifo` vs `remaining` | Same scheduler, simulation and width |
+| Does a resident simulator pool help across successive manifests? | [Sequence with or without retained workers](../../docs/resident_simulation.md) | Same jobs in the same order and one model |
+
+The `fresh` profile uses a new environment and hard reset on each episode. All three profiles share startup preparation, the OSMesa renderer, a policy service and chunk-boundary camera observations. For the first two rows, use `compare.py --include-simulation` and `diagnose.py --include-simulation`. For request ordering, use `--include-wait`. The diagnostic separates call count, duration per call, idle gaps and startup. See [time accounting](../../docs/closed_loop.md). A separate [unmodified simulator replay](../../docs/stock_replay.md) tests the recorded controls on the original observation loop.
+
+For multiple submissions, see [pooling work and replica limits](../../docs/slots.md), [the release-time model](../../docs/releases.md) and [ordered service opportunities](../../docs/calendar.md). Choose configuration candidates in [recipes.json](recipes.json), time them with [tune.py](tune.py), and validate the recommendation on separate work. A short calibration can be slower than the job it would accelerate.
 
 ### Render protocols
 

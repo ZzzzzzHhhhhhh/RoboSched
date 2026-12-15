@@ -72,3 +72,27 @@ class PreloadCase(unittest.TestCase):
             self.assertEqual(len(set(row.item_id for row in items)), 4)
             with self.assertRaises(ValueError):
                 write(Path(temp)/"dup", "0-2,0-1", 0, 3)
+
+    def test_mixed_indices_are_identical_to_a_union_of_independent_suites(self):
+        bench = runpy.run_path(str(ROOT / "bench.py"))
+        with tempfile.TemporaryDirectory() as temp:
+            def make(label, suites):
+                path = Path(temp) / label
+                bench["write_items"](path, "0-2", 7, 2, suites=suites)
+                rows = [x.to_dict() for x in load_items_jsonl(path)]
+                for r in rows:
+                    r.pop("ordinal")
+                return {r["item_id"]: r for r in rows}
+            mixed = make("all", tuple(bench["HORIZONS"]))
+            separate = {}
+            for suite in bench["HORIZONS"]:
+                part = make(suite, [suite])
+                self.assertFalse(part.keys() & separate.keys())
+                separate.update(part)
+            self.assertEqual(len(mixed), 24)
+            self.assertEqual(mixed, separate)
+            key = "libero_10/task-0002-ep-0008"
+            self.assertEqual(mixed[key]["env_seed"], 8)
+            self.assertEqual(mixed[key]["max_steps"], 520)
+            with self.assertRaises(ValueError):
+                bench["write_items"](Path(temp)/"bad", "1-10", 0, 1, suites=["libero_goal"])

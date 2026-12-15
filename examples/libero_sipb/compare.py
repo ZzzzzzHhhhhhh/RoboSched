@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 
 from robosched.backends.command import parse_task_list
-from robosched.cli.pairs import audit_pairs
+from robosched.cli.pairs import audit_pairs, audit_partitions
 
 
 def require(cond, reason):
@@ -31,15 +31,25 @@ def check_items(manifest, args, protocol):
             and len(set(checkpoints)) == len(checkpoints)
             and [manifest["checkpoint_paths"][k] for k in checkpoints] == args["checkpoints"],
             "Inconsistent task, checkpoint, seed or episode range")
-    expected = {(ck, task, ep) for ck in checkpoints for task in tasks
-                for ep in range(start, start + args["episodes"])}
+    mixed = protocol["suite"] == "libero_all"
+    partition = args.get("partition")
+    suites = [None]
+    if mixed:
+        suites = [partition] if partition else list(protocol["max_steps"])
+    expected = {(ck, task, ep, suite) for ck in checkpoints for task in tasks
+                for ep in range(start, start + args["episodes"]) for suite in suites}
     items = manifest["items"]
     require(len(items) == len(expected) == manifest["total_records"], "Incorrect manifest size")
     for item in items:
         payload = item["payload"]
-        key = item["checkpoint_id"], payload["task"], payload["episode"]
+        suite = item["suite_id"] if mixed else None
+        key = item["checkpoint_id"], payload["task"], payload["episode"], suite
+        if mixed:
+            require(suite == payload["suite_id"]
+                    and item["max_steps"] == payload["max_steps"] == protocol["max_steps"][suite],
+                    "Wrong suite or horizon in mixed workload")
         require(key in expected and item["expected_results"] == 1
-                and item["group_id"] == key[1]
+                and item["group_id"] == (f"{suite}/{key[1]}" if mixed else key[1])
                 and item["env_seed"] == payload["seed"] == key[2],
                 "Missing, repeated or mis-seeded episode")
         expected.remove(key)
@@ -154,8 +164,12 @@ def read_run(path):
                 and all(row["metadata"]["robosched_integration_v1"]["samples"]
                         == 1 + proto["settle"] + row["records"][0]["steps"] for row in rows),
                 "Incomplete integration state stream")
+    def horizon(row):
+        limits = proto["max_steps"]
+        return limits[row["suite_id"]] if proto["suite"] == "libero_all" else limits
+
     require(all(
-        0 < rec["steps"] <= rec["max_steps"] == proto["max_steps"]
+        0 < rec["steps"] <= rec["max_steps"] == horizon(row)
         and (rec["success"] or rec["steps"] == rec["max_steps"])
         and rec["metrics"]["queries"] == math.ceil(rec["steps"] / proto["horizon"])
         for row in rows for rec in row["records"]
@@ -242,6 +256,35 @@ def read_run(path):
     )
 
 
+def compare_suites(references, candidate):
+    """Compare serial, disjoint suite processes against one mixed process."""
+    cfg, right, queries, combined = read_run(candidate)
+    require(cfg["protocol"]["suite"] == "libero_all" and cfg["args"].get("partition") is None,
+            "Expected a complete cross-suite run")
+    parts = []
+    times = {}
+    seen = {}
+    for path in references:
+        other, d, q, row = read_run(path)
+        name = other["args"].get("partition")
+        require(name and name not in times, "Repeated or missing suite partition")
+        other["args"]["partition"] = None
+        require(cfg == other and row["rule"] == combined["rule"],
+                "Use identical devices, scheduling, simulation and policy settings in every partition")
+        require(not (q.keys() & seen.keys()), "Duplicate queries across partitions")
+        seen.update(q)
+        times[name] = row
+        parts.append(d)
+    require(seen == queries and times.keys() == cfg["protocol"]["max_steps"].keys(),
+            "Incomplete suite coverage or query drift")
+    audit = audit_partitions(parts, right)
+    require(audit["trajectory_verified"], "Partitioned trajectory or protocol mismatch")
+    total = sum(row["seconds"] for row in times.values())
+    return dict(matched=audit["trajectory_pairs"], partitions=times, candidate=combined,
+                separate_s=round(total, 4), speedup=round(total/combined["seconds"], 5),
+                time_saved_pct=round(100*(1-combined["seconds"]/total), 2))
+
+
 def compare(reference: Path, candidate: Path, *, include_pipeline=False, include_simulation=False,
             include_wait=False):
     a, left, q1, ref = read_run(reference)
@@ -278,6 +321,8 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
+    parser.add_argument("--other-part", type=Path, action="append",
+                        help="Additional disjoint libero_all reference partition (repeat three times)")
     parser.add_argument(
         "--include-wait", action="store_true",
         help="Compare collection window settings at fixed batch shape and worker count",
@@ -295,6 +340,11 @@ if __name__ == "__main__":
     parser.add_argument("candidate", type=Path)
     args = parser.parse_args()
     try:
+        if args.other_part:
+            require(not (args.include_pipeline or args.include_wait or args.include_simulation),
+                    "Suite fusion requires matching execution settings")
+            print(json.dumps(compare_suites([args.reference, *args.other_part], args.candidate), indent=2))
+            raise SystemExit(0)
         print(
             json.dumps(
                 compare(

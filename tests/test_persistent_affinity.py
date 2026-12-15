@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from robosched.cli.pairs import audit_pairs
+from robosched.cli.pairs import audit_pairs, audit_partitions
 from robosched.core.affinity import AffinityQueue
 from robosched.serving.microbatch import ReturnWindow
 
@@ -33,6 +33,22 @@ def two_models():
 
 
 class PersistentRoutes(unittest.TestCase):
+    def test_stage_barrier_drains_even_if_next_suite_has_idle_workers(self):
+        items = {str(i): dict(checkpoint_id="a", suite_id="one" if i < 2 else "two",
+                              group_id=str(i), ordinal=i) for i in range(5)}
+        q = AffinityQueue(items, tail="staged")
+        q.load(items)
+        first = q.reserve("n", 4, 4, "a")
+        self.assertEqual({r[1] for r in first}, {"0", "1"})
+        q.complete("1")
+        self.assertEqual(q.reserve("n", 4, 4, "a"), [])
+        self.assertEqual(q.reserve("remote", 4, 4, "a"), [])
+        q.complete("0")
+        self.assertEqual({r[1] for r in q.reserve("n", 4, 4, "a")}, {"2", "3", "4"})
+        q = AffinityQueue(items, tail="split")
+        q.load(items)
+        self.assertEqual(len(q.reserve("n", 4, 4, "a")), 4)
+
     def test_cross_checkpoint_hints_are_opt_in_and_wait_for_drain(self):
         q = two_models()
         q.complete("ax", {"robosched_env_cache_v1": ["x"]})
@@ -125,6 +141,8 @@ run_worker_loop(evaluate)
 
             ref, candidate = run("central_fifo"), run("worker_affinity")
             self.assertTrue(audit_pairs(ref, candidate)["trajectory_verified"])
+            with self.assertRaisesRegex(ValueError, "disjoint"):
+                audit_partitions([ref, ref], candidate)
             rows = [
                 json.loads(line)["result"]
                 for line in (candidate / "completed.jsonl").read_text().splitlines()

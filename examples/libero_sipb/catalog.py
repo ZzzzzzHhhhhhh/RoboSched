@@ -19,20 +19,18 @@ import numpy as np
 def publish(root: Path):
     from libero.libero import benchmark
 
-    suite = benchmark.get_benchmark_dict()[os.environ.get("EXP_SUITE", "libero_goal")]()
+    suites = json.loads(os.environ.get("EXP_CATALOG_SUITES", "[]"))
     records = []
-    for i in range(suite.n_tasks):
-        task = suite.get_task(i)
-        states = np.asarray(suite.get_task_init_states(i))
-        if states.ndim != 2 or states.dtype.kind != "f":
-            raise ValueError("Expected numeric LIBERO state vectors")
-        np.save(root / f"init{i}.npy", states, allow_pickle=False)
-        records.append(
-            {
-                k: getattr(task, k)
-                for k in ("name", "problem_folder", "bddl_file", "language")
-            }
-        )
+    for name in suites or [os.environ.get("EXP_SUITE", "libero_goal")]:
+        suite = benchmark.get_benchmark_dict()[name]()
+        for i in range(suite.n_tasks):
+            task = suite.get_task(i)
+            states = np.asarray(suite.get_task_init_states(i))
+            if states.ndim != 2 or states.dtype.kind != "f" or task.problem_folder != name:
+                raise ValueError("Expected numeric LIBERO states in the selected task suite")
+            np.save(root / f"init{len(records)}.npy", states, allow_pickle=False)
+            row = {k: getattr(task, k) for k in ("name", "problem_folder", "bddl_file", "language")}
+            records.append(dict(row, local_id=i))
     pending = root / "catalog.pending"
     pending.write_text(json.dumps(records))
     os.replace(pending, root / "catalog.json")

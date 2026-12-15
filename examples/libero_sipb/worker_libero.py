@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import json
 import os
 import struct
 import time
@@ -32,10 +33,7 @@ import sim_fast
 from libero.libero import get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
 
-from robosched.backends.libero_boot import (
-    _snapshot_writable_model_arrays,
-    install_model_template,
-)
+from robosched.backends.libero_boot import install_model_template
 from robosched.serving.microbatch import MicroBatchPolicyClient
 from robosched.worker import EpisodeContext, run_worker_loop
 
@@ -122,9 +120,10 @@ class _TaskSlot:
                 self.gate.attach(env.env)
                 self.gate.enabled = False
             env.seed(0)
-            env.reset()
+            with sim_fast.capture_initial_model(not _STATE["single_build"]):
+                env.reset()
             inner = env.env
-            self.model_snap = _snapshot_writable_model_arrays(inner.sim.model._model)
+            self.model_snap = vars(inner.sim).pop("robosched_initial_model")
             self.init_gripper = inner.robots[0].gripper.current_action.copy()
             inner.hard_reset = False
             if self.gate is not None:
@@ -155,7 +154,8 @@ class _TaskSlot:
                 cur = getattr(model, k, None)
                 if not isinstance(cur, np.ndarray) or not cur.flags.writeable:
                     raise RuntimeError(f"Cannot restore {k} on reset")
-                if not np.array_equal(cur, orig):
+                # Distinguish signed zero as well as finite numeric changes.
+                if not np.array_equal(cur.ravel().view(np.uint8), orig.ravel().view(np.uint8)):
                     np.copyto(cur, orig)
             inner.robots[0].gripper.current_action = self.init_gripper.copy()
             inner.sim.data.qacc_warmstart[:] = 0.0
@@ -193,7 +193,7 @@ def _setup() -> None:
         renderer.configure_worker()
     suite_name = os.environ.get("EXP_SUITE", "libero_goal")
     sock_dir = Path(os.environ["EXP_SOCK_DIR"])
-    if suite_name not in {"libero_goal", "libero_spatial", "libero_object", "libero_10"}:
+    if suite_name not in {"libero_goal", "libero_spatial", "libero_object", "libero_10", "libero_all"}:
         raise ValueError("Unsupported LIBERO suite")
     if os.environ.get("EXP_SHARE_MODELS") == "1":
         _STATE["models"] = sim_fast.install_sweep_models(sock_dir)
@@ -214,6 +214,11 @@ def _setup() -> None:
             i: suite_obj.get_task_init_states(i) for i in range(len(tasks))
         }
     name_to_tid = {task.name: i for i, task in enumerate(tasks)}
+    mixed = suite_name == "libero_all"
+    groups = [f"{task.problem_folder}/task-{task.local_id:04d}" if mixed else f"task-{i:04d}"
+              for i, task in enumerate(tasks)]
+    if len(set(groups)) != len(tasks):
+        raise ValueError("Duplicate tasks in the evaluation catalog")
 
     clean_soft_reset = os.environ.get("EXP_CLEAN_SOFT_RESET", "1") == "1"
     chunk_camera = os.environ.get("EXP_CHUNK_CAMERA", "1") == "1"
@@ -240,6 +245,9 @@ def _setup() -> None:
         cull_meshes=os.environ.get("EXP_CULL_MESHES") == "1",
         bddl_root=bddl_root,
         name_to_tid=name_to_tid,
+        groups=groups,
+        group_index={k: i for i, k in enumerate(groups)},
+        suite_limits=json.loads(os.environ.get("EXP_SUITE_LIMITS", "{}")),
         init_states_cache=init_states_cache,
         client=None,
         socket_path=_policy_path(),
@@ -341,7 +349,9 @@ def _get_slot(tid: int) -> tuple[_TaskSlot, bool]:
 
         np.random.seed(0)
         random.seed(0)
-    with renderer.creation_options(remote=_STATE["remote_render"]):
+    with renderer.creation_options(remote=_STATE["remote_render"]), sim_fast.capture_initial_model(
+        _STATE["clean_soft_reset"] and _STATE["single_build"]
+    ):
         env = OffScreenRenderEnv(
             hard_reset=not _STATE["single_build"],
             bddl_file_name=bddl_file,
@@ -368,11 +378,12 @@ def _get_slot(tid: int) -> tuple[_TaskSlot, bool]:
 
 def _cache_groups():
     layouts = _STATE["layouts"]
+    names = _STATE["groups"]
     groups = []
     for key, slot in reversed(_STATE["env_lru"].items()):
         groups.append(slot.group)
-        if layouts and slot.group == f"task-{slot.task_id:04d}":
-            groups.extend(f"task-{i:04d}" for i, k in enumerate(layouts.keys)
+        if layouts and slot.group == names[slot.task_id]:
+            groups.extend(names[i] for i, k in enumerate(layouts.keys)
                           if k == key and i != slot.task_id)
     return groups
 
@@ -392,9 +403,17 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
         raise RuntimeError("Episode checkpoint differs from the worker's active lease")
 
     t_ep0 = time.perf_counter()
-    tid = _resolve_tid(ctx.task)
     ep_idx = int(ctx.episode)
     suite_name = _STATE["suite_name"]
+    if suite_name == "libero_all":
+        suite_name = ctx.suite_id
+        if (ctx.group_id != f"{suite_name}/{ctx.task}" or ctx.env_seed != ep_idx
+                or ctx.max_steps != _STATE["suite_limits"][suite_name]):
+            raise ValueError("Unexpected cross-suite lease, seed or horizon")
+        tid = _STATE["group_index"][ctx.group_id]
+        local_id = _STATE["tasks"][tid].local_id
+    else:
+        tid = local_id = _resolve_tid(ctx.task)
     replan_steps = _STATE["replan_steps"]
     max_steps = int(ctx.max_steps) if ctx.max_steps is not None else _STATE["max_steps"]
     settle_steps = _STATE["settle_steps"]
@@ -425,7 +444,9 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
     t_settle_s = time.perf_counter() - t_settle0
 
     client = _connect()
-    episode_key = f"{suite_name}/{tid:02d}/{ep_idx:04d}"
+    # A catalog offset may change when suites are combined. It must never
+    # enter the model RNG stream, the language instruction or the state index.
+    episode_key = f"{suite_name}/{local_id:02d}/{ep_idx:04d}"
     action_queue: list[np.ndarray] = []
     success = False
     cancelled = False

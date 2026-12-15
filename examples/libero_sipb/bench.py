@@ -16,21 +16,27 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 # Conventional LIBERO rollout limits, excluding the ten warm-up actions.
-HORIZONS = {"libero_goal": 300, "libero_spatial": 220, "libero_object": 280, "libero_10": 520}
+HORIZONS = {"libero_10": 520, "libero_object": 280, "libero_spatial": 220, "libero_goal": 300}
 
 
-def write_items(path, tasks, start, count):
+def write_items(path, tasks, start, count, *, suites=()):
     """Use explicit, stable IDs to separate evaluation from duration calibration."""
     from robosched.backends.command import parse_task_list
 
     names = parse_task_list(tasks)
     if len(set(names)) != len(names) or start < 0 or count < 1:
         raise ValueError("Expected nonduplicated tasks and a positive episode range")
+    if suites and not set(names) <= {f"task-{i:04d}" for i in range(10)}:
+        raise ValueError("Combined evaluations require task ranges within 0-9")
     with path.open("x") as f:
-        for ep in range(start, start + count):
-            for task in names:
-                row = dict(task=task, episode=ep, seed=ep, item_id=f"{task}-ep-{ep:04d}")
-                f.write(json.dumps(row) + "\n")
+        for suite in suites or (None,):
+            for ep in range(start, start + count):
+                for task in names:
+                    row = dict(task=task, episode=ep, seed=ep, item_id=f"{task}-ep-{ep:04d}")
+                    if suite:
+                        row.update(suite_id=suite, group_id=f"{suite}/{task}",
+                                   item_id=f"{suite}/{row['item_id']}", max_steps=HORIZONS[suite])
+                    f.write(json.dumps(row) + "\n")
 
 
 def protocol(args):
@@ -57,7 +63,7 @@ def protocol(args):
         "egl_samples": args.egl_samples,
         "horizon": 8,
         "settle": 10,
-        "max_steps": HORIZONS[suite],
+        "max_steps": HORIZONS if suite == "libero_all" else HORIZONS[suite],
         "size": 224,
         "seed": args.seed,
         "episode_start": getattr(args, "episode_start", 0),
@@ -85,7 +91,9 @@ def main():
     parser.add_argument("--episode-start", type=int, default=0,
                         help="First initial state index for each task. Useful for held-out tests")
     parser.add_argument("--tasks", default="0-9")
-    parser.add_argument("--suite", choices=tuple(HORIZONS), default="libero_goal")
+    parser.add_argument("--suite", choices=(*HORIZONS, "libero_all"), default="libero_goal")
+    parser.add_argument("--partition", choices=tuple(HORIZONS),
+                        help="Run just one disjoint part of the libero_all manifest")
     parser.add_argument("--replicas", type=int, default=1)
     parser.add_argument("--replica-peak-gib", type=float, default=0.0)
     parser.add_argument("--cost-cache", type=Path)
@@ -115,7 +123,7 @@ def main():
                         help="Skip meshes outside the direct and reflected OSMesa views")
     parser.add_argument(
         "--scheduler",
-        choices=["fifo", "split", "adaptive", "wait", "joint", "horizon"],
+        choices=["fifo", "split", "adaptive", "wait", "joint", "horizon", "staged"],
         required=True,
     )
     parser.add_argument("--adaptive-wait", action="store_true")
@@ -143,7 +151,15 @@ def main():
         args.adaptive_wait = True
     if args.episode_start < 0 or args.episodes <= 0 or args.episode_start + args.episodes > 50:
         parser.error("LIBERO needs a nonempty range of initial states within 0..49")
-    if args.reuse_layouts and args.suite not in ("libero_goal", "libero_spatial"):
+    combined = args.suite == "libero_all"
+    if args.partition and not combined:
+        parser.error("--partition requires --suite libero_all")
+    if combined and not shared:
+        parser.error("Cross-suite evaluation requires --pipeline shared")
+    if combined and args.preload == "scene":
+        parser.error("For a mixed catalog, use --preload imports")
+    suites = ((args.partition,) if args.partition else tuple(HORIZONS)) if combined else ()
+    if args.reuse_layouts and args.suite not in ("libero_goal", "libero_spatial", "libero_all"):
         parser.error("Task rebinding requires the Goal or Spatial tabletop adapter")
     if args.suite != "libero_goal" and args.renderer != "osmesa":
         parser.error("The experimental EGL adapter is restricted to LIBERO-Goal")
@@ -221,6 +237,8 @@ def main():
             EXP_EGL_SAMPLES=str(args.egl_samples),
             LP_NUM_THREADS=str(args.lp_threads),
             EXP_SUITE=args.suite,
+            EXP_CATALOG_SUITES=json.dumps(suites),
+            EXP_SUITE_LIMITS=json.dumps(HORIZONS),
             EXP_SHARED_CATALOG="1" if shared else "0",
             EXP_SHARE_MODELS="1" if args.share_models else "0",
             EXP_REUSE_LAYOUTS="1" if args.reuse_layouts else "0",
@@ -239,7 +257,7 @@ def main():
             EXP_IMAGE_SIZE="224",
             EXP_SETTLE_STEPS="10",
             EXP_REPLAN_STEPS="8",
-            EXP_MAX_STEPS=str(HORIZONS[args.suite]),
+            EXP_MAX_STEPS=str(0 if combined else HORIZONS[args.suite]),
             TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1",
         )
         if args.renderer == "egl":
@@ -253,9 +271,9 @@ def main():
             sim_env.setdefault("__EGL_VENDOR_LIBRARY_FILENAMES", str(vendor))
         worker = "exec " + shlex.join([sys.executable, "-u", str(HERE / "worker_libero.py")])
         work = ["--tasks", args.tasks]
-        if args.episode_start:
+        if args.episode_start or combined:
             path = out / "items.jsonl"
-            write_items(path, args.tasks, args.episode_start, args.episodes)
+            write_items(path, args.tasks, args.episode_start, args.episodes, suites=suites)
             work = ["--items-jsonl", str(path)]
         cmd = [
             sys.executable,

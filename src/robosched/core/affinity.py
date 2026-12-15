@@ -18,8 +18,8 @@ class AffinityQueue:
     """
 
     def __init__(self, items: dict[str, dict[str, Any]], *, tail="split"):
-        if tail not in ("split", "wait", "adaptive", "joint", "horizon"):
-            raise ValueError("affinity tail must be split, wait, adaptive, joint or horizon")
+        if tail not in ("split", "wait", "adaptive", "joint", "horizon", "staged"):
+            raise ValueError("affinity tail must be split, wait, adaptive, joint, horizon or staged")
         self.tail = tail
         self.controller = (
             Controller(joint=tail == "joint") if tail in ("adaptive", "joint") else None
@@ -134,6 +134,17 @@ class AffinityQueue:
                 return []
             checkpoint = next(iter(self.pending))[0]
             groups = {key for key in self.pending if key[0] == checkpoint}
+        if self.tail == "staged":
+            # Barrier baseline. Reuse the same processes and servers but drain
+            # each suite completely before admitting the next on this checkpoint.
+            running = {k[1] for k in active if k[0] == checkpoint}
+            if running:
+                groups = {k for k in groups if k[1] in running}
+                if not groups:
+                    return []
+            else:
+                first = min(groups, key=lambda k: (self.items[self.pending[k][0]]["ordinal"], k))
+                groups = {k for k in groups if k[1] == first[1]}
         if self.sim_cache:
             self._match_cached(idle, groups, checkpoint)
         pairs = []

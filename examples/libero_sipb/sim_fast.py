@@ -11,6 +11,7 @@ import json
 import os
 import tempfile
 import time
+from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
 
@@ -19,6 +20,37 @@ def check_versions():
     versions = version("robosuite"), version("mujoco")
     if versions not in {("1.4.0", "3.2.3"), ("1.4.0", "3.3.2")}:
         raise RuntimeError(f"Unvalidated LIBERO fast path for robosuite and MuJoCo {versions}")
+
+
+@contextmanager
+def capture_initial_model(enabled):
+    """Capture the compiled model BEFORE robosuite moves the static fixtures.
+
+    A snapshot taken after env.reset() already contains sampled body positions
+    and rotations. Reusing those changes the first solver passes and can
+    affect subsequent conditional placements. The hook is scoped to one
+    single-threaded environment constructor. Preserve the installed factory
+    verbatim, including classmethod or template-cache wrappers.
+    """
+    if not enabled:
+        yield
+        return
+    from robosuite.utils.binding_utils import MjSim
+    from robosched.backends.libero_boot import _snapshot_writable_model_arrays
+
+    descriptor = vars(MjSim)["from_xml_string"]
+    constructor = MjSim.from_xml_string
+
+    def capture(*a, **kw):
+        sim = constructor(*a, **kw)
+        sim.robosched_initial_model = _snapshot_writable_model_arrays(sim.model._model)
+        return sim
+
+    MjSim.from_xml_string = staticmethod(capture)
+    try:
+        yield
+    finally:
+        MjSim.from_xml_string = descriptor
 
 
 def restore_solver(env):
@@ -116,22 +148,30 @@ class TabletopLayouts:
         from libero.libero.envs import bddl_utils as bddl
 
         self.parser = bddl
-        self.rebuild_placement = suite == "libero_spatial"
+        self.spatial = set()
         self.paths = []
         self.keys = []
-        for task in tasks:
-            if task.problem_folder != suite or suite not in ("libero_goal", "libero_spatial"):
-                raise ValueError("Expected a uniform Goal or Spatial suite")
+        for i, task in enumerate(tasks):
+            folder = task.problem_folder
+            if suite != "libero_all" and folder != suite:
+                raise ValueError("Task belongs to a different suite")
             path = str(root / task.problem_folder / task.bddl_file)
+            self.paths.append(path)
+            if suite == "libero_all" and folder in ("libero_10", "libero_object"):
+                # A singleton key permits within-task reuse only.
+                self.keys.append((folder, i))
+                continue
+            if folder not in ("libero_goal", "libero_spatial"):
+                raise ValueError("Only Goal and Spatial support layout rebinding")
             tokens = bddl.scan_tokens(filename=path)
             if ["problem", "libero_tabletop_manipulation"] not in tokens:
                 raise ValueError("Unsupported LIBERO domain")
-            self.paths.append(path)
             movable = set()
-            if self.rebuild_placement:
+            if folder == "libero_spatial":
+                self.spatial.add(i)
                 parsed = bddl.robosuite_parse_problem(path)
                 movable = {name for names in parsed["objects"].values() for name in names}
-            self.keys.append(layout_key(tokens, movable=movable))
+            self.keys.append((folder, layout_key(tokens, movable=movable)))
 
     def bind(self, slot, tid, states, fallback):
         if self.keys[slot.task_id] != self.keys[tid] or not slot.clean_soft_reset:
@@ -147,7 +187,7 @@ class TabletopLayouts:
         inner.bddl_file_name = path
         inner.parsed_problem = parsed
         inner.obj_of_interest = parsed["obj_of_interest"]
-        if self.rebuild_placement:
+        if tid in self.spatial:
             # Stock BDDLBaseDomain creates fresh sequential, conditional-site
             # and conditional-object samplers. Its arena argument is unused.
             # _add_placement_initializer appends to the property list.

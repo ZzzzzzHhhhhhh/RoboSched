@@ -44,7 +44,7 @@ class LayoutTest(unittest.TestCase):
     def test_bind_replaces_full_goal_and_initial_states(self):
         cls = FAST["TabletopLayouts"]
         layouts = cls.__new__(cls)
-        layouts.rebuild_placement = False
+        layouts.spatial = set()
         layouts.paths = ["f0", "f1", "f2"]
         layouts.keys = ["a", "a", "b"]
         layouts.parser = Obj(
@@ -109,6 +109,23 @@ class ModelsTest(unittest.TestCase):
 
 
 class StepTest(unittest.TestCase):
+    def test_snapshot_precedes_placement_and_preserves_factory_descriptor(self):
+        class Sim:
+            @classmethod
+            def from_xml_string(cls, xml):
+                return Obj(model=Obj(_model=Obj(body_pos=[xml])))
+
+        original = vars(Sim)["from_xml_string"]
+        with patch.dict(sys.modules, {"robosuite.utils.binding_utils": Obj(MjSim=Sim)}):
+            with self.assertRaisesRegex(RuntimeError, "placement"):
+                with FAST["capture_initial_model"](True):
+                    sim = Sim.from_xml_string(1.5)
+                    sim.model._model.body_pos[0] = -3.0
+                    self.assertEqual(sim.robosched_initial_model["body_pos"], [1.5])
+                    raise RuntimeError("placement")
+        self.assertIs(vars(Sim)["from_xml_string"], original)
+        self.assertFalse(hasattr(Sim.from_xml_string(0.5), "robosched_initial_model"))
+
     def test_forward_pair_on_every_soft_reset_attempt(self):
         events = []
 

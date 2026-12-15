@@ -65,8 +65,40 @@ def _read(run: Path):
 
 
 def audit_pairs(reference: Path, candidate: Path) -> dict[str, Any]:
-    a, specs, left, ref_traces = _read(reference)
-    b, other, right, new_traces = _read(candidate)
+    return _compare(_read(reference), _read(candidate))
+
+
+def audit_partitions(references: list[Path], candidate: Path) -> dict[str, Any]:
+    """Require disjoint, complete reference manifests with a common protocol.
+
+    No relabeling, relaxed digest, or matching by ordinal. Only process
+    boundaries are removed, never item IDs, seeds, observations or actions.
+    """
+    if not references:
+        raise ValueError("No partitions")
+    basis = {}
+    specs, left, traces = {}, {}, {}
+    expected = 0
+    for part in references:
+        manifest, items, rows, digests = _read(part)
+        if not basis:
+            basis = manifest.copy()
+        if any(manifest.get(k) != basis.get(k)
+               for k in ("benchmark", "suite", "checkpoints", "checkpoint_paths", "protocol_id")):
+            raise ValueError("Partitions have different evaluation protocols")
+        if len(rows) != manifest["total_records"] or items.keys() & specs.keys():
+            raise ValueError("Reference partitions must be complete and disjoint")
+        expected += manifest["total_records"]
+        specs.update(items)
+        left.update(rows)
+        traces.update(digests)
+    basis["total_records"] = expected
+    return _compare((basis, specs, left, traces), _read(candidate))
+
+
+def _compare(reference, candidate):
+    a, specs, left, ref_traces = reference
+    b, other, right, new_traces = candidate
     if len(left) != a["total_records"]:
         raise ValueError("reference must be a full evaluation")
     for key in ("benchmark", "suite", "checkpoint_paths"):

@@ -100,7 +100,7 @@ def _add_common_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cost-cache", type=Path, default=None)
     p.add_argument("--min-steal-gain-s", type=float, default=None)
     p.add_argument("--locality-block-size", type=int, default=None)
-    p.add_argument("--affinity-tail", choices=("split", "wait", "adaptive", "joint", "horizon"), default=None,
+    p.add_argument("--affinity-tail", choices=("split", "wait", "adaptive", "joint", "horizon", "staged"), default=None,
                    help="Worker affinity. Horizon orders chains by projected duration and setup cost")
     p.add_argument("--rebalance-interval-s", type=float, default=None)
     p.add_argument("--speculative-tail", action="store_true", default=None)

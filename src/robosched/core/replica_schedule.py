@@ -6,7 +6,6 @@ docs/replica_schedule.md for the bounds, reachability reduction and limits.
 """
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
 from math import gcd
@@ -90,98 +89,6 @@ class ReplicaPeriod:
                 lane = (lane + 1) % self.replicas
 
 
-def _graph(k, r, b, s, d, limit):
-    """States are past request counts. Only reachable, maximally packed starts."""
-    if d > limit:
-        raise ValueError("Delay grid exceeds the state budget. Use replica_bounds")
-    origin = (0,) * (d - 1)
-    ids = {origin: 0}
-    queue = deque([origin])
-    edges = []
-    while queue:
-        a = queue.popleft()
-        available = k - sum(a)
-        used = sum((n + b - 1) // b for n in a[d-s:])
-        for count in range(min(r - used, (available + b - 1) // b) + 1):
-            x = min(available, count * b)
-            target = (a + (x,))[1:]
-            if target not in ids:
-                if len(ids) >= limit:
-                    raise ValueError("Replica state budget exceeded. Use replica_bounds")
-                ids[target] = len(ids)
-                queue.append(target)
-            edges.append((ids[a], ids[target], x))
-    return len(ids), edges
-
-
-def _cycle(n, edges):
-    """Karp maximum mean in two passes, then recover a tight cycle.
-
-    A walk can begin anywhere. The graph is strongly connected and has a
-    self-loop at the empty state. Use exact integer arithmetic throughout.
-    """
-    def advance(values):
-        nxt = [-1] * n
-        for u, v, reward in edges:
-            nxt[v] = max(nxt[v], values[u] + reward)
-        return nxt
-
-    end = [0] * n
-    for _ in range(n):
-        end = advance(end)
-    num = list(end)
-    den = [n] * n
-    prev = [0] * n
-    for i in range(1, n):
-        prev = advance(prev)
-        for j in range(n):
-            if (end[j] - prev[j]) * den[j] < num[j] * (n-i):
-                num[j], den[j] = end[j] - prev[j], n-i
-    mean = max(Fraction(x, y) for x, y in zip(num, den))
-    p, q = mean.numerator, mean.denominator
-    # Every reduced cycle has weight <= 0. An optimal cycle consists entirely
-    # of tight edges in a longest-path potential.
-    labels = [0] * n
-    for _ in range(n-1):
-        changed = False
-        for u, v, reward in edges:
-            z = labels[u] + reward * q - p
-            if z > labels[v]:
-                labels[v] = z
-                changed = True
-        if not changed:
-            break
-    incoming = [[] for _ in range(n)]
-    outgoing = [0] * n
-    for u, v, reward in edges:
-        diff = labels[v] - labels[u] - reward * q + p
-        if diff < 0:
-            raise ArithmeticError("Uncertified replica capacity")
-        if not diff:
-            incoming[v].append((u, reward))
-            outgoing[u] += 1
-    # Delete sinks, then follow any remaining edges to a repeated vertex.
-    queue = deque(i for i, k in enumerate(outgoing) if not k)
-    while queue:
-        for u, _ in incoming[queue.popleft()]:
-            outgoing[u] -= 1
-            if not outgoing[u]:
-                queue.append(u)
-    follow = {u: (v, w) for v, arcs in enumerate(incoming) if outgoing[v] for u, w in arcs}
-    if not follow:
-        raise ArithmeticError("No optimal replica cycle")
-    node = next(iter(follow))
-    seen, rewards = {}, []
-    while node not in seen:
-        seen[node] = len(rewards)
-        node, reward = follow[node]
-        rewards.append(reward)
-    witness = rewards[seen[node]:]
-    if mean != Fraction(sum(witness), len(witness)):
-        raise ArithmeticError("Invalid tight cycle")
-    return witness
-
-
 def fastest_replica_period(clients: int, replicas: int, width: int, service: int, gap: int,
                            *, state_limit: int = 2048) -> ReplicaPeriod:
     """Exact periodic request rate with an executable schedule in the ideal model.
@@ -219,12 +126,9 @@ def fastest_replica_period(clients: int, replicas: int, width: int, service: int
         starts = tuple((i * service // replicas, min(width, clients - (i % calls) * width))
                        for i in range(length))
         return ReplicaPeriod(*args, length * service // replicas, starts)
-    scale = gcd(service, d)
-    n, edges = _graph(clients, replicas, width, service // scale, d // scale, state_limit)
-    counts = _cycle(n, edges)
-    starts = tuple((i * scale, min(x - j, width)) for i, x in enumerate(counts)
-                   for j in range(0, x, width))
-    result = ReplicaPeriod(*args, len(counts) * scale, starts, n)
+    from .replica_frontier import solve_band
+
+    result = solve_band(*args, state_limit)
     if not bound.lower <= result.rate <= bound.upper:
         raise ArithmeticError("Inconsistent replica rate")
     return result

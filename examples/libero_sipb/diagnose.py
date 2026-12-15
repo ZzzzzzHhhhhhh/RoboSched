@@ -51,11 +51,11 @@ def workers(path, run):
 
 
 def explain(a, b, *, include_simulation=False, include_wait=False, include_pipeline=False,
-            include_placement=False):
+            include_placement=False, include_workers=False):
     # Require the same full manifests and trajectories BEFORE reporting effects.
     result = compare(a, b, include_simulation=include_simulation,
                      include_wait=include_wait, include_pipeline=include_pipeline,
-                     include_placement=include_placement)
+                     include_placement=include_placement, include_workers=include_workers)
     run_a, run_b = read_run(a), read_run(b)
     result["reference"].update(describe(a, run_a))
     result["candidate"].update(describe(b, run_b))
@@ -74,4 +74,5 @@ if __name__ == "__main__":
     parser.add_argument("--include-wait", action="store_true")
     parser.add_argument("--include-pipeline", action="store_true")
     parser.add_argument("--include-placement", action="store_true")
+    parser.add_argument("--include-workers", action="store_true")
     print(json.dumps(explain(**vars(parser.parse_args())), indent=2, allow_nan=False))

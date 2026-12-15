@@ -383,9 +383,12 @@ def compare_suites(references, candidate):
 
 
 def compare(reference: Path, candidate: Path, *, include_pipeline=False, include_simulation=False,
-            include_wait=False, include_placement=False):
+            include_wait=False, include_placement=False, include_workers=False):
     a, left, q1, ref = read_run(reference)
     b, right, q2, new = read_run(candidate)
+    if include_workers:
+        for cfg, result in ((a, ref), (b, new)):
+            result["workers"] = cfg["args"].pop("workers")
     if include_placement:
         for cfg in (a, b):
             cfg["args"].pop("policy_cpus", None)
@@ -412,6 +415,7 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
     require(audit["trajectory_verified"], "Trajectory or evaluation protocol mismatch")
     return {
         "matched": audit["trajectory_pairs"],
+        **({"worker_count_changed": ref["workers"] != new["workers"]} if include_workers else {}),
         "reference": ref,
         "candidate": new,
         "speedup": round(ref["seconds"] / new["seconds"], 5),
@@ -422,6 +426,8 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
+    parser.add_argument("--include-workers", action="store_true",
+                        help="Allow different simulator counts on the same CPU set and GPU")
     parser.add_argument("--include-placement", action="store_true",
                         help="Compare how the same logical CPUs are divided between service and simulation")
     parser.add_argument("--other-part", type=Path, action="append",
@@ -444,7 +450,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         if args.other_part:
-            require(not (args.include_pipeline or args.include_wait or args.include_simulation or args.include_placement),
+            require(not (args.include_pipeline or args.include_wait or args.include_simulation
+                         or args.include_placement or args.include_workers),
                     "Suite fusion requires matching execution settings")
             print(json.dumps(compare_suites([args.reference, *args.other_part], args.candidate), indent=2))
             raise SystemExit(0)
@@ -457,6 +464,7 @@ if __name__ == "__main__":
                     include_placement=args.include_placement,
                     include_simulation=args.include_simulation,
                     include_wait=args.include_wait,
+                    include_workers=args.include_workers,
                 ),
                 indent=2,
             )

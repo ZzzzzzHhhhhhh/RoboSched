@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import subprocess
 import sys
 import time
@@ -15,6 +16,20 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from robosched.serving.microbatch import MicroBatchPolicyServer
+
+
+def policy_runtime():
+    """Read the initialized device only. CPU fixtures need no CUDA import."""
+    torch = sys.modules.get("torch")
+    info = dict(python=platform.python_version())
+    if torch is not None and torch.cuda.is_initialized():
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        info.update(torch=str(torch.__version__), cuda=torch.version.cuda, name=props.name,
+                    capability=[props.major, props.minor], devices=torch.cuda.device_count())
+        uuid = getattr(props, "uuid", None)
+        if uuid is not None:
+            info["uuid"] = str(uuid)
+    return info
 
 
 def difference(current, previous):
@@ -86,7 +101,7 @@ def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolic
             raise RuntimeError("Incomplete policy drain or crossed job boundary")
         now_cpu = time.process_time()
         data = dict(engine=engine, server=stats, cpus=sorted(os.sched_getaffinity(0)),
-                    device=os.environ.get("CUDA_VISIBLE_DEVICES"),
+                    device=os.environ.get("CUDA_VISIBLE_DEVICES"), runtime=policy_runtime(),
                     session=dict(index=index, pid=os.getpid(), checkpoint=initial,
                                  policy_cpu_s=now_cpu - policy_cpu))
         policy_cpu = now_cpu

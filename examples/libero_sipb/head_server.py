@@ -451,7 +451,10 @@ def main() -> None:
             stop_ev.wait(0.25)
     finally:
         server.stop()
+        from session import policy_runtime
+
         st = {"engine": engine.summary(), "server": server.stats(),
+              "runtime": policy_runtime(),
               "device": os.environ.get("CUDA_VISIBLE_DEVICES"),
               "cpus": sorted(os.sched_getaffinity(0))}
         if args.stats_out is not None:

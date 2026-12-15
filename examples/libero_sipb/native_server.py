@@ -138,11 +138,14 @@ def main():
         stop.wait()
     finally:
         server.stop()
+        from session import policy_runtime
+
+        runtime = policy_runtime()
         engine = snapshot()
         policy.unload()
         args.stats_out.write_text(
             json.dumps({"engine": engine, "server": server.stats(),
-                        "device": os.environ.get("CUDA_VISIBLE_DEVICES"),
+                        "device": os.environ.get("CUDA_VISIBLE_DEVICES"), "runtime": runtime,
                         "cpus": sorted(os.sched_getaffinity(0))}, indent=2)
         )
 

@@ -117,6 +117,16 @@ def protocol(args):
         files.append(HERE.parent / "groot_libero_sipb_policy.py")
     elif args.adapter == "pi05":
         files.append(HERE.parent / "pi05_libero_batched_policy.py")
+    from importlib.metadata import PackageNotFoundError, version
+    import platform
+
+    runtime = {"python": platform.python_version()}
+    for package in ("mujoco", "robosuite", "numpy", "PyOpenGL", "scipy", "libero"):
+        try:
+            runtime[package] = version(package)
+        except PackageNotFoundError:
+            # Source trees (notably LIBERO) may not be installed distributions.
+            runtime[package] = None
     suite = getattr(args, "suite", "libero_goal")
     return {
         "suite": suite,
@@ -132,6 +142,8 @@ def protocol(args):
         "B": args.batch,
         "L": args.length,
         "reset_target": "libero-fresh-instance-hard-reset-v2",
+        "constructor_seed": 0,
+        "simulator_versions": runtime,
         "state_audit": "mjSTATE_INTEGRATION-v1",
         "exchange_audit": "bidirectional-sha256-v1",
         "chunk_camera": True,
@@ -562,7 +574,7 @@ def main(argv=None, *, session=None):
                     command.extend(["--period-wait-ms", str(args.period_wait_ms)])
                 if args.sim_slots:
                     command.extend(["--sim-slots", str(args.sim_slots), "--sim-order", args.sim_order])
-                policy_env = dict(env, CUDA_VISIBLE_DEVICES=str(devices[lane]),
+                policy_env = dict(env, CUDA_VISIBLE_DEVICES=str(devices[lane]), CUDA_DEVICE_ORDER="PCI_BUS_ID",
                                   ROBOSCHED_EXTERNAL_SHM="1" if shared else "0")
                 if session is not None:
                     processes.append(session.start(pinned(policy_cpus, command), policy_env))

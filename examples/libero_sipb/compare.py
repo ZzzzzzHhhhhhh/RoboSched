@@ -159,6 +159,29 @@ def check_routing(args, rows, lanes, reservations):
                     and (book["estimate_s"] > 0) == bool(totals[i]), "Replica reservations disagree")
 
 
+def check_runtime(cfg, rows, lanes):
+    """Validate the measured software stack as well as the requested image protocol."""
+    versions = cfg["protocol"]["simulator_versions"]
+    observed = rows[0]["metadata"]["robosched_runtime"]
+    require(all(row["metadata"]["robosched_runtime"] == observed for row in rows)
+            and all(observed[name] and observed[name] == versions[name] for name in ("mujoco", "numpy"))
+            and (cfg["args"].get("render_batch")
+                 or all(observed.get(k) for k in ("GL_RENDERER", "GL_VENDOR", "GL_VERSION"))),
+            "Unexpected simulator installation or renderer")
+    runtime, uuids = [], []
+    for lane in lanes:
+        info = lane["runtime"].copy()
+        uuids.append(info.pop("uuid", None))
+        require(info.get("python") and info.get("devices", 1) == 1, "Unexpected policy runtime")
+        runtime.append(info)
+    require(all(entry == runtime[0] for entry in runtime), "Heterogeneous policy runtime")
+    if any(uuids):
+        ids = [lane["device"] for lane in lanes]
+        require(all(uuids) and len(set(uuids)) == len(set(ids)) == len(set(zip(uuids, ids))),
+                "Replica and physical device assignments disagree")
+    cfg["runtime"] = dict(simulation=observed, policy=runtime[0], device_uuid=uuids)
+
+
 def read_run(path):
     def load(name):
         return json.loads((path / name).read_text())
@@ -351,6 +374,8 @@ def read_run(path):
             or any("robosched_routes_v1" in row["metadata"] for row in rows)):
         book = load("routes.json") if (path / "routes.json").exists() else None
         check_routing(args, rows, lanes, book)
+    if "simulator_versions" in cfg["protocol"]:
+        check_runtime(cfg, rows, lanes)
     require(sum(r["server"]["requests"] for r in lanes) == valid
             and sum(r["server"]["batches"] for r in lanes) == eng["calls"],
             "Replica totals disagree")
@@ -454,6 +479,8 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
                 options.pop("policy_devices"), options.pop("gpu"), options.pop("replicas")
             )
             result["startup_width"] = cfg.pop("startup_width")
+            if "runtime" in cfg:
+                result["device_uuid"] = cfg["runtime"].pop("device_uuid")
     if include_routing:
         for cfg, result in ((a, ref), (b, new)):
             result["routing"] = cfg["args"].pop("routing")

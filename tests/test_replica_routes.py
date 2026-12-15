@@ -13,7 +13,7 @@ from robosched.serving.routing import Reservations, RoutedClient, next_lane, pol
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples/libero_sipb"
 with patch.object(sys, "path", [str(EXAMPLES), *sys.path]):
-    from compare import check_routing
+    from compare import check_routing, check_runtime
 
 
 class RoutingTest(unittest.TestCase):
@@ -34,6 +34,8 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(pick([[9.999]*2, []], [.1, .1]), 1)
         self.assertEqual(pick([[9.999]*2, []], [.1, .4]), 0)
         self.assertEqual(pick([[9.96], []], [.1, .1]), 1)
+        self.assertEqual(next_lane([[], []], [1., .1], [1., 10.], {0, 1}, 2, 10., 1, .05), 0)
+        self.assertEqual(next_lane([[9.8], []], [1., .1], [1., 10.], {0, 1}, 2, 10., 1, .05), 1)
 
     def test_missing_and_duplicate_requests(self):
         with tempfile.TemporaryDirectory() as root:
@@ -116,3 +118,17 @@ class RoutingTest(unittest.TestCase):
             bad["metadata"]["robosched_routes_v1"]["changes"] = changes
             with self.assertRaises(ValueError):
                 check_routing(dict(opts, routing=mode, policy_devices=devices), [bad], lanes, ledger)
+
+    def test_detect_device_alias_and_rendering_version_drift(self):
+        cfg = dict(args={}, protocol=dict(simulator_versions=dict(mujoco="3.2.3", numpy="2.0")))
+        obs = dict(mujoco="3.2.3", numpy="2.0", GL_RENDERER="test", GL_VERSION="4", GL_VENDOR="Mesa")
+        rows = [dict(metadata=dict(robosched_runtime=obs))]
+        lanes = [dict(device=str(i), runtime=dict(python="3", uuid=str(i), devices=1)) for i in range(2)]
+        check_runtime(cfg, rows, lanes)
+        self.assertEqual(cfg["runtime"]["device_uuid"], ["0", "1"])
+        lanes[0]["runtime"]["uuid"] = "1"
+        with self.assertRaisesRegex(ValueError, "physical device"):
+            check_runtime(cfg, rows, lanes)
+        obs["mujoco"] = "3.3.2"
+        with self.assertRaisesRegex(ValueError, "simulator installation"):
+            check_runtime(cfg, rows, lanes)

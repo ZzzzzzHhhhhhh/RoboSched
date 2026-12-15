@@ -42,7 +42,15 @@ def next_lane(queues, times, finished, ready, width, now, worker, window_s):
     we price a busy call plus any queued waves. A tie favors filling an
     open batch, then the worker's home lane.
     """
-    fallback = median([s for s in times if s > 0] or [1.0])
+    known = [s for s in times if s > 0]
+    fallback = median(known or [1.0])
+    # An early cold call can leave a replica looking slow forever. Send
+    # one real queued request after prolonged inactivity to refresh it.
+    # Never duplicate a request for exploration.
+    expired = [i for i in ready if not queues[i] and finished[i] > 0
+               and now - finished[i] > max(5.0, 24 * min(known or [1.0]))]
+    if expired:
+        return min(expired, key=lambda i: (finished[i], i))
     def score(i):
         service = times[i] or fallback
         n = len(queues[i])
@@ -139,8 +147,9 @@ class Reservations:
                 raise ValueError("Invalid policy feedback")
             if batch > last:
                 # Account for a batch only once, independent of reply order or size.
-                service = 0.8 * service + 0.2 * dt if last else dt
-                last, when = batch, time.monotonic()
+                now = time.monotonic()
+                service = 0.8 * service + 0.2 * dt if last and now - when <= max(5., 24*dt) else dt
+                last, when = batch, now
             _LANE.pack_into(self.data, self._lane(lane), issued, done + 1, last, when, service)
 
     def summary(self):

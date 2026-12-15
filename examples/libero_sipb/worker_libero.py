@@ -190,6 +190,23 @@ def _policy_path(lane=None) -> Path:
     return Path(os.environ["EXP_SOCK_DIR"]) / f"groot_gpu{gpu_id}_r{lane}.sock"
 
 
+@functools.lru_cache(maxsize=1)
+def _runtime():
+    """Collect once in the worker, after its first camera observation."""
+    import mujoco
+
+    info = {"mujoco": mujoco.mj_versionString(), "numpy": np.__version__}
+    if not _STATE["remote_render"]:
+        from OpenGL import GL
+
+        for name in ("GL_RENDERER", "GL_VENDOR", "GL_VERSION"):
+            value = GL.glGetString(getattr(GL, name))
+            if not value:
+                raise RuntimeError(f"No current rendering context for {name}")
+            info[name] = value.decode("utf-8", "replace")
+    return info
+
+
 def _setup() -> None:
     remote_render = int(os.environ.get("EXP_RENDER_BATCH", "0")) > 0
     if not remote_render:
@@ -371,12 +388,12 @@ def _get_slot(tid: int) -> tuple[_TaskSlot, bool]:
     task = _STATE["tasks"][tid]
     bddl_file = str(_STATE["bddl_root"] / task.problem_folder / task.bddl_file)
     img_sz = _STATE["image_size"]
-    if _STATE["single_build"]:
-        # Match the seeded cold-reset construction in the standard adapter.
-        import random
+    # Constructor draws must not inherit the preceding episode's generator.
+    # The actual reset still gets the requested initial-state index.
+    import random
 
-        np.random.seed(0)
-        random.seed(0)
+    np.random.seed(0)
+    random.seed(0)
     with renderer.creation_options(remote=_STATE["remote_render"]), sim_fast.capture_initial_model(
         _STATE["clean_soft_reset"] and _STATE["single_build"]
     ):
@@ -623,6 +640,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
         },
         "metadata": {
             "robosched_cpus": sorted(os.sched_getaffinity(0)),
+            "robosched_runtime": _runtime(),
             "robosched_bench_protocol": os.environ.get("EXP_BENCH_PROTOCOL_SHA256"),
             "robosched_clock": {"start": t_ep0, "ready": ready_s, "request": first_request_s,
                                 "reply": first_reply_s, "end": t_ep0 + elapsed_s},

@@ -121,6 +121,8 @@ def main():
     parser.add_argument("--lp-threads", type=int, default=1)
     parser.add_argument("--policy-cpus", type=int, default=0,
                         help="Pin the service to the last N CPUs within taskset and simulation to the rest")
+    parser.add_argument("--startup-timeout-s", type=int, default=180,
+                        help="Allow time to load a large checkpoint before the first connection")
     parser.add_argument("--renderer", choices=("osmesa", "egl"), default="osmesa")
     parser.add_argument("--render-batch", type=int, default=0,
                         help="Experimental EGL atlas, maximum tables per readback (0 disables it)")
@@ -167,6 +169,8 @@ def main():
         help="Load policy before workers, keep reset images, use fixed coalescing",
     )
     args = parser.parse_args()
+    if args.startup_timeout_s <= 0:
+        parser.error("A positive service startup timeout is required")
     if args.length is None:
         args.length = 200 if args.adapter == "pi05" else 180
     if args.adapter == "pi05":
@@ -287,6 +291,7 @@ def main():
             EXP_SINGLE_BUILD="1" if (shared or args.single_build) and not args.fresh_reset else "0",
             ROBOSCHED_PARALLEL_CLOSE="1" if shared else "0",
             EXP_INITIAL_CHECKPOINT=checkpoints[0],
+            EXP_STARTUP_TIMEOUT_S=str(args.startup_timeout_s),
             EXP_ENV_CACHE_SIZE=str(args.cache),
             EXP_SOCK_DIR=temp,
             EXP_REPLICAS=str(args.replicas),
@@ -350,9 +355,9 @@ def main():
             "--protocol-id",
             digest,
             "--cmd-timeout-s",
-            "300",
+            str(max(300, args.startup_timeout_s + 120)),
             "--lease-timeout-s",
-            "360",
+            str(max(360, args.startup_timeout_s + 180)),
             "--status-interval-s",
             "15",
             "--node",
@@ -406,7 +411,7 @@ def main():
                 )
             for lane in range(args.replicas):
                 if lane >= width:
-                    until = time.monotonic() + 180
+                    until = time.monotonic() + args.startup_timeout_s
                     while not sockets[lane - width].exists():
                         if time.monotonic() >= until or any(
                             p.poll() is not None for p in processes
@@ -462,7 +467,7 @@ def main():
                     )
                 )
             if args.reference_runtime:
-                until = time.monotonic() + 180
+                until = time.monotonic() + args.startup_timeout_s
                 while not all(path.exists() for path in sockets):
                     if time.monotonic() >= until or any(
                         p.poll() is not None for p in processes

@@ -279,7 +279,7 @@ def _teardown() -> None:
 def _connect() -> MicroBatchPolicyClient:
     client = _STATE["client"]
     if client is None:
-        deadline = time.monotonic() + 180.0
+        deadline = time.monotonic() + float(os.environ.get("EXP_STARTUP_TIMEOUT_S", "180"))
         path = _STATE["socket_path"]
         while True:
             try:

@@ -48,11 +48,22 @@ def _read(run: Path):
             metadata = result.get("metadata") or {}
             traces = metadata.get("robosched_trajectory_v1", {})
             state = metadata.get("robosched_integration_v1")
+            by_record = metadata.get("robosched_integration_by_record_v1", {})
+            if "robosched_integration_by_record_v1" in metadata:
+                if (not isinstance(by_record, dict) or "robosched_integration_v1" in metadata
+                        or by_record.keys() != {str(r["record_id"]) for r in result["records"]}):
+                    raise ValueError(f"Invalid integration record coverage for {iid}")
             if state is not None:
-                if (len(result["records"]) != 1 or not isinstance(state, dict)
-                        or type(state.get("samples")) is not int or state["samples"] <= 0):
+                if len(result["records"]) != 1:
+                    raise ValueError(f"Ambiguous integration metadata for {iid}")
+                by_record = {str(result["records"][0]["record_id"]): state}
+            elif "robosched_integration_v1" in metadata:
+                raise ValueError(f"Missing integration metadata for {iid}")
+            for entry_state in by_record.values():
+                if (not isinstance(entry_state, dict)
+                        or type(entry_state.get("samples")) is not int or entry_state["samples"] <= 0):
                     raise ValueError(f"Invalid integration metadata for {iid}")
-                _check_sha256("public state", state.get("public_state_sha256"), iid)
+                _check_sha256("public state", entry_state.get("public_state_sha256"), iid)
             for rec in result["records"]:
                 key = (iid, str(rec["record_id"]))
                 if key in records:
@@ -62,7 +73,7 @@ def _read(run: Path):
                     sample = traces[key[1]]
                     for name in ("inputs", "actions", "states"):
                         _check_sha256(name, sample.get(name), key)
-                    digests[key] = dict(sample, public_state=state)
+                    digests[key] = dict(sample, public_state=by_record.get(key[1]))
     if len(records) != summary["total_episodes"] or not records:
         raise ValueError("incomplete record file")
     if (sum(ok for ok, _ in records.values()) != summary["successes"]

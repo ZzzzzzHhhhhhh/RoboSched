@@ -118,6 +118,7 @@ def reuse_model(worker, args):
 
 
 _CLEAN_SOFT_RESET_VERIFIED_SUITES = frozenset({"libero_goal", "libero_10"})
+_PRISTINE_MODEL_VERSIONS = frozenset({("1.4.0", "3.2.3"), ("1.4.0", "3.3.2")})
 
 
 def _snapshot_writable_model_arrays(model) -> dict[str, Any]:
@@ -272,9 +273,9 @@ def install_clean_soft_reset(worker, args=None):
     """
     from importlib.metadata import version
 
-    if (version("robosuite"), version("mujoco")) != ("1.4.0", "3.2.3"):
+    if (version("robosuite"), version("mujoco")) not in _PRISTINE_MODEL_VERSIONS:
         raise RuntimeError(
-            "LIBERO clean soft reset requires robosuite 1.4.0 and mujoco 3.2.3"
+            "LIBERO clean soft reset requires robosuite 1.4.0 and MuJoCo 3.2.3 or 3.3.2"
         )
     if args is not None and os.environ.get("ROBOSCHED_LIBERO_CLEAN_SOFT_RESET_FORCE") != "1":
         suite = args[args.index("--suite") + 1] if "--suite" in args and args.index("--suite") + 1 < len(args) else None
@@ -396,9 +397,9 @@ def install_model_template():
     """Replace only MjSim's XML constructor in one native simulator subprocess."""
     from importlib.metadata import version
 
-    if (version("robosuite"), version("mujoco")) != ("1.4.0", "3.2.3"):
+    if (version("robosuite"), version("mujoco")) not in _PRISTINE_MODEL_VERSIONS:
         raise RuntimeError(
-            "LIBERO MJCF cache requires robosuite 1.4.0 and mujoco 3.2.3"
+            "LIBERO MJCF cache requires robosuite 1.4.0 and MuJoCo 3.2.3 or 3.3.2"
         )
     if os.environ.get("ROBOSCHED_LIBERO_REUSE_MODEL") == "1":
         raise RuntimeError("LIBERO MJCF cache requires hard resets")
@@ -488,7 +489,9 @@ def audit_trajectories(worker):
         "robot0_joint_pos",
     )
     traces = {}
+    integration = {}
     active = None
+    active_state = None
 
     def observe(episode_id, step, observation, task_description):
         if active is None or active[0] != episode_id:
@@ -505,20 +508,19 @@ def audit_trajectories(worker):
         runtime = create(*args, **kwargs)
         env = runtime.env
 
-        state = None
-
         def trace(fn, is_step):
             def measured(*a, **kw):
-                nonlocal state
+                nonlocal active_state
                 result = fn(*a, **kw)
                 if active is not None:
                     if is_step:
-                        if state is None or state.full is not active[1]["states"]:
+                        if (active_state is None or active_state.env is not env
+                                or active_state.full is not active[1]["states"]):
                             raise RuntimeError("No initial state for this LIBERO episode")
-                        state.record(result[1], result[2])
+                        active_state.record(result[1], result[2])
                     else:
-                        state = StateAudit(env)
-                        active[1]["states"] = state.full
+                        active_state = StateAudit(env)
+                        active[1]["states"] = active_state.full
                 return result
 
             return measured
@@ -544,27 +546,37 @@ def audit_trajectories(worker):
             return action
 
         def end_episode(self):
-            nonlocal active
+            nonlocal active, active_state
             result = super().end_episode()
             if active is not None:
                 episode_id, digests = active
+                if active_state is None:
+                    raise RuntimeError("Missing initial LIBERO state")
+                integration[episode_id] = dict(
+                    samples=active_state.count, public_state_sha256=active_state.public.hexdigest()
+                )
                 traces[episode_id] = {k: h.hexdigest() for k, h in digests.items()}
                 active = None
+                active_state = None
             return result
 
     def audited_chunk(*args, **kwargs):
-        nonlocal active
+        nonlocal active, active_state
         try:
             result = run(*args, **kwargs)
             if set(traces) != {r.record_id for r in result.records}:
                 raise RuntimeError("Missing LIBERO trajectory digest")
+            extra = ({"robosched_integration_v1": next(iter(integration.values()))}
+                     if len(integration) == 1 else {"robosched_integration_by_record_v1": dict(integration)})
             return replace(
                 result,
-                metadata={**result.metadata, "robosched_trajectory_v1": dict(traces)},
+                metadata={**result.metadata, "robosched_trajectory_v1": dict(traces), **extra},
             )
         finally:
             traces.clear()
+            integration.clear()
             active = None
+            active_state = None
 
     worker.build_observation = observe
     worker.create_task_runtime = measured_create

@@ -26,6 +26,60 @@ class Spec:
 
 
 class TestBoot(unittest.TestCase):
+    def test_capture_public_and_solver_streams_for_every_kit_record(self):
+        import hashlib
+        import numpy as np
+
+        @dataclass
+        class Result:
+            records: tuple
+            metadata: dict
+
+        class MiniAudit:
+            def __init__(self, env):
+                self.env, self.count = env, 1
+                self.full = hashlib.sha256(b"init")
+                self.public = hashlib.sha256(b"read")
+
+            def record(self, reward, done):
+                self.count += 1
+                self.full.update(bytes([int(done)]))
+                self.public.update(bytes([int(reward)]))
+
+        class Queue:
+            def reset(self, ctx):
+                pass
+
+            def step(self):
+                return np.ones(7, dtype=np.float32)
+
+            def end_episode(self):
+                pass
+
+        worker = SimpleNamespace(PolicyActionQueue=Queue, build_observation=lambda *a: None)
+        worker.create_task_runtime = lambda: SimpleNamespace(env=SimpleNamespace(
+            step=lambda a: (None, a, True, None), set_init_state=lambda: None))
+        def simulate(count):
+            env = worker.create_task_runtime().env
+            q = worker.PolicyActionQueue()
+            records = []
+            for i in range(count):
+                q.reset(SimpleNamespace(episode_id=str(i)))
+                env.set_init_state()
+                q.step()
+                env.step(i)
+                q.end_episode()
+                records.append(SimpleNamespace(record_id=str(i)))
+            return Result(tuple(records), {"suite": "demo"})
+        worker.run_chunk = simulate
+        with patch.object(boot, "StateAudit", MiniAudit):
+            boot.audit_trajectories(worker)
+            grouped = worker.run_chunk(2).metadata["robosched_integration_by_record_v1"]
+            single = worker.run_chunk(1).metadata["robosched_integration_v1"]
+        self.assertEqual(single, grouped["0"])
+        self.assertEqual(grouped["1"]["samples"], 2)
+        self.assertNotEqual(grouped["1"]["public_state_sha256"], grouped["0"]["public_state_sha256"])
+
     def setUp(self):
         self.spec = Spec(
             ("python", "-u", "-m", boot.MODULE, "--policy-socket", "provisional")

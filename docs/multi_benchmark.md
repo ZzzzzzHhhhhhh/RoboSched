@@ -18,6 +18,18 @@ RoboSched's core control plane (`robosched.core`, `robosched.runtime`, `robosche
 
 ### 1. Wrap Your Simulator Loop with `run_worker_loop` and `TrajectoryDigest`
 
+The audit covers only the values supplied to the recorder. Include the initial
+state, the actual policy inputs, every applied action and every observed state,
+reward and termination signal. A step counter and a success flag alone cannot
+detect a change in physical state. Keep the same serialization and protocol in
+both runs. Regenerate references that used PyTorch display strings before this
+fix. They could omit changed elements in the middle of a large tensor.
+
+Dense PyTorch tensors are read in logical order, including their shape, dtype
+and bytes. Recording a CUDA tensor synchronizes a host copy. Unsupported values
+such as sparse tensors and NumPy object arrays raise an error. Supply explicit
+numeric fields for these. Use string or integer keys for dictionaries.
+
 Keep environments warm across episodes in process memory and emit cryptographic digests so any acceleration change can be audited with `robosched audit-pairs --require-trajectory`:
 
 ```python
@@ -39,24 +51,30 @@ def eval_episode(ctx: EpisodeContext) -> dict:
     env = get_or_reset_warm_env(ENV_CACHE, ctx.task, ctx.episode)
     digest = ctx.trajectory_digest()
     obs = env.reset_for_episode(ctx.episode)
-    for step in range(ctx.max_steps or 300):
+    limit = ctx.max_steps or 300
+    digest.record_state(obs["state"])
+    steps = 0
+    while steps < limit:
         if ctx.is_cancelled():
-            return {"success": False, "steps": max(1, step), "cancelled": True}
-        digest.record_input(obs["rgb"], obs["state"])
+            return {"success": False, "steps": max(1, steps), "cancelled": True}
+        digest.record_input(obs["rgb"], obs["state"], obs["lang"])
         resp = CLIENT.act(
-            {"instruction": obs["lang"], "episode_id": ctx.item_id, "step": step},
+            {"instruction": obs["lang"], "episode_id": ctx.item_id, "step": steps},
             frames={"rgb": obs["rgb"]},
             expected_checkpoint=ctx.checkpoint,
         )
-        action_chunk = resp["action"]
-        for sub_action in action_chunk:
+        action_chunk = resp["action"][:limit - steps]
+        if len(action_chunk) == 0:
+            raise ValueError("Empty action chunk")
+        for j, sub_action in enumerate(action_chunk):
             digest.record_action(sub_action)
-            obs, reward, done = env.step(sub_action, render=is_last_substep)
+            obs, reward, done = env.step(sub_action, render=j + 1 == len(action_chunk))
+            steps += 1
             digest.record_state(obs["state"], reward, done)
             if done:
-                return {"success": True, "steps": step + 1, "metadata": digest.to_metadata()}
-        ctx.report_progress(step + 1, max_steps=ctx.max_steps)
-    return {"success": False, "steps": ctx.max_steps or 300, "metadata": digest.to_metadata()}
+                return {"success": bool(env.check_success()), "steps": steps, "metadata": digest.to_metadata()}
+        ctx.report_progress(steps, max_steps=limit)
+    return {"success": False, "steps": steps, "metadata": digest.to_metadata()}
 
 if __name__ == "__main__":
     run_worker_loop(eval_episode, load_ckpt_fn=load_ckpt, setup_fn=setup)

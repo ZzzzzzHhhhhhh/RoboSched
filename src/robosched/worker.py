@@ -41,6 +41,27 @@ def _safe_cancel_filename(item_id: str) -> str:
     return "".join(c if (c.isalnum() or c in "-_.") else "_" for c in item_id) + ".cancel"
 
 
+def _hash_tensor(hasher: Any, value: Any, torch: Any) -> None:
+    """Hash dense logical values, never a display string or backing storage padding."""
+    if (value.layout != torch.strided or value.is_quantized or value.is_meta
+            or getattr(value, "is_nested", False)):
+        raise TypeError("Record a dense tensor with materialized, unquantized data")
+    # View bytes before converting to NumPy so bfloat16 and float8 also work.
+    data = value.detach().resolve_conj().resolve_neg().cpu().reshape(-1)
+    if data.stride() != (1,):
+        data = data.clone(memory_format=torch.contiguous_format)
+    view = data.view(torch.uint8)
+    hasher.update(b"T")
+    _hash_value(hasher, str(value.dtype))
+    _hash_value(hasher, list(value.shape))
+    try:
+        raw = memoryview(view.numpy())
+    except RuntimeError:
+        # PyTorch can be installed without NumPy.
+        raw = bytes(view.tolist())
+    _hash_value(hasher, raw)
+
+
 def _hash_value(hasher: "hashlib._Hash", value: Any) -> None:
     """Deterministically feed any observation, action, or state payload into a SHA-256 stream."""
     if value is None:
@@ -49,16 +70,25 @@ def _hash_value(hasher: "hashlib._Hash", value: Any) -> None:
         hasher.update(b"B1" if value else b"B0")
     elif isinstance(value, int):
         hasher.update(b"I" + str(value).encode("ascii") + b";")
-    elif isinstance(value, float):
+    elif type(value) is float:
         hasher.update(b"F" + struct.pack("<d", value))
     elif isinstance(value, str):
         raw = value.encode("utf-8")
         hasher.update(b"S" + struct.pack("<Q", len(raw)) + raw)
     elif isinstance(value, (bytes, bytearray, memoryview)):
-        raw_view = memoryview(value).cast("B")
+        raw_view = memoryview(value)
+        if raw_view.ndim != 1 or raw_view.format != "B":
+            hasher.update(b"V")
+            _hash_value(hasher, raw_view.format)
+            _hash_value(hasher, list(raw_view.shape))
+        raw_view = raw_view.cast("B") if raw_view.c_contiguous and raw_view.nbytes else raw_view.tobytes()
         hasher.update(b"Y" + struct.pack("<Q", len(raw_view)))
         hasher.update(raw_view)
+    elif (torch := sys.modules.get("torch")) is not None and isinstance(value, getattr(torch, "Tensor", ())):
+        _hash_tensor(hasher, value, torch)
     elif hasattr(value, "tobytes") and hasattr(value, "shape") and hasattr(value, "dtype"):
+        if getattr(value.dtype, "hasobject", False) or getattr(value.dtype, "fields", None):
+            raise TypeError("Convert object or structured arrays to explicit audit fields")
         shape_tag = ",".join(str(int(d)) for d in value.shape).encode("ascii")
         dtype_tag = str(value.dtype).encode("ascii")
         raw = value.tobytes()
@@ -66,16 +96,17 @@ def _hash_value(hasher: "hashlib._Hash", value: Any) -> None:
         hasher.update(raw)
     elif isinstance(value, dict):
         hasher.update(b"D" + struct.pack("<Q", len(value)))
-        for k in sorted(value.keys(), key=str):
-            _hash_value(hasher, str(k))
+        if not all(type(k) in (str, int) for k in value):
+            raise TypeError("Trajectory mapping keys must be strings or integers")
+        for k in sorted(value, key=lambda key: (type(key).__name__, key)):
+            _hash_value(hasher, k)
             _hash_value(hasher, value[k])
     elif isinstance(value, (list, tuple)):
         hasher.update(b"L" + struct.pack("<Q", len(value)))
         for item in value:
             _hash_value(hasher, item)
     else:
-        raw = repr(value).encode("utf-8")
-        hasher.update(b"R" + struct.pack("<Q", len(raw)) + raw)
+        raise TypeError(f"Unsupported trajectory value {type(value).__name__}. Supply numeric arrays or explicit fields.")
 
 
 class TrajectoryDigest:
@@ -88,44 +119,46 @@ class TrajectoryDigest:
 
     def __init__(self, record_id: str) -> None:
         self.record_id = str(record_id)
-        self._inputs = hashlib.sha256()
-        self._actions = hashlib.sha256()
-        self._states = hashlib.sha256()
         self._counts = {"inputs": 0, "actions": 0, "states": 0}
+        self._streams = {key: hashlib.sha256() for key in self._counts}
+        self._invalid = False
+
+    def _record(self, key: str, values: tuple[Any, ...]) -> None:
+        # A failed append must never produce a usable partial digest.
+        if self._invalid:
+            raise ValueError("Cannot continue a failed trajectory audit")
+        self._invalid = True
+        if not values:
+            raise ValueError("An audit event must contain at least one value")
+        self._counts[key] += 1
+        stream = self._streams[key]
+        stream.update(struct.pack("<Q", self._counts[key]))
+        for v in values:
+            _hash_value(stream, v)
+        self._invalid = False
 
     def record_input(self, *values: Any) -> None:
         """Hash one policy query input (images, proprioception, instruction, etc.)."""
-        self._counts["inputs"] += 1
-        self._inputs.update(struct.pack("<Q", self._counts["inputs"]))
-        for v in values:
-            _hash_value(self._inputs, v)
+        self._record("inputs", values)
 
     def record_action(self, *values: Any) -> None:
         """Hash one executed action or action chunk."""
-        self._counts["actions"] += 1
-        self._actions.update(struct.pack("<Q", self._counts["actions"]))
-        for v in values:
-            _hash_value(self._actions, v)
+        self._record("actions", values)
 
     def record_state(self, *values: Any) -> None:
         """Hash one simulator state transition (state vector, reward, done flag, etc.)."""
-        self._counts["states"] += 1
-        self._states.update(struct.pack("<Q", self._counts["states"]))
-        for v in values:
-            _hash_value(self._states, v)
+        self._record("states", values)
 
     def digests(self) -> dict[str, str]:
         """Return `{inputs, actions, states}` hex digests (raises if any stream is empty)."""
+        if self._invalid:
+            raise ValueError("Incomplete trajectory after a failed audit event")
         missing = [k for k, n in self._counts.items() if n == 0]
         if missing:
             raise ValueError(
                 f"TrajectoryDigest for {self.record_id!r} has empty streams: {missing}"
             )
-        return {
-            "inputs": self._inputs.hexdigest(),
-            "actions": self._actions.hexdigest(),
-            "states": self._states.hexdigest(),
-        }
+        return {k: h.hexdigest() for k, h in self._streams.items()}
 
     def to_metadata(self, extra: dict[str, Any] | None = None) -> dict[str, Any]:
         """Return the `metadata` dict expected by `robosched audit-pairs --require-trajectory`."""

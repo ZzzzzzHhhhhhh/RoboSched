@@ -107,3 +107,55 @@ class ServiceTime:
             "per_call_s": (self.mean - other.mean) * (self.calls + other.calls) / 2,
             "outside_s": self.after - other.after,
         }
+
+
+def worker_budget(rows, clock, workers):
+    """Partition K times wall duration into worker-seconds, independently of CPU time.
+
+    All episodes are local and use one replica. A batch of b requests lasting s
+    must occupy b*s worker-seconds. The server rounds both timestamps to 1 us.
+    Include unreached capacity before launch and after drain as unleased time.
+    """
+    _positive(workers)
+    sums = dict(build=0., reset=0., settle=0., simulation=0., first_connection=0.,
+                service=0., gate=0., wait_and_ipc=0., other_episode=0.)
+    spans = [[] for _ in range(workers)]
+    queries = 0
+    for row in rows:
+        wid, meta = row["worker_id"], row["metadata"]
+        src, sim = meta["robosched_service"], meta["robosched_sim"]
+        span = meta["robosched_clock"]
+        times = [span[k] for k in ("start", "request", "reply", "end")]
+        if (type(wid) is not int or not 0 <= wid < workers
+                or not all(map(isfinite, times)) or times != sorted(times)):
+            raise ValueError("Invalid local worker interval")
+        start, request, reply, end = times
+        spans[wid].append((start, end))
+        queries += _positive(src["queries"])
+        service = src["queries"] * src["service_s"]
+        gate = row["records"][0]["metrics"].get("sim_wait_s", 0.)
+        waiting = meta["inference_wait_s"]
+        setup = sim["build_s"] + sim["reset_s"] + src["settle_s"]
+        # Old logs only identify the first request. Attribute the unobserved
+        # connection interval to the residual in those logs.
+        connect = request - span.get("ready", request)
+        residual = end - start - setup - connect - waiting - src["sim_s"]
+        components = dict(build=sim["build_s"], reset=sim["reset_s"], settle=src["settle_s"],
+                          simulation=src["sim_s"], first_connection=connect, service=service,
+                          gate=gate, wait_and_ipc=waiting - service - gate, other_episode=residual)
+        if (request - start + 1e-6 < setup + connect or waiting + 1e-6 < reply - request
+                or any(not isfinite(x) or x < -1e-6 for x in components.values())):
+            raise ValueError("Inconsistent worker timing")
+        for key, value in components.items():
+            sums[key] += value
+    for times in spans:
+        times.sort()
+        if any(a[1] > b[0] for a, b in zip(times, times[1:])):
+            raise ValueError("Overlapping episodes on one worker")
+    expected = clock.width * (clock.busy - clock.empty_share)
+    if queries != clock.queries or abs(expected - sums["service"]) > 1.01e-6 * queries:
+        raise ValueError("Worker and server disagree on occupied service time")
+    sums["outside_episode"] = workers * clock.outer - sum(sums.values())
+    if sums["outside_episode"] < -0.02 * workers:
+        raise ValueError("Worker time exceeds the job capacity")
+    return sums

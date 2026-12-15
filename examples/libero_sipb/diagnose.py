@@ -7,7 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from compare import compare, read_run, require
-from robosched.core.chain_cost import ServiceTime, chain_slots
+from robosched.core.chain_cost import ServiceTime, chain_slots, worker_budget
 
 
 def service(path, run):
@@ -43,6 +43,13 @@ def describe(path, run):
     )
 
 
+def workers(path, run):
+    """Concurrent worker-seconds. Do not add them to service or wall time."""
+    cfg, folder, _, _ = run
+    rows = [json.loads(x)["result"] for x in (folder/"completed.jsonl").read_text().splitlines()]
+    return worker_budget(rows, service(path, run), cfg["args"]["workers"])
+
+
 def explain(a, b, *, include_simulation=False, include_wait=False, include_pipeline=False,
             include_placement=False):
     # Require the same full manifests and trajectories BEFORE reporting effects.
@@ -52,6 +59,9 @@ def explain(a, b, *, include_simulation=False, include_wait=False, include_pipel
     run_a, run_b = read_run(a), read_run(b)
     result["reference"].update(describe(a, run_a))
     result["candidate"].update(describe(b, run_b))
+    for key, p, run in (("reference", a, run_a), ("candidate", b, run_b)):
+        if run[0]["protocol"].get("state_audit"):
+            result[key]["worker_seconds"] = workers(p, run)
     result["seconds_saved"] = service(a, run_a).savings(service(b, run_b))
     return result
 

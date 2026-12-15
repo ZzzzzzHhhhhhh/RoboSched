@@ -65,6 +65,14 @@ def cpu_masks(cpus, policy_cpus):
     return cpus[:-policy_cpus], cpus[-policy_cpus:]
 
 
+def cpu_seconds():
+    """Benchmark driver and reaped descendants on this Linux host."""
+    import resource
+
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return time.process_time() + children.ru_utime + children.ru_stime
+
+
 def write_items(path, tasks, start, count, *, suites=()):
     """Use explicit, stable IDs to separate evaluation from duration calibration."""
     from robosched.backends.command import parse_task_list
@@ -130,6 +138,7 @@ def protocol(args):
 
 
 def main(argv=None, *, session=None):
+    cpu_start = cpu_seconds()
     from robosched.core.affinity import AFFINITY_TAILS
 
     parser = argparse.ArgumentParser()
@@ -615,11 +624,15 @@ def main(argv=None, *, session=None):
         before = time.monotonic()
         guard.confirm()
         asset_s += time.monotonic() - before
-    stats = json.loads((out / "stats.json").read_text())["engine"]
+    service_stats = json.loads((out / "stats.json").read_text())
+    stats = service_stats["engine"]
+    # A retained policy is absent from RUSAGE_CHILDREN until session exit.
+    retained_cpu = service_stats["session"]["policy_cpu_s"] if session is not None else 0
     timing = {
         "origin_s": t0,
         "total_s": round(elapsed, 4),
         "asset_check_s": asset_s if guard else 0,
+        "job_cpu_s": cpu_seconds() - cpu_start + retained_cpu,
         "sweep_process_s": round(sweep_end - sweep_start, 4),
         "before_sweep_s": round(sweep_start - t0, 4),
         "startup_width": width,

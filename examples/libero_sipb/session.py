@@ -46,6 +46,7 @@ def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolic
     """Child side. Only accept a new job after closing the previous socket."""
     stream = sys.stdin if stream is None else stream
     previous = {}
+    policy_cpu = 0.0
     initial = str(args.initial_checkpoint.resolve())
     for index, line in enumerate(stream):
         job = json.loads(line)
@@ -81,8 +82,11 @@ def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolic
         if (stats["active_clients"] or stats["reloads"] or stats["current_checkpoint"] != initial
                 or stats["requests"] != engine["real_queries"] or stats["batches"] != engine["calls"]):
             raise RuntimeError("Incomplete policy drain or crossed job boundary")
+        now_cpu = time.process_time()
         data = dict(engine=engine, server=stats, cpus=sorted(os.sched_getaffinity(0)),
-                    session=dict(index=index, pid=os.getpid(), checkpoint=initial))
+                    session=dict(index=index, pid=os.getpid(), checkpoint=initial,
+                                 policy_cpu_s=now_cpu - policy_cpu))
+        policy_cpu = now_cpu
         temp = output.with_suffix(".pending")
         temp.write_text(json.dumps(data, allow_nan=False, indent=2))
         temp.replace(output)

@@ -126,6 +126,7 @@ class TestSession(unittest.TestCase):
                     data = json.loads(out.read_text())
                     self.assertEqual(data["session"]["index"], n-1)
                     self.assertEqual(data["session"]["pid"], p.pid)
+                    self.assertGreater(data["session"]["policy_cpu_s"], 0)
                     self.assertEqual(data["engine"]["real_b_hist"], {"1": n})
                     self.assertEqual(data["engine"]["boot_s"], 5.5 if n == 1 else 0.0)
                     self.assertEqual(data["engine"]["gpu_ms_total"], 400*n)

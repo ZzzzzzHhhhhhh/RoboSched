@@ -5,7 +5,7 @@ import itertools
 import unittest
 from functools import lru_cache
 
-from robosched.core.chain_cost import ServiceTime, chain_slots
+from robosched.core.chain_cost import ServiceTime, chain_slots, worker_budget
 
 
 def exact(width, spacing):
@@ -64,3 +64,23 @@ class TestChainCost(unittest.TestCase):
                     dict(trace=[config["trace"][0], [3, 5, 5, 8, 4]])):
             with self.assertRaises(ValueError):
                 ServiceTime.measure(**dict(config, **bad))
+
+    def test_worker_occupancy_is_duration_weighted(self):
+        clock = ServiceTime.measure(origin=0, elapsed=10, outer=10, calls=2, queries=3,
+                                    width=2, trace=[[1,1,1,2,2],[3,3,3,6,1]])
+        def row(i, s, count):
+            return dict(worker_id=i, metadata=dict(
+                robosched_service=dict(service_s=s, queries=count, settle_s=.1, sim_s=1.5),
+                robosched_sim=dict(build_s=.1, reset_s=.2), inference_wait_s=4.5,
+                robosched_clock=dict(start=0, ready=.5, request=1., reply=2, end=8)
+            ), records=[dict(metrics=dict(sim_wait_s=.25))])
+        a, b = row(0, 2., 2), row(1, 1., 1)
+        parts = worker_budget([a, b], clock, 2)
+        self.assertEqual(parts["service"], 5)
+        self.assertEqual(parts["first_connection"], 1)
+        self.assertEqual(parts["wait_and_ipc"], 3.5)
+        self.assertEqual(parts["outside_episode"], 4)
+        self.assertAlmostEqual(sum(parts.values()), 20)
+        for invalid in (row(0, 1., 1), row(1, 1.1, 1), row(2, 1., 1), row(1, 10., 1)):
+            with self.assertRaises(ValueError):
+                worker_budget([a, invalid], clock, 2)

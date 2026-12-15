@@ -147,7 +147,8 @@ class _TaskSlot:
                 from mesa_pass import MesaPass
 
                 _STATE["pass_renderer"] = MesaPass(
-                    os.environ["EXP_PASS_LIBRARY"], os.environ["EXP_PASS_SHA256"], mujoco)
+                    os.environ["EXP_PASS_LIBRARY"], os.environ["EXP_PASS_SHA256"], mujoco,
+                    sampled=os.environ.get("EXP_SAMPLE_CULL") == "1")
             self.visibility = VisibleMeshes(self.env.env.sim._render_context_offscreen, mujoco,
                                             _STATE.get("pass_renderer"))
         if self.gate is not None:

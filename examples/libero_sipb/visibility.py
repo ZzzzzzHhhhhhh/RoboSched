@@ -77,12 +77,15 @@ class VisibleMeshes:
     """Attach to one materialized OSMesa context with immutable mesh vertices."""
 
     pass_renderer = None
+    table = None
 
     def __init__(self, ctx, mj, pass_renderer=None):
         self.mj = mj
         self.pass_renderer = pass_renderer
         self.pass_views = self.extra_skips = 0
         self.model = m = ctx.model._model
+        self.table = pass_renderer.bind(m) if getattr(pass_renderer, "sampled", False) else None
+        self.sample_views = self.tested = self.submitted = 0
         self.boxes = np.empty((m.nmesh, 6))
         for mesh in range(m.nmesh):
             start = m.mesh_vertadr[mesh]
@@ -159,11 +162,18 @@ class VisibleMeshes:
                 return self.mj.mjr_render(viewport, scene, context)
             geoms, indices, masks, faces = result
             extra = (masks == 1) | (masks == 2)
-            if np.any(extra):
+            split = bool(np.any(extra))
+            if split or self.table is not None:
                 full = np.zeros(scene.ngeom, dtype=np.uint8)
                 full[indices] = masks
-                self.pass_views += 1
+                self.pass_views += int(split)
                 self.extra_skips += int(faces[extra].sum())
+                if self.table is not None:
+                    before, after = self.pass_renderer(viewport, scene, context, full, self.table)
+                    self.sample_views += 1
+                    self.tested += before
+                    self.submitted += after
+                    return
                 return self.pass_renderer(viewport, scene, context, full)
             hidden = [(g, g.dataid) for g, skip in zip(geoms, masks == 3) if skip]
         try:
@@ -179,5 +189,9 @@ class VisibleMeshes:
         if self.pass_renderer is not None:
             result.update(split_views=self.pass_views, pass_skipped_faces=self.extra_skips)
             self.pass_views = self.extra_skips = 0
+        if self.table is not None:
+            result.update(sample_views=self.sample_views, tested_faces=self.tested,
+                          submitted_faces=self.submitted)
+            self.sample_views = self.tested = self.submitted = 0
         self.views = self.faces = self.skipped = 0
         return result

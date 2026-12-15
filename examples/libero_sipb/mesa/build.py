@@ -47,11 +47,12 @@ def prepare(source, version, root):
             text = patch(text, '#include "render/glad/glad.h"',
                          "// Modified for RoboSched. Use the OSMesa bindings from draw.c.")
             if filename == "render_gl3.c":
-                # The mesh display list alone is conditional. All material,
-                # stencil, blending, ordering and lighting code stays intact.
+                # Only mesh submission is conditional. All material, stencil,
+                # blending, ordering and lighting code stays intact.
                 call = "glCallList(con->baseMesh + geom->dataid);"
                 text = patch(text, call,
-                             "if (!(rs_mask[geom - scn->geoms] & rs_current)) { " + call + " }")
+                             "if (!(rs_mask[geom - scn->geoms] & rs_current)) { "
+                             "rs_list(con->baseMesh, geom->dataid); }")
                 ref = "renderGeom(scn->geoms+id, mjrRND_NORMAL, headpos, scn, con);"
                 text = patch(text, ref, "rs_current=2; " + ref + " rs_current=1;")
         target.write_text(text)

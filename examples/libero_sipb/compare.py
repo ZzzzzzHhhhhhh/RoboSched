@@ -172,7 +172,8 @@ def check_mesh_passes(args, rows):
     """Tie every episode, including fallback frames, to one requested renderer."""
     library = args.get("pass_library")
     digest = args.get("pass_sha256")
-    separate = args.get("mesh_passes", "combined") == "separate"
+    sampled = args.get("mesh_passes") == "sampled"
+    separate = sampled or args.get("mesh_passes", "combined") == "separate"
     if separate:
         require(args["cull_meshes"] and args["renderer"] == "osmesa"
                 and type(library) is str and Path(library).is_absolute()
@@ -188,11 +189,22 @@ def check_mesh_passes(args, rows):
                 and ("split_views" in m) == ("pass_skipped_faces" in m) == separate,
                 "Missing or unexpected renderer evidence")
         if separate:
+            fields = ("sample_views", "tested_faces", "submitted_faces")
+            require(all((k in m) == sampled for k in fields), "Unexpected sampled rendering")
             require(all(type(m[k]) is int for k in ("split_views", "pass_skipped_faces"))
                     and 0 <= m["split_views"] <= m["bounded_views"]
                     and 0 <= m["pass_skipped_faces"] <= m["bounded_faces"] - m["skipped_faces"]
                     and bool(m["pass_skipped_faces"]) == bool(m["split_views"]),
                     "Invalid per-pass mesh counts")
+            if sampled:
+                require(all(type(m[k]) is int for k in fields)
+                        and m["split_views"] <= m["sample_views"] <= m["bounded_views"]
+                        and 0 <= m["submitted_faces"] <= m["tested_faces"]
+                        and bool(m["sample_views"]) == bool(m["tested_faces"]),
+                        "Invalid triangle counts")
+        else:
+            require(not any(k in m for k in ("sample_views", "tested_faces", "submitted_faces")),
+                    "Unexpected sampled geometry")
 
 
 def check_simulation_window(args, srv, metrics):

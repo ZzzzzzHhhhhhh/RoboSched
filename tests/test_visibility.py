@@ -129,6 +129,48 @@ class VisibleTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_threads(cfg, {}, [zero, row])
 
+    def test_sampled_submission_keeps_distinct_coverage_counts(self):
+        import numpy as np
+
+        v = self.vis["VisibleMeshes"].__new__(self.vis["VisibleMeshes"])
+        v.table = object()
+        v.pass_renderer = lambda *args: (128, 32)
+        v.classify = lambda *_: ([Obj(dataid=2)], [0], np.array([0], dtype=np.uint8), np.array([128]))
+        v.sample_views = v.tested = v.submitted = v.pass_views = v.extra_skips = 0
+        v.views, v.faces, v.skipped = 1, 128, 0
+        v.draw(None, Obj(ngeom=1), None)
+        counts = v.take_stats()
+        self.assertEqual((counts["sample_views"], counts["split_views"]), (1, 0))
+        self.assertEqual((counts["tested_faces"], counts["submitted_faces"]), (128, 32))
+        self.assertTrue(all(x == 0 for x in v.take_stats().values()))
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] /
+                                             "examples/libero_sipb"), *sys.path]):
+            from compare import check_mesh_passes
+        args = dict(pass_library="/draw.so", pass_sha256="d"*64, mesh_passes="sampled",
+                    cull_meshes=True, renderer="osmesa")
+        row = dict(metadata={"robosched_pass_sha256": "d"*64}, records=[dict(metrics=counts)])
+        check_mesh_passes(args, [row])
+        with self.assertRaises(ValueError):
+            check_mesh_passes({**args, "mesh_passes": "separate"}, [row])
+        counts["submitted_faces"] = 129
+        with self.assertRaises(ValueError):
+            check_mesh_passes(args, [row])
+
+    def test_native_indexer_protects_mesh_shapes_and_ranges(self):
+        import numpy as np
+
+        mesh = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                  "examples/libero_sipb/mesa_pass.py"))["MeshTable"]
+        index = Obj()
+        model = Obj(nmesh=1, mesh_faceadr=[0], mesh_facenum=[128], mesh_vertadr=[0],
+                    mesh_vertnum=[3], mesh_vert=np.ones((3,3), dtype=np.float32),
+                    mesh_face=np.zeros((127,3), dtype=np.int32))
+        with self.assertRaisesRegex(ValueError, "mesh attributes"):
+            mesh(model, Obj(rs_index=index))
+        model.mesh_faceadr[0] = -1
+        with self.assertRaisesRegex(ValueError, "face range"):
+            mesh(model, Obj(rs_index=index))
+
     def test_solver_state_change_cannot_hide_behind_identical_pose(self):
         import numpy as np
 

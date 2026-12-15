@@ -27,6 +27,7 @@ void mjr_textActual(int font, const char* txt, const mjrContext* con,
 }
 #include "rbound.inc"
 #include "render/render_util.c"
+#include "triangles.inc"
 #define mjr_render rs_inner_render
 #define mjr_finish rs_inner_finish
 #define mjr_getError rs_inner_error
@@ -80,4 +81,32 @@ int rs_draw(int w, int h, int n, int capacity, int base_mesh, int buffer_w,
   rs_inner_render(v, s, c);
   rs_mask = NULL;
   return labelled ? 8 : 0;
+}
+
+// Optional second entry point keeps rs_draw's ABI intact for per-pass builds.
+// Geometry storage and the output counters belong to the synchronous caller.
+__attribute__((visibility("default")))
+int rs_draw_sampled(int w, int h, int n, int capacity, int base_mesh, int buffer_w,
+                    const void* flags, const void* tr, const void* rotation,
+                    const void* fog, const void* auxw, const void* auxh,
+                    const unsigned char* mask, const Indexed* items, int count,
+                    int64_t* faces) {
+  if (table || !items || !faces || count < 1 || !OSMesaGetCurrentContext())
+    return 9;
+  GLint array = -1, elements = -1, unit = -1;
+  glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &array);
+  glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &elements);
+  glGetIntegerv(GL_CLIENT_ACTIVE_TEXTURE, &unit);
+  if (array || elements || unit != GL_TEXTURE0 || w != 224 || h != 224)
+    return 10;
+  corners_seen = corners_kept = 0;
+  table = items;
+  limit = count;
+  int result = rs_draw(w,h,n,capacity,base_mesh,buffer_w,flags,tr,rotation,
+                       fog,auxw,auxh,mask);
+  table = NULL;
+  limit = 0;
+  faces[0] = corners_seen / 3;
+  faces[1] = corners_kept / 3;
+  return result;
 }

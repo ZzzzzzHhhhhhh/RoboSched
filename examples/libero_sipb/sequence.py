@@ -52,7 +52,7 @@ def validate(rows):
         if "routing" in row:
             require(row["routing"] in ("fixed", "finish"), "Unknown replica routing")
         if "mesh_passes" in row:
-            require(row["mesh_passes"] in ("combined", "separate"), "Unknown rendering mode")
+            require(row["mesh_passes"] in ("combined", "separate", "sampled"), "Unknown rendering mode")
         if "input_stage" in row:
             require(row["input_stage"] in ("serial", "ahead"), "Unknown input pipeline")
         if "sim_slots" in row:

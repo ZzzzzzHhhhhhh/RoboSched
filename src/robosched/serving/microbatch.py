@@ -674,6 +674,9 @@ class MicroBatchPolicyServer:
                             _send_msg(conn, {"ok": False, "error": str(exc)})
                             break
                     obs = self._materialize_obs(req)
+                    if "_robosched_tensor_sha256" in obs:
+                        _send_msg(conn, {"ok": False, "error": "Reserved observation key"})
+                        break
                     proof = None
                     if req.get("audit_exchange"):
                         try:
@@ -714,6 +717,8 @@ class MicroBatchPolicyServer:
                                 _send_msg(conn, {"ok": False, "error": str(exc)})
                                 break
                             response["exchange"] = {"inputs": proof, "chunks": chunk}
+                            if "_robosched_tensor_sha256" in obs:
+                                response["model_input"] = obs["_robosched_tensor_sha256"]
                         _send_msg(conn, response)
                 elif op == "episode_end":
                     if self._priority is not None:

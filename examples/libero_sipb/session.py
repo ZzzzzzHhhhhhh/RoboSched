@@ -37,7 +37,8 @@ def difference(current, previous):
     out = dict(current)
     for name in ("calls", "real_queries", "padded_slots", "prep_ms_total", "gpu_ms_total",
                  "decode_ms_total", "wait_ms_total", "overlapped_batches", "cold_head_loads",
-                 "hot_head_swaps"):
+                 "hot_head_swaps", "packed_images", "packed_batches", "interleaved_views",
+                 "model_rows", "model_hash_s"):
         if name in current:
             out[name] = current[name] - previous.get(name, 0)
             if out[name] < 0:
@@ -58,7 +59,8 @@ def difference(current, previous):
     return out
 
 
-def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolicyServer, stages=None):
+def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolicyServer, stages=None,
+               select_layout=None):
     """Child side. Only accept a new job after closing the previous socket."""
     stream = sys.stdin if stream is None else stream
     previous = {}
@@ -74,6 +76,12 @@ def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolic
         ahead = job.get("input_stage", "serial")
         if ahead not in ("serial", "ahead") or (ahead == "ahead" and stages is None):
             raise ValueError("Unsupported input pipeline")
+        layout = job.get("input_layout", "original")
+        if select_layout:
+            select_layout(layout)
+        elif layout != "original":
+            raise ValueError("This adapter cannot change its input layout")
+
         def immutable(path):
             if path != initial:
                 raise ValueError("Session checkpoint is immutable")
@@ -145,6 +153,10 @@ def split_command(command):
     if "--input-stage" in fixed:
         pos = fixed.index("--input-stage")
         job["input_stage"] = fixed[pos+1]
+        del fixed[pos:pos+2]
+    if "--input-layout" in fixed:
+        pos = fixed.index("--input-layout")
+        job["input_layout"] = fixed[pos+1]
         del fixed[pos:pos+2]
     return tuple(fixed), job
 

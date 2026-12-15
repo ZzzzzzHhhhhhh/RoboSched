@@ -56,6 +56,8 @@ def main():
     ap.add_argument("--wait-ms", type=float, default=15)
     ap.add_argument("--adaptive-wait", action="store_true")
     ap.add_argument("--input-stage", choices=("serial", "ahead"), default="serial")
+    ap.add_argument("--input-layout", choices=("original", "dense"), default="original")
+    ap.add_argument("--audit-model-inputs", action="store_true")
     ap.add_argument("--batch-order", choices=("fifo", "remaining", "drain", "caps", "slots"), default="fifo")
     ap.add_argument("--order-workers", type=int, default=0)
     ap.add_argument("--episode-count", type=int, default=0)
@@ -70,6 +72,8 @@ def main():
     t0 = time.monotonic()
     widths = Counter()
     if args.pi05:
+        if args.input_layout != "original" or args.audit_model_inputs:
+            ap.error("This adapter owns its input processing")
         if args.input_stage != "serial":
             ap.error("The pi05 adapter owns input processing")
         if args.canonical_l != 200 or os.environ.get("PI05_STOCHASTIC_NOISE", "0") != "0":
@@ -92,6 +96,12 @@ def main():
         )
     current = args.initial_checkpoint.resolve()
     policy.load(SimpleNamespace(checkpoint_path=current))
+    from input_layout import Layout, model_inputs
+
+    layout = None if args.pi05 else Layout(policy.policy)
+    if layout is not None:
+        layout.select(args.input_layout)
+    audited = Counter()
     boot_s = time.monotonic() - t0
 
     def switch(path):
@@ -101,6 +111,8 @@ def main():
             )
 
     def infer(rows):
+        if args.audit_model_inputs:
+            return execute(prepare(rows))
         batch = tuple(policy_input(x, pi05_seed=args.base_seed if args.pi05 else None) for x in rows)
         widths[len(batch)] += 1
         return [chunk.actions.tolist() for chunk in policy.act_batch(batch)]
@@ -111,13 +123,23 @@ def main():
             if (engine["real_queries"], engine["calls"]) != (policy._total_items, policy._batch_calls):
                 raise RuntimeError("Disagreement with the pi05 model's service counters")
             return engine
-        return dict(policy.summary(), boot_s=boot_s)
+        return dict(policy.summary(), boot_s=boot_s, **layout.counters, **audited)
 
     from robosched.serving.ahead import InputStages
 
     def prepare(rows):
         observations = tuple(policy_input(x) for x in rows)
-        return policy.prepare_batch(observations)
+        payload = policy.prepare_batch(observations)
+        if args.audit_model_inputs:
+            start = time.monotonic()
+            proofs = model_inputs(payload, args.canonical_b)
+            if len(proofs) != len(rows):
+                raise RuntimeError("Missing CPU tensor row")
+            for row, proof in zip(rows, proofs):
+                row["_robosched_tensor_sha256"] = proof
+            audited["model_rows"] += len(rows)
+            audited["model_hash_s"] += time.monotonic() - start
+        return payload
 
     def execute(payload):
         return [chunk.actions.tolist() for chunk in policy.run_gpu(*payload[:4])]
@@ -127,7 +149,8 @@ def main():
         from session import serve_jobs
 
         try:
-            serve_jobs(args, infer, snapshot, stages=stages)
+            serve_jobs(args, infer, snapshot, stages=stages,
+                       select_layout=None if layout is None else layout.select)
         finally:
             policy.unload()
         return

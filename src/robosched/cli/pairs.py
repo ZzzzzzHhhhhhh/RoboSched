@@ -20,11 +20,11 @@ def _check_sha256(name, value, key):
 
 def validate_exchange(proof, record, iid):
     """One ordered digest of all request and full reply hashes for a single episode."""
-    if (not isinstance(proof, dict) or proof.keys() != {"requests", "inputs", "chunks"}
+    if (not isinstance(proof, dict) or proof.keys() - {"model_inputs"} != {"requests", "inputs", "chunks"}
             or type(proof["requests"]) is not int or proof["requests"] <= 0
             or proof["requests"] != record.get("metrics", {}).get("queries")):
         raise ValueError(f"Invalid exchange coverage for {iid}")
-    for name in ("inputs", "chunks"):
+    for name in proof.keys() - {"requests"}:
         _check_sha256(f"exchange {name}", proof[name], iid)
 
 
@@ -90,7 +90,8 @@ def _read(run: Path):
                         _check_sha256(name, sample.get(name), key)
                     digests[key] = dict(sample, public_state=by_record.get(key[1]),
                                         exchange_inputs=proof and proof["inputs"],
-                                        exchange_chunks=proof and proof["chunks"])
+                                        exchange_chunks=proof and proof["chunks"],
+                                        model_inputs=proof and proof.get("model_inputs"))
     if len(records) != summary["total_episodes"] or not records:
         raise ValueError("incomplete record file")
     if (sum(ok for ok, _ in records.values()) != summary["successes"]
@@ -178,6 +179,8 @@ def _compare(reference, candidate):
     fields = ["inputs", "actions", "states", "public_state"]
     if any(t.get("exchange_inputs") for table in (ref_traces, new_traces) for t in table.values()):
         fields.extend(("exchange_inputs", "exchange_chunks"))
+    if any(t.get("model_inputs") for table in (ref_traces, new_traces) for t in table.values()):
+        fields.append("model_inputs")
     diffs = {
         name: sorted(
             [

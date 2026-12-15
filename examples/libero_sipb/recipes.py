@@ -29,6 +29,8 @@ def normalize(recipes):
     defaults = DEFAULTS.copy()
     if any(isinstance(r, dict) and "worker_nice" in r for r in recipes):
         defaults["worker_nice"] = 0
+    if any(isinstance(r, dict) and "input_layout" in r for r in recipes):
+        defaults["input_layout"] = "original"
     for r in recipes:
         require(type(r) is dict and FIELDS <= r.keys() <= FIELDS | defaults.keys(), "Unexpected recipe keys")
         require(isinstance(r["name"], str) and re.fullmatch("[A-Za-z][A-Za-z0-9_-]{0,43}", r["name"]),
@@ -44,13 +46,14 @@ def normalize(recipes):
     require(len({signature(entry) for entry in entries}) == len(entries), "Repeated execution settings")
     ref = entries[0]
     require(ref["simulation"] in ("fresh", "cached") and ref["scheduler"] == "split"
+            and ref.get("input_layout", "original") == "original"
             and ref["input_stage"] == "serial" and ref["batch_order"] == "fifo",
             "Use a serial split fresh or cached reference with default request order")
     return entries
 
 
 def signature(item):
-    return tuple(item[k] for k in OPTIONS) + (item.get("worker_nice", 0),)
+    return tuple(item[k] for k in OPTIONS) + (item.get("worker_nice", 0), item.get("input_layout", "original"))
 
 
 def plan(recipes, start, episodes, rounds):
@@ -109,6 +112,8 @@ def rank(recipes, blocks, tolerance_pct=0.0):
     flags = [v for k in OPTIONS for v in ("--"+k.replace("_", "-"), str(entry[k]))]
     if "worker_nice" in entry:
         flags.extend(["--worker-nice", str(entry["worker_nice"])])
+    if "input_layout" in entry:
+        flags.extend(["--input-layout", entry["input_layout"], "--audit-model-inputs"])
     return dict(reference=names[0], selected=chosen["name"], recipe=entry, recommended_flags=flags,
                 time_margin_pct=tolerance_pct, candidates=rows)
 
@@ -143,6 +148,9 @@ def summarize(folder: Path, recipes, tolerance_pct=0.0):
             args.pop(k)
         if "worker_nice" in entries[0]:
             args.pop("worker_nice")
+        if "input_layout" in entries[0]:
+            require(args["audit_model_inputs"], "Input layout selection requires --audit-model-inputs")
+            args.pop("input_layout")
         pair = args.pop("pass_library"), args.pop("pass_sha256")
         if values["mesh_passes"] == "separate":
             require(all(pair) and library in (None, pair), "Use a single identified pass library")

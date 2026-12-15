@@ -509,6 +509,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
     h_in = hashlib.sha256()
     h_act = hashlib.sha256()
     exchange = {"inputs": hashlib.sha256(), "chunks": hashlib.sha256()}
+    if os.environ.get("EXP_AUDIT_MODEL_INPUTS") == "1":
+        exchange["model_inputs"] = hashlib.sha256()
     state_audit = sim_fast.StateAudit(slot.env)
 
     t_settle0 = time.perf_counter()
@@ -621,7 +623,13 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             t_policy_s += waits[-1]
             queries += 1
             for name, stream in exchange.items():
-                stream.update(bytes.fromhex(resp["exchange"][name]))
+                digest = resp["model_input"] if name == "model_inputs" else resp["exchange"][name]
+                if not isinstance(digest, str) or len(digest) != 64:
+                    raise ValueError("Missing or malformed policy audit")
+                raw = bytes.fromhex(digest)
+                if len(raw) != 32:
+                    raise ValueError("Expected one SHA-256 digest")
+                stream.update(raw)
             chunk = np.asarray(resp["action"], dtype=np.float32)
             if (chunk.ndim != 2 or chunk.shape[0] < replan_steps or chunk.shape[1] != 7
                     or not np.isfinite(chunk[:replan_steps]).all()):

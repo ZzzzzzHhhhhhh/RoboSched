@@ -130,6 +130,23 @@ def check_returns(proto, rows):
                 "Incomplete or impossible return intervals")
 
 
+def check_layout(args, engine, srv):
+    layout = args.get("input_layout", "original")
+    require(layout in ("original", "dense"), "Unrecognized CPU input layout")
+    dense = layout == "dense"
+    hashed = args.get("audit_model_inputs", False)
+    require(type(hashed) is bool and (not (dense or hashed) or args["adapter"] == "native"),
+            "Invalid CPU input audit settings")
+    n = srv["requests"]
+    require(engine.get("packed_batches", 0) == (srv["batches"] if dense else 0)
+            and engine.get("packed_images", 0) == (2*n if dense else 0)
+            and engine.get("interleaved_views", 0) in (0, 2*n if dense else 0)
+            and engine.get("model_rows", 0) == (n if hashed else 0), "Incorrect CPU input coverage")
+    seconds = engine.get("model_hash_s", 0.0)
+    require(math.isfinite(seconds) and seconds >= 0 and (seconds > 0) == bool(hashed and n),
+            "Unexpected CPU tensor audit timing")
+
+
 def check_stages(args, srv):
     """Preparation may start during the preceding call, never two calls ahead."""
     mode = args.get("input_stage", "serial")
@@ -518,12 +535,17 @@ def read_run(path):
                 and all(row["metadata"]["robosched_integration_v1"]["samples"]
                         == 1 + proto["settle"] + row["records"][0]["steps"] for row in rows),
                 "Incomplete integration state stream")
+    tensor_audit = args.get("audit_model_inputs", False)
+    require(proto.get("tensor_audit") == ("canonical-cpu-sha256-v1" if tensor_audit else None)
+            and (not tensor_audit or "exchange_audit" in proto), "Incorrect CPU model input protocol")
     if ("exchange_audit" in proto
             or any("robosched_exchange_v1" in row["metadata"] for row in rows)):
         require(proto.get("exchange_audit") == "bidirectional-sha256-v1", "Invalid exchange protocol")
         for row in rows:
             validate_exchange(row["metadata"].get("robosched_exchange_v1"),
                               row["records"][0], row["item_id"])
+            require(("model_inputs" in row["metadata"]["robosched_exchange_v1"]) == tensor_audit,
+                    "Missing or unexpected model inputs")
     def horizon(row):
         limits = proto["max_steps"]
         return limits[specs[row["item_id"]]["suite_id"]] if proto["suite"] == "libero_all" else limits
@@ -593,6 +615,7 @@ def read_run(path):
             require(lane["cpus"] == cfg["placement"]["policy"], "Policy CPU placement mismatch")
         check_batches(srv, args["batch"])
         check_batch_cpu(args, srv)
+        check_layout(args, lane["engine"], srv)
         check_stages(args, srv)
         order = args.get("batch_order", "fifo")
         if order == "fifo":
@@ -724,10 +747,14 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
     if include_pipeline:
         # Only initialization, shutdown and input preparation may differ. Keep
         # workers, devices, evaluation protocol and service settings fixed.
+        changed = a["args"].get("input_layout", "original") != b["args"].get("input_layout", "original")
+        require(not changed or all(z["args"].get("audit_model_inputs") for z in (a,b)),
+                "Changing CPU input layout requires --audit-model-inputs on both runs")
         for cfg in (a, b):
             cfg["args"].pop("pipeline", None)
             cfg["args"].pop("single_build", None)
             cfg["args"].pop("input_stage", None)
+            cfg["args"].pop("input_layout", None)
     if include_wait:
         for cfg in (a, b):
             for flag in ("service_wait", "adaptive_wait", "wait_ms", "cycle_wait_ms", "period_wait_ms",

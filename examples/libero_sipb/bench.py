@@ -154,6 +154,7 @@ def protocol(args):
     ]
     if args.adapter == "native":
         files.append(HERE.parent / "groot_libero_sipb_policy.py")
+        files.append(HERE / "input_layout.py")
     elif args.adapter == "pi05":
         files.append(HERE.parent / "pi05_libero_batched_policy.py")
     from importlib.metadata import PackageNotFoundError, version
@@ -185,6 +186,7 @@ def protocol(args):
         "simulator_versions": runtime,
         "state_audit": "mjSTATE_INTEGRATION-v1",
         "exchange_audit": "bidirectional-sha256-v1",
+        **({"tensor_audit": "canonical-cpu-sha256-v1"} if getattr(args, "audit_model_inputs", False) else {}),
         "return_clock": "reply-to-request-us-v1",
         "chunk_camera": True,
         "data_revision": args.revision,
@@ -273,6 +275,10 @@ def main(argv=None, *, session=None, selection=None, pool=None):
     parser.add_argument("--adaptive-wait", action="store_true")
     parser.add_argument("--input-stage", choices=("serial", "ahead"), default="serial",
                         help="Prepare only the next full batch while executing a frozen policy")
+    parser.add_argument("--input-layout", choices=("original", "dense"), default="original",
+                        help="Use dense CPU image packing on a supported native GR00T processor")
+    parser.add_argument("--audit-model-inputs", action="store_true",
+                        help="Hash canonical native GR00T model tensors and row seeds")
     parser.add_argument("--batch-order", choices=("fifo", "remaining", "drain", "caps", "slots"), default="fifo",
                         help="Choose FIFO, median lengths, or caps with optional queued work after reset")
     parser.add_argument("--cycle-wait-ms", type=float, default=0.0,
@@ -411,6 +417,8 @@ def main(argv=None, *, session=None, selection=None, pool=None):
         parser.error("Use positive capacities and a nonnegative llvmpipe thread count")
     if args.adapter in ("native", "pi05") and len(args.checkpoints) != 1:
         parser.error("The selected adapter serves one immutable checkpoint")
+    if (args.input_layout != "original" or args.audit_model_inputs) and args.adapter != "native":
+        parser.error("CPU input layout and tensor hashes require the native GR00T adapter")
     if args.input_stage != "serial" and (args.adapter == "pi05" or len(args.checkpoints) != 1
                                          or args.sim_slots or args.reference_runtime):
         parser.error("Input overlap requires one GR00T checkpoint without a simulation window")
@@ -511,6 +519,7 @@ def main(argv=None, *, session=None, selection=None, pool=None):
             EXP_CYCLE_WAIT="1" if args.cycle_wait_ms or args.period_wait_ms else "0",
             EXP_SIM_SLOTS=str(args.sim_slots),
             EXP_BATCH_ORDER=args.batch_order,
+            EXP_AUDIT_MODEL_INPUTS=str(int(args.audit_model_inputs)),
             EXP_RESET_FRAMES="1" if args.reference_runtime else "0",
             EXP_CHUNK_CAMERA="1",
             EXP_CLEAN_SOFT_RESET="0" if args.fresh_reset else "1",
@@ -676,6 +685,10 @@ def main(argv=None, *, session=None, selection=None, pool=None):
                     command.append("--adaptive-wait")
                 if args.input_stage != "serial":
                     command.extend(["--input-stage", args.input_stage])
+                if args.input_layout != "original":
+                    command.extend(["--input-layout", args.input_layout])
+                if args.audit_model_inputs:
+                    command.append("--audit-model-inputs")
                 if args.batch_order != "fifo":
                     from robosched.backends.command import parse_task_list
 

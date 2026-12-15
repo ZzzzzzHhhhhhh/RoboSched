@@ -66,8 +66,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--items-jsonl", type=Path, default=None, help="JSONL items file")
     parser.add_argument("--cmd-cwd", type=Path, default=None)
     parser.add_argument("--cmd-timeout-s", type=float, default=None)
-    parser.add_argument("--benchmark", default="libero")
-    parser.add_argument("--suite", default="libero_10")
+    parser.add_argument("--benchmark")
+    parser.add_argument("--suite")
     parser.add_argument("--episodes", type=int, default=10)
     parser.add_argument("--tasks", default=None)
     parser.add_argument("--runtime", type=Path, default=None)
@@ -118,8 +118,8 @@ def _main(args: argparse.Namespace) -> None:
         if args.runtime is None:
             raise ValueError("--runtime is required for --backend roboscope")
         backend = RoboScopeBackend(
-            benchmark=args.benchmark,
-            suite=args.suite,
+            benchmark=args.benchmark or "libero",
+            suite=args.suite or "libero_10",
             runtime_dir=args.runtime,
             episodes=args.episodes,
             tasks=args.tasks,
@@ -135,8 +135,8 @@ def _main(args: argparse.Namespace) -> None:
             episodes=args.episodes,
             cwd=args.cmd_cwd,
             timeout_s=args.cmd_timeout_s,
-            benchmark=args.benchmark if args.benchmark != "libero" else "persistent-cmd",
-            suite=args.suite if args.suite != "libero_10" else "default",
+            benchmark=args.benchmark or "persistent-cmd",
+            suite=args.suite or "default",
         )
     elif args.backend == "cmd":
         if not args.cmd:
@@ -148,8 +148,8 @@ def _main(args: argparse.Namespace) -> None:
             episodes=args.episodes,
             cwd=args.cmd_cwd,
             timeout_s=args.cmd_timeout_s,
-            benchmark=args.benchmark if args.benchmark != "libero" else "cmd",
-            suite=args.suite if args.suite != "libero_10" else "default",
+            benchmark=args.benchmark or "cmd",
+            suite=args.suite or "default",
         )
     else:
         if not args.python_backend:

@@ -249,8 +249,8 @@ def run_distributed(
     remote_python_exec: str | None = None,
     extra_pythonpath: list[str] | None = None,
     # Backend params (roboscope)
-    benchmark: str = "libero",
-    suite: str = "libero_10",
+    benchmark: str | None = None,
+    suite: str | None = None,
     episodes: int = 10,
     tasks: str | None = None,
     runtime_dir: Path | None = None,
@@ -302,6 +302,9 @@ def run_distributed(
     profile: bool = False,
 ) -> dict[str, Any]:
     """Launch Coordinator + local/SSH NodeAgents, monitor live status, return summary."""
+    # Omission and an explicitly selected LIBERO-Long evaluation are different.
+    benchmark = benchmark or ("libero" if backend == "roboscope" else backend)
+    suite = suite or ("libero_10" if backend == "roboscope" else "default")
     if affinity_tail != "split" and policy != "worker_affinity":
         raise ValueError("--affinity-tail other than split requires worker_affinity")
     if policy == "worker_affinity" and backend not in ("roboscope", "persistent-cmd"):

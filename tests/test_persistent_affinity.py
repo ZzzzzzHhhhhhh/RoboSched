@@ -110,13 +110,18 @@ run_worker_loop(evaluate)
                     "off",
                     "--pilot-episodes-per-task",
                     "0",
+                    "--benchmark",
+                    "libero",
                     "--suite",
-                    "suite",
+                    "libero_10",
                 ]
                 if policy == "worker_affinity":
                     cmd.extend(["--affinity-tail", "wait"])
                 subprocess.run(cmd, check=True, capture_output=True, timeout=45)
-                return work / policy / "continuous__suite"
+                result = work / policy / "continuous__libero_10"
+                meta = json.loads((result / "manifest.json").read_text())
+                self.assertEqual((meta["benchmark"], meta["suite"]), ("libero", "libero_10"))
+                return result
 
             ref, candidate = run("central_fifo"), run("worker_affinity")
             self.assertTrue(audit_pairs(ref, candidate)["trajectory_verified"])

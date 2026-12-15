@@ -978,8 +978,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--concurrency", type=int, required=True)
     parser.add_argument("--replicas", type=int, default=1)
     parser.add_argument("--base-port", type=int, default=17200)
-    parser.add_argument("--benchmark", default="libero")
-    parser.add_argument("--suite", default="libero_10")
+    parser.add_argument("--benchmark")
+    parser.add_argument("--suite")
     parser.add_argument("--episodes", type=int, default=10)
     parser.add_argument("--tasks", default=None)
     parser.add_argument("--checkpoint", type=Path, default=None)
@@ -1072,8 +1072,8 @@ def _main(args: argparse.Namespace) -> None:
                 items=[],
                 cwd=args.cmd_cwd,
                 timeout_s=args.cmd_timeout_s,
-                benchmark=args.benchmark if args.benchmark != "libero" else "persistent-cmd",
-                suite=args.suite if args.suite != "libero_10" else "default",
+                benchmark=args.benchmark or "persistent-cmd",
+                suite=args.suite or "default",
             )
         else:
             if not args.cmd:
@@ -1083,8 +1083,8 @@ def _main(args: argparse.Namespace) -> None:
                 items=[],
                 cwd=args.cmd_cwd,
                 timeout_s=args.cmd_timeout_s,
-                benchmark=args.benchmark if args.benchmark != "libero" else "cmd",
-                suite=args.suite if args.suite != "libero_10" else "default",
+                benchmark=args.benchmark or "cmd",
+                suite=args.suite or "default",
             )
         run_python_agent(
             backend=backend,
@@ -1107,8 +1107,8 @@ def _main(args: argparse.Namespace) -> None:
         if args.runtime is None or args.checkpoint is None or not args.policy_cmd:
             raise ValueError("--runtime, --checkpoint, and --policy-cmd are required for roboscope backend")
         backend = RoboScopeBackend(
-            benchmark=args.benchmark,
-            suite=args.suite,
+            benchmark=args.benchmark or "libero",
+            suite=args.suite or "libero_10",
             runtime_dir=args.runtime,
             episodes=args.episodes,
             tasks=args.tasks,

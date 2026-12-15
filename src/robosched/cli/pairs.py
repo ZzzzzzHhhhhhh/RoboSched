@@ -14,17 +14,27 @@ from robosched.core.wal import validate_result
 def _read(run: Path):
     summary = json.loads((run / "summary.json").read_text())
     manifest = json.loads((run / "manifest.json").read_text())
-    if not summary["integrity"]["coverage_verified"]:
+    expected_hash = manifest.pop("sha256", None)
+    actual_hash = hashlib.sha256(json.dumps(manifest, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    if expected_hash != actual_hash or summary.get("manifest_sha256") != actual_hash:
+        raise ValueError(f"manifest checksum mismatch for {run}")
+    if not (summary["integrity"]["coverage_verified"] and summary["integrity"]["uniqueness_verified"]):
         raise ValueError(f"unverified run {run}")
     specs = {it["item_id"]: it for it in manifest["items"]}
     if len(specs) != len(manifest["items"]):
         raise ValueError("duplicate manifest ID")
+    if sum(spec.get("expected_results", 1) for spec in specs.values()) != manifest["total_records"]:
+        raise ValueError("manifest size mismatch")
+    completed_ids = set()
     records = {}
     digests = {}
     with (run / "completed.jsonl").open() as wal:
         for row in wal:
             entry = json.loads(row)
             iid = entry["item_id"]
+            if iid in completed_ids or iid not in specs:
+                raise ValueError(f"repeated or unknown completion {iid}")
+            completed_ids.add(iid)
             spec = specs[iid]
             result = entry["result"]
             validate_result(spec, result)
@@ -39,7 +49,8 @@ def _read(run: Path):
                     for name in ("inputs", "actions", "states"):
                         value = sample.get(name, "")
                         if (
-                            len(value) != 64
+                            not isinstance(value, str)
+                            or len(value) != 64
                             or len(bytes.fromhex(value)) != 32
                             or value == hashlib.sha256().hexdigest()
                         ):
@@ -47,6 +58,9 @@ def _read(run: Path):
                     digests[key] = sample
     if len(records) != summary["total_episodes"] or not records:
         raise ValueError("incomplete record file")
+    if (sum(ok for ok, _ in records.values()) != summary["successes"]
+            or sum(steps for _, steps in records.values()) != summary["total_steps"]):
+        raise ValueError("result and summary totals disagree")
     return manifest, specs, records, digests
 
 
@@ -65,6 +79,7 @@ def audit_pairs(reference: Path, candidate: Path) -> dict[str, Any]:
             "payload",
             "env_seed",
             "policy_seed",
+            "deterministic",
             "group_id",
             "suite_id",
             "checkpoint_id",

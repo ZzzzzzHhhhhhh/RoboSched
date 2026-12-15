@@ -451,3 +451,18 @@ class TestTrajectoryGate(unittest.TestCase):
                 audit_pairs(p / "a", p / "c")["trajectory_differences"]["inputs"],
                 [["0", "0"]],
             )
+            # Even the same edit on both sides must not pass an audit.
+            path = p / "a" / "manifest.json"
+            original = path.read_text()
+            data = json.loads(original)
+            data["items"][0]["policy_seed"] += 1
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                audit_pairs(p / "a", p / "a")
+            path.write_text(original)
+            path = p / "b" / "summary.json"
+            data = json.loads(path.read_text())
+            data["total_steps"] += 1
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "totals"):
+                audit_pairs(p / "a", p / "b")

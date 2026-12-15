@@ -1,6 +1,6 @@
 """Execute ordered LIBERO jobs with a fixed checkpoint and fresh job state.
 
-Call with --plan PLAN --out DIR [--restart] -- followed by bench.py options.
+Call with --plan PLAN --out DIR [--restart | --keep-sim] -- followed by bench.py options.
 The parent owns the model and waits for its shutdown. An external GNU time
 measurement named DIR.wall is required for a comparison of entire sequences.
 """
@@ -10,8 +10,9 @@ import argparse
 import json
 import math
 import re
+import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import bench
@@ -78,34 +79,71 @@ def validate(rows):
     return rows
 
 
-def run(out, plan, common, restart):
-    validate(plan)
+@contextmanager
+def program(out, common, *, restart=False, keep_sim=False):
+    """Yield submit(job) -> Path. The next job may depend on the preceding result.
+
+    Use from one thread. A failed launch invalidates the program. Only a
+    successful context exit writes the complete program and outer timer.
+    For offline comparisons also capture the process with GNU time.
+    """
+    require(not (keep_sim and restart), "Retained simulators require one immutable policy session")
+    common = tuple(common)
     require(not any(v.split("=")[0] == "--out" for v in common), "Use only the sequence output")
+    out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
     started = time.monotonic()
-    info = dict(plan=plan, restart=restart, jobs=[])
+    info = dict(plan=[], restart=restart, jobs=[])
+    thread, names, ready = threading.get_ident(), set(), True
     with ExitStack() as stack:
-        def launch():
-            log = stack.enter_context((out / "service.log").open("a"))
-            return PolicyGroup(log)
+        log = stack.enter_context((out / "service.log").open("a"))
+        session = None if restart else stack.enter_context(PolicyGroup(log))
+        pool = None
+        if keep_sim:
+            from resident import ResidentPool
 
-        session = None if restart else stack.enter_context(launch())
-        for job in plan:
+            pool = stack.enter_context(ResidentPool(out))
+            info["resident"] = True
+
+        def submit(job):
+            nonlocal ready
+            require(ready and thread == threading.get_ident(), "Expected one open, idle program")
+            validate([job])
+            job = json.loads(json.dumps(job, allow_nan=False))
             name = job["name"]
+            require(name not in names, "Repeated job name")
+            ready = False
             begin = time.monotonic()
             extra = [f"--{k.replace('_', '-')}={v}" for k, v in job.items() if k not in ("name", "selection")]
             argv = [*common, "--out", str(out / name), *extra]
             if restart:
-                with launch() as owner:
+                with PolicyGroup(log) as owner:
                     bench.main(argv, session=owner, selection=job.get("selection"))
             else:
-                bench.main(argv, session=session, selection=job.get("selection"))
+                bench.main(argv, session=session, selection=job.get("selection"), pool=pool)
             elapsed = time.monotonic() - begin
             # One job interval, not an additional independent cold-start sample.
             (out / (name + ".wall")).write_text(f"{elapsed:.9f}\n")
             info["jobs"].append(dict(name=name, elapsed_s=elapsed))
+            info["plan"].append(job)
+            names.add(name)
+            ready = True
+            return out / name
+
+        try:
+            yield submit
+            require(ready and names, "No completed program or failed job")
+        finally:
+            ready = False
     info["total_s"] = time.monotonic() - started
     (out / "sequence.json").write_text(json.dumps(info, indent=2, allow_nan=False))
+
+
+def run(out, plan, common, restart, *, keep_sim=False):
+    validate(plan)
+    with program(out, common, restart=restart, keep_sim=keep_sim) as submit:
+        for job in plan:
+            submit(job)
 
 
 def inspect(path):
@@ -116,6 +154,9 @@ def inspect(path):
     require(math.isfinite(outer) and outer + 0.02 >= info["total_s"] >= sum(
         row["elapsed_s"] for row in info["jobs"]), "Invalid outer timer")
     pid = signature = None
+    pool_ids = None
+    retained = info.get("resident", False)
+    require(type(retained) is bool and not (retained and info["restart"]), "Invalid session scope")
     loads = 0
     totals = dict(episodes=0, calls=0, queries=0, boot_s=0.0)
     for idx, (job, measured) in enumerate(zip(jobs, info["jobs"])):
@@ -123,6 +164,12 @@ def inspect(path):
         folder = path / name
         require(name == measured["name"], "Wrong job order")
         cfg, _, queries, row = read_run(folder)
+        require(("resident" in cfg) == retained, "Simulator lifetime differs from program")
+        if retained:
+            pool = json.loads((folder / "pool.json").read_text())
+            require(cfg["resident"] == idx and (not idx or pool["pids"] == pool_ids),
+                    "Simulation processes changed across jobs")
+            pool_ids = pool["pids"]
         require(abs(measured["elapsed_s"] - row["seconds"]) < 1e-6, "Incorrect job timing")
         for k, val in job.items():
             if k == "simulation":
@@ -161,6 +208,8 @@ def inspect(path):
         totals["calls"] += row["calls"]
         totals["queries"] += row["queries"]
         totals["boot_s"] += init
+    if retained:
+        totals["resident_workers"] = len(pool_ids)
     return jobs, dict(restart=info["restart"], seconds=outer, loads=loads, **totals)
 
 
@@ -184,6 +233,8 @@ def main():
     parser.add_argument("--out", type=Path)
     parser.add_argument("--restart", action="store_true",
                         help="Control arm. Fully reload the same checkpoint for each job")
+    parser.add_argument("--keep-sim", action="store_true",
+                        help="Keep fixed Linux OSMesa workers and their caches across job barriers")
     parser.add_argument("--compare", type=Path, nargs=2)
     parser.add_argument("--include-wait", action="store_true")
     parser.add_argument("--include-pipeline", action="store_true")
@@ -197,7 +248,7 @@ def main():
         return
     if not args.plan or not args.out or args.args[:1] != ["--"]:
         parser.error("Expected --plan PLAN --out DIR -- followed by benchmark flags")
-    run(args.out, json.loads(args.plan.read_text()), args.args[1:], args.restart)
+    run(args.out, json.loads(args.plan.read_text()), args.args[1:], args.restart, keep_sim=args.keep_sim)
 
 
 if __name__ == "__main__":

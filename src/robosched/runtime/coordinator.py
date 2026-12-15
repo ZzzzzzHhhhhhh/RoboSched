@@ -819,10 +819,12 @@ class CoordinatorState:
                 active_checkpoint=init_ck,
             )
             self.estimator.init_node(node)
+            warm = 0
             if self.affinity is not None:
                 if nid in self.nodes and self.nodes[nid].leased_items:
                     raise ValueError("Cannot replace an affinity node with live leases")
                 self.affinity.forget_node(nid)
+                warm = self.affinity.initial_cache(nid, node.concurrency, payload.get("worker_cache"))
             self._last_pull.pop(nid, None)
             self.nodes[nid] = node
             self._log(
@@ -835,6 +837,7 @@ class CoordinatorState:
                     "cpu_cores": node.cpu_cores,
                     "active_checkpoint": init_ck,
                     "joined_mid_run": joined_mid,
+                    **({"warm_workers": warm} if "worker_cache" in payload else {}),
                 },
                 now,
             )

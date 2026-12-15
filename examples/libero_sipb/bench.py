@@ -137,6 +137,7 @@ def protocol(args):
         HERE / "mesa" / "source.sha256",
         HERE / "render_batch.py",
         HERE / "preload.py",
+        HERE / "resident.py",
         HERE / "session.py",
         HERE / "sim_fast.py",
         HERE / "control_reads.py",
@@ -191,7 +192,7 @@ def protocol(args):
     }
 
 
-def main(argv=None, *, session=None, selection=None):
+def main(argv=None, *, session=None, selection=None, pool=None):
     cpu_start = cpu_seconds()
     from robosched.core.affinity import AFFINITY_TAILS
 
@@ -364,6 +365,10 @@ def main(argv=None, *, session=None, selection=None):
         parser.error("The experimental EGL adapter is restricted to LIBERO-Goal")
     if args.preload != "off" and (not shared or args.renderer != "osmesa" or sys.platform != "linux"):
         parser.error("Preload requires Linux, --pipeline shared and --renderer osmesa")
+    if pool is not None and (session is None or args.preload not in ("layouts", "imports") or
+                             args.fresh_reset or args.share_models or not args.fingerprint_assets):
+        parser.error("Retained workers require a frozen policy, --fingerprint-assets and a reusable "
+                     "simulation with the layouts or imports preload")
     if args.preload in ("scene", "layouts") and not args.reuse_layouts:
         parser.error("Scene preload requires --reuse-layouts")
     if args.fresh_reset and (args.renderer != "osmesa" or args.preload == "scene"
@@ -441,6 +446,8 @@ def main(argv=None, *, session=None, selection=None):
     digest = hashlib.sha256(json.dumps(proto, sort_keys=True).encode()).hexdigest()
     root = HERE.parents[1]
     env = os.environ.copy()
+    for variable in ("EXP_RESIDENT_ROOT", "EXP_RESIDENT_JOB", "ROBOSCHED_WORKER_CACHE"):
+        env.pop(variable, None)
     env.update(
         PYTHONPATH=os.pathsep.join(
             [str(root / "src"), str(root / "examples"), env.get("PYTHONPATH", "")]
@@ -460,6 +467,8 @@ def main(argv=None, *, session=None, selection=None):
         "cost_cache_sha256": hashlib.sha256(args.cost_cache.read_bytes()).hexdigest()
         if args.cost_cache else None,
     }
+    if pool is not None:
+        record["resident"] = pool.index
     (out / "settings.json").write_text(json.dumps(record, default=str, indent=2))
     fifo = args.scheduler == "fifo"
     with tempfile.TemporaryDirectory(prefix="rs_sipb_") as temp, ExitStack() as files:
@@ -477,7 +486,7 @@ def main(argv=None, *, session=None, selection=None):
             EXP_EGL_SAMPLES=str(args.egl_samples),
             LP_NUM_THREADS=str(args.lp_threads),
             EXP_SUITE=args.suite,
-            EXP_CATALOG_SUITES=json.dumps(suites),
+            EXP_CATALOG_SUITES=json.dumps(tuple(HORIZONS) if pool is not None and combined else suites),
             EXP_SUITE_LIMITS=json.dumps(HORIZONS),
             EXP_SHARED_CATALOG="1" if shared else "0",
             EXP_SHARE_MODELS="1" if args.share_models else "0",
@@ -596,6 +605,8 @@ def main(argv=None, *, session=None, selection=None):
         paths = []
         processes = []
         auxiliary = None
+        retained = None
+        simulator_cpu = 0.0
         sockets = []
         catalog = None
         try:
@@ -607,6 +618,11 @@ def main(argv=None, *, session=None, selection=None):
                     stdout=files.enter_context((out / "render.log").open("w")),
                     stderr=subprocess.STDOUT,
                 )
+            elif pool is not None:
+                retained = pool.start(
+                    pinned(sim_cpus, [*background, sys.executable, "-u", str(HERE / "resident.py")]),
+                    sim_env, out, args.workers, args.gpu,
+                )
             elif args.preload != "off":
                 auxiliary = subprocess.Popen(
                     pinned(sim_cpus, [*background, sys.executable, "-u", str(HERE / "preload.py"),
@@ -617,7 +633,7 @@ def main(argv=None, *, session=None, selection=None):
                     stdout=files.enter_context((out / "pool.log").open("w")),
                     stderr=subprocess.STDOUT,
                 )
-            if shared:
+            if shared and (pool is None or not pool.index):
                 catalog = subprocess.Popen(
                     pinned(sim_cpus, [sys.executable, str(HERE / "catalog.py"), temp]),
                     env=dict(sim_env, CUDA_VISIBLE_DEVICES=""),
@@ -705,7 +721,7 @@ def main(argv=None, *, session=None, selection=None):
             sweep_start = time.monotonic()
             with subprocess.Popen(pinned(sim_cpus, cmd), env=sim_env) as sweep:
                 while sweep.poll() is None:
-                    if (auxiliary is not None and auxiliary.poll() is not None) or any(
+                    if any(p is not None and p.poll() is not None for p in (auxiliary, retained)) or any(
                         p.poll() is not None for p in processes
                     ) or (
                         catalog is not None and catalog.poll() not in (None, 0)
@@ -724,6 +740,8 @@ def main(argv=None, *, session=None, selection=None):
                 raise RuntimeError("Unexpected policy exit")
             if auxiliary is not None and auxiliary.poll() is not None:
                 raise RuntimeError("Unexpected simulation service exit")
+            if pool is not None:
+                simulator_cpu = pool.drain()
             if session is not None:
                 session.drain()
                 processes.clear()  # the parent owns the one drained policy
@@ -781,7 +799,7 @@ def main(argv=None, *, session=None, selection=None):
         "origin_s": t0,
         "total_s": round(elapsed, 4),
         "asset_check_s": asset_s if guard else 0,
-        "job_cpu_s": cpu_seconds() - cpu_start + retained_cpu,
+        "job_cpu_s": cpu_seconds() - cpu_start + retained_cpu + simulator_cpu,
         "sweep_process_s": round(sweep_end - sweep_start, 4),
         "before_sweep_s": round(sweep_start - t0, 4),
         "startup_width": width,

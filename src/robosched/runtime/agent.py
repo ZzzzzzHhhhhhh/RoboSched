@@ -148,6 +148,15 @@ def run_python_agent(
 ) -> dict[str, int]:
     """Run a NodeAgent backed by `EvalBackend.execute_item()` (`python`, `cmd`, `persistent-cmd`, `openpi`)."""
     scratch_dir.mkdir(parents=True, exist_ok=True)
+    initial = {}
+    raw = os.environ.get("ROBOSCHED_WORKER_CACHE")
+    if raw:
+        try:
+            hints = json.loads(raw)
+        except (ValueError, RecursionError):
+            hints = None
+        if isinstance(hints, dict) and hints.get("node") == node_id:
+            initial["worker_cache"] = hints.get("workers")
     reg = http_json(
         f"{base_url}/register",
         {
@@ -157,6 +166,7 @@ def run_python_agent(
             "replicas": replicas,
             "cpu_cores": cpu_cores,
             "host": socket.gethostname(),
+            **initial,
         },
         auth_token=auth_token,
     )

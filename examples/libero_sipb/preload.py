@@ -24,13 +24,20 @@ def attach(root):
     """Hand the persistent-cmd pipes to one child. Keep the normal supervisor."""
     deadline = time.monotonic() + 175
     path = root / "pool.sock"
+    fields = _IDS
+    if os.environ.get("EXP_RESIDENT_ROOT"):
+        from resident import _JOB
+
+        path = Path(os.environ["EXP_RESIDENT_ROOT"]) / f"slot{int(os.environ['ROBOSCHED_WORKER_ID'])}.sock"
+        fields += _JOB
     while not path.exists():
-        if (root / "failed").exists() or time.monotonic() >= deadline:
+        if ((root / "failed").exists() or (path.parent / "failed").exists()
+                or time.monotonic() >= deadline):
             raise RuntimeError("Simulator parent failed to start")
         time.sleep(0.02)
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as control:
         control.connect(str(path))
-        config = {k: os.environ[k] for k in _IDS}
+        config = {k: os.environ[k] for k in fields}
         socket.send_fds(control, [json.dumps(config).encode()], [0, 1, 2])
         return 0 if control.recv(1) == b"0" else 1
 

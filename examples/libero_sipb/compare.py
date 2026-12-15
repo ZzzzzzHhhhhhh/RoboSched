@@ -346,6 +346,36 @@ def check_runtime(cfg, rows, lanes):
     cfg["runtime"] = dict(simulation=observed, policy=runtime[0], device_uuid=uuids)
 
 
+def check_resident(cfg, pool, rows):
+    """Cross-check full-process identities, receipt indices and completion metadata."""
+    if "resident" not in cfg:
+        require("resident" not in pool and all("robosched_resident" not in r["metadata"] for r in rows),
+                "Unrecorded simulator reuse")
+        return
+    index = cfg["resident"]
+    args = cfg["args"]
+    n = args["workers"]
+    require(type(index) is int and index >= 0 and pool.get("resident") == index and
+            args["fingerprint_assets"] and args["preload"] in ("layouts", "imports")
+            and not args["fresh_reset"] and not args["share_models"],
+            "Unexpected resident simulator settings")
+    ids = pool["pids"]
+    require(len(ids) == len(set(ids)) == len(pool["workers"]) == n
+            and all(type(pid) is int and pid > 0 for pid in ids), "Invalid simulator PIDs")
+    for i, receipt in enumerate(pool["workers"]):
+        require((receipt["worker"], receipt["job"], receipt["pid"]) == (i, index, ids[i])
+                and math.isfinite(receipt["cpu_s"]) and receipt["cpu_s"] >= 0,
+                "Invalid simulator receipt")
+    require(0 <= pool["warm_workers"] <= n and (index or not pool["warm_workers"])
+            and math.isclose(sum(r["cpu_s"] for r in pool["workers"]) + pool["parent_cpu_s"],
+                             pool["cpu_s"]) and pool["cpu_s"] > 0, "Invalid pool accounting")
+    for row in rows:
+        i = row["worker_id"]
+        require(type(i) is int and 0 <= i < n and
+                row["metadata"].get("robosched_resident") == {"pid": ids[i], "job": index},
+                "Receipt does not match the episode worker")
+
+
 def read_run(path):
     def load(name):
         return json.loads((path / name).read_text())
@@ -449,11 +479,15 @@ def read_run(path):
         expected_scenes = int(args["preload"] == "scene")
         if args["preload"] == "layouts":
             group = args.get("partition") or suite
-            if "selection" in args:
+            if "resident" in cfg and suite == "libero_all":
+                catalogs = set(cfg["protocol"]["max_steps"])
+            elif "selection" in args:
                 catalogs = {s for s, _, _ in args["selection"]}
             else:
                 catalogs = set(cfg["protocol"]["max_steps"]) if group == "libero_all" else {group}
             expected_scenes = min(args["cache"], len(catalogs & {"libero_goal", "libero_spatial"}))
+            if cfg.get("resident", 0):
+                expected_scenes = 0
             ids = pool["catalog_indices"]
             require(len(ids) == len(set(ids)) == expected_scenes and
                     all(type(i) is int and 0 <= i < 10 * len(catalogs)
@@ -462,6 +496,7 @@ def read_run(path):
                 and pool["children"] == args["workers"]
                 and pool["scenes"] == expected_scenes,
                 "Simulator preload accounting mismatch")
+    check_resident(cfg, pool, rows)
     if args.get("render_batch"):
         render = load("render.json")
         rt, rs = render["engine"], render["server"]
@@ -700,7 +735,9 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
                 cfg["args"].pop(flag, None)
     if include_simulation:
         # The rasterizer and sample count remain part of the strict protocol.
-        for cfg in (a, b):
+        for cfg, measured in ((a, ref), (b, new)):
+            if "resident" in cfg:
+                measured["resident_job"] = cfg.pop("resident")
             for flag in ("share_models", "fast_physics", "reuse_layouts", "preload", "cull_meshes", "fresh_reset",
                          "render_batch", "render_wait_ms", "mesh_passes", "pass_library", "pass_sha256",
                          "controller"):

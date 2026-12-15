@@ -675,6 +675,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             "sim_s": round(t_sim_s, 4),
         },
         "metadata": {
+            **({"robosched_resident": {"job": int(os.environ["EXP_RESIDENT_JOB"]), "pid": os.getpid()}}
+               if "EXP_RESIDENT_JOB" in os.environ else {}),
             "robosched_cpus": sorted(os.sched_getaffinity(0)),
             "robosched_worker_cpu": {"nice": os.getpriority(os.PRIO_PROCESS, 0),
                                      "cpu_ns": time.process_time_ns() - cpu_start_ns},

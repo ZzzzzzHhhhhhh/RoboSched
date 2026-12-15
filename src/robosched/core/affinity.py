@@ -82,6 +82,25 @@ class AffinityQueue:
             if slot[0] == node_id:
                 del self.sim_cache[slot]
 
+    def initial_cache(self, node_id, width, rows):
+        """Import only validated simulator hints from a drained local session.
+
+        No leases, checkpoint state, costs or outcomes cross the boundary.
+        Missing and malformed hints are equivalent to a cold registration.
+        """
+        if not isinstance(rows, list) or len(rows) != width:
+            return 0
+        found = 0
+        for worker, entries in enumerate(rows):
+            if not (isinstance(entries, list) and entries and
+                    isinstance(entries[0], list) and len(entries[0]) == 2):
+                continue
+            hints = cache_entries({"robosched_env_cache_v2": entries}, (None, *entries[0]))
+            if hints:
+                self.sim_cache[node_id, worker] = hints
+                found += 1
+        return found
+
     def reclaim(self, ids):
         for iid in reversed(ids):
             if self.controller is not None:

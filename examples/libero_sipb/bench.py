@@ -101,6 +101,10 @@ def protocol(args):
         HERE / "catalog.py",
         HERE / "renderer.py",
         HERE / "visibility.py",
+        HERE / "mesa_pass.py",
+        HERE / "mesa" / "draw.c",
+        HERE / "mesa" / "build.py",
+        HERE / "mesa" / "source.sha256",
         HERE / "render_batch.py",
         HERE / "preload.py",
         HERE / "session.py",
@@ -204,6 +208,9 @@ def main(argv=None, *, session=None):
     parser.add_argument("--cache", type=int, default=2)
     parser.add_argument("--simulation", choices=SIMULATIONS,
                         help="Shared Linux OSMesa profile. Leave unset for manual simulation flags")
+    parser.add_argument("--pass-library", type=Path, help="Trusted local OSMesa build from mesa/build.py")
+    parser.add_argument("--mesh-passes", choices=("combined", "separate"),
+                        help="Default to combined unless --pass-library is provided")
     parser.add_argument("--preload", choices=("off", "imports", "scene", "layouts"),
                         help="Linux CPU workers only. Preload the simulator before creating GL contexts")
     parser.add_argument("--share-models", action="store_true",
@@ -309,6 +316,15 @@ def main(argv=None, *, session=None):
         parser.error("The native hard-reset reference requires OSMesa and stock simulation")
     if args.cull_meshes and (not shared or args.renderer != "osmesa"):
         parser.error("Mesh culling requires --pipeline shared and OSMesa")
+    args.mesh_passes = args.mesh_passes or ("separate" if args.pass_library else "combined")
+    if args.mesh_passes == "separate":
+        if not args.cull_meshes or args.pass_library is None or sys.platform != "linux":
+            parser.error("Separate passes require Linux, mesh culling and an explicit --pass-library")
+        path = args.pass_library.resolve(strict=True)
+        args.pass_library = str(path)
+        args.pass_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    else:
+        args.pass_library = args.pass_sha256 = None
     if (args.fast_physics or args.share_models or args.reuse_layouts) and not shared:
         parser.error("Simulation optimizations require --pipeline shared")
     if args.renderer == "egl":
@@ -404,6 +420,8 @@ def main(argv=None, *, session=None):
             EXP_REUSE_LAYOUTS="1" if args.reuse_layouts else "0",
             EXP_FAST_PHYSICS="1" if args.fast_physics else "0",
             EXP_CULL_MESHES="1" if args.cull_meshes else "0",
+            EXP_PASS_LIBRARY=args.pass_library or "",
+            EXP_PASS_SHA256=args.pass_sha256 or "",
             EXP_SINGLE_BUILD="1" if (shared or args.single_build) and not args.fresh_reset else "0",
             ROBOSCHED_PARALLEL_CLOSE="1" if shared else "0",
             EXP_INITIAL_CHECKPOINT=checkpoints[0],

@@ -143,7 +143,13 @@ class _TaskSlot:
             from visibility import VisibleMeshes
 
             sim_fast.check_versions()
-            self.visibility = VisibleMeshes(self.env.env.sim._render_context_offscreen, mujoco)
+            if os.environ.get("EXP_PASS_LIBRARY") and "pass_renderer" not in _STATE:
+                from mesa_pass import MesaPass
+
+                _STATE["pass_renderer"] = MesaPass(
+                    os.environ["EXP_PASS_LIBRARY"], os.environ["EXP_PASS_SHA256"], mujoco)
+            self.visibility = VisibleMeshes(self.env.env.sim._render_context_offscreen, mujoco,
+                                            _STATE.get("pass_renderer"))
         if self.gate is not None:
             # No policy consumes reset frames when the settling phase
             # produces the first observation. Never skip an actual query.
@@ -641,6 +647,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
         "metadata": {
             "robosched_cpus": sorted(os.sched_getaffinity(0)),
             "robosched_runtime": _runtime(),
+            "robosched_pass_sha256": getattr(_STATE.get("pass_renderer"), "digest", None),
             "robosched_bench_protocol": os.environ.get("EXP_BENCH_PROTOCOL_SHA256"),
             "robosched_clock": {"start": t_ep0, "ready": ready_s, "request": first_request_s,
                                 "reply": first_reply_s, "end": t_ep0 + elapsed_s},

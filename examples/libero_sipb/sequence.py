@@ -23,7 +23,7 @@ def validate(rows):
     """Restrict the per-job interface. Policy and device belong to the session."""
     options = {"name", "suite", "partition", "episode_start", "episodes", "tasks",
                "scheduler", "workers", "preload", "simulation", "wait_ms", "cycle_wait_ms",
-               "sim_slots", "sim_order", "period_wait_ms", "routing"}
+               "sim_slots", "sim_order", "period_wait_ms", "routing", "mesh_passes"}
     require(type(rows) is list and rows, "Expected a nonempty list of jobs")
     names = set()
     for row in rows:
@@ -48,6 +48,8 @@ def validate(rows):
             require(type(row["workers"]) is int and row["workers"] > 0, "Invalid worker count")
         if "routing" in row:
             require(row["routing"] in ("fixed", "finish"), "Unknown replica routing")
+        if "mesh_passes" in row:
+            require(row["mesh_passes"] in ("combined", "separate"), "Unknown rendering mode")
         if "sim_slots" in row:
             require(type(row["sim_slots"]) is int and row["sim_slots"] >= 0, "Invalid slot count")
         if "sim_order" in row:

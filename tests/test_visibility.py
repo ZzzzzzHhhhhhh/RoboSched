@@ -32,6 +32,10 @@ class VisibleTest(unittest.TestCase):
         out = self.vis["outside"]
         self.assertEqual(out(centers, axes, *direct).tolist(), [True, True, True, False])
         self.assertEqual(out(centers, axes, *reflected).tolist(), [False, False, True, True])
+        masks = self.vis["rejection_masks"]
+        self.assertEqual(masks(centers, axes, [direct, reflected]).tolist(), [1, 1, 3, 2])
+        self.assertEqual(masks(centers, axes, [direct]).tolist(), [3, 3, 3, 0])
+        self.assertEqual(masks(centers, axes, [direct, reflected, direct]).tolist(), [1, 1, 3, 0])
         cam.orthographic = True
         self.assertIsNone(self.vis["camera_planes"](viewport, cam, cam))
 
@@ -65,6 +69,43 @@ class VisibleTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "failed"):
             v.draw(None, None, None)
         self.assertEqual(g.dataid, 8)
+
+    def test_use_separate_passes_only_when_the_masks_differ(self):
+        import numpy as np
+
+        cls = self.vis["VisibleMeshes"]
+        v = cls.__new__(cls)
+        g = Obj(dataid=5)
+        masks = np.array([1], dtype=np.uint8)
+        calls = []
+        v.mj = Obj(mjr_render=lambda *_: calls.append(g.dataid))
+        v.classify = lambda *_: ([g], [1], masks, np.array([800]))
+        v.pass_renderer = lambda x, y, z, bits: calls.append(bits.tolist())
+        v.pass_views = v.extra_skips = 0
+        for mode in (1, 2, 3, 0):
+            masks[0] = mode
+            v.draw(None, Obj(ngeom=3), None)
+        self.assertEqual(calls, [[0, 1, 0], [0, 2, 0], -1, 5])
+        self.assertEqual((v.pass_views, v.extra_skips, g.dataid), (2, 1600, 5))
+
+    def test_reject_changed_binary_or_unaccounted_culling(self):
+        root = Path(__file__).resolve().parents[1] / "examples/libero_sipb"
+        with patch.object(sys, "path", [str(root), *sys.path]):
+            from compare import check_mesh_passes
+            from sequence import validate
+        args = dict(pass_library="/opt/draw.so", pass_sha256="a"*64, mesh_passes="separate",
+                    cull_meshes=True, renderer="osmesa")
+        m = dict(bounded_views=2, split_views=1, pass_skipped_faces=70, bounded_faces=100, skipped_faces=30)
+        row = dict(metadata={"robosched_pass_sha256": "a"*64}, records=[dict(metrics=m)])
+        check_mesh_passes(args, [row])
+        for changed in (dict(pass_sha256="b"*64), dict(renderer="egl"), dict(mesh_passes="combined")):
+            with self.assertRaises(ValueError):
+                check_mesh_passes({**args, **changed}, [row])
+        m["pass_skipped_faces"] += 1
+        with self.assertRaises(ValueError):
+            check_mesh_passes(args, [row])
+        with self.assertRaises(ValueError):
+            validate([dict(name="case", episodes=1, pass_library="/tmp/plugin")])
 
     def test_solver_state_change_cannot_hide_behind_identical_pose(self):
         import numpy as np

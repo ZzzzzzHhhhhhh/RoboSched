@@ -96,6 +96,33 @@ def check_identity(manifest, entries):
     return specs
 
 
+def check_mesh_passes(args, rows):
+    """Tie every episode, including fallback frames, to one requested renderer."""
+    library = args.get("pass_library")
+    digest = args.get("pass_sha256")
+    separate = args.get("mesh_passes", "combined") == "separate"
+    if separate:
+        require(args["cull_meshes"] and args["renderer"] == "osmesa"
+                and type(library) is str and Path(library).is_absolute()
+                and type(digest) is str and len(digest) == 64
+                and all(c in "0123456789abcdef" for c in digest)
+                and digest != hashlib.sha256(b"").hexdigest(), "Invalid per-pass renderer")
+    else:
+        require(args.get("mesh_passes", "combined") == "combined"
+                and library is None and digest is None, "Unexpected renderer binary")
+    for row in rows:
+        m = row["records"][0]["metrics"]
+        require(row["metadata"].get("robosched_pass_sha256") == digest
+                and ("split_views" in m) == ("pass_skipped_faces" in m) == separate,
+                "Missing or unexpected renderer evidence")
+        if separate:
+            require(all(type(m[k]) is int for k in ("split_views", "pass_skipped_faces"))
+                    and 0 <= m["split_views"] <= m["bounded_views"]
+                    and 0 <= m["pass_skipped_faces"] <= m["bounded_faces"] - m["skipped_faces"]
+                    and bool(m["pass_skipped_faces"]) == bool(m["split_views"]),
+                    "Invalid per-pass mesh counts")
+
+
 def check_simulation_window(args, srv, metrics):
     window = srv.get("simulation_window")
     n = args.get("sim_slots", 0)
@@ -267,6 +294,7 @@ def read_run(path):
         require(all(row["metadata"]["robosched_cpus"] == cfg["placement"]["sim"] for row in rows),
                 "Simulator worker escaped CPU placement")
     require(all(len(row["records"]) == 1 for row in rows), "Expected one record per lease")
+    check_mesh_passes(args, rows)
     metrics = [row["records"][0]["metrics"] for row in rows]
     if args.get("fresh_reset") and cfg["protocol"].get("reset_target") == "libero-fresh-instance-hard-reset-v2":
         require(all(m["env_created"] == 1 for m in metrics), "Fresh instance reused across episodes")
@@ -503,7 +531,7 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
         # The rasterizer and sample count remain part of the strict protocol.
         for cfg in (a, b):
             for flag in ("share_models", "fast_physics", "reuse_layouts", "preload", "cull_meshes", "fresh_reset",
-                         "render_batch", "render_wait_ms"):
+                         "render_batch", "render_wait_ms", "mesh_passes", "pass_library", "pass_sha256"):
                 cfg["args"].pop(flag, None)
     require(a == b, "Unequal resources, startup width or evaluation settings")
     require(q1 == q2, "Per-episode query counts differ")

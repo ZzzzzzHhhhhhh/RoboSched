@@ -114,6 +114,50 @@ def check_returns(proto, rows):
                 "Incomplete or impossible return intervals")
 
 
+def check_stages(args, srv):
+    """Preparation may start during the preceding call, never two calls ahead."""
+    mode = args.get("input_stage", "serial")
+    if mode == "serial":
+        require("input_stages" not in srv, "Unexpected input overlap")
+        return
+    require(mode == "ahead" and not srv["reloads"] and not srv["canonical_batch"]
+            and args["adapter"] != "pi05" and len(args["checkpoints"]) == 1
+            and not args.get("sim_slots"), "Invalid input pipeline")
+    stats = srv.get("input_stages")
+    require(isinstance(stats, dict) and stats["calls"] == srv["batches"]
+            and type(stats["reserved"]) is int and 0 <= stats["reserved"] <= max(0, stats["calls"]-1),
+            "Missing or invalid input counters")
+    frames = stats["timing"]
+    require(isinstance(frames, list) and len(frames) == len(srv["batch_timing"]),
+            "Incomplete input trace")
+    whole = len(frames) == stats["calls"]
+    prep = execution = overlap = 0.
+    reserved = 0
+    previous = None
+    for (arrival, opened, begin, finish, size), frame in zip(srv["batch_timing"], frames):
+        start, ready, active, end, pending = frame
+        require(type(pending) is bool and arrival <= start <= ready <= active <= end <= finish
+                and begin <= active and (pending or begin <= start), "Invalid pipeline intervals")
+        if pending:
+            require(size == args["batch"] and (previous is not None or not whole)
+                    and (previous is None or start >= previous[0]), "Invalid batch reservation")
+            if previous:
+                overlap += max(0., min(ready, previous[1])-start)
+        prep += ready-start
+        execution += end-active
+        reserved += int(pending)
+        previous = active, end
+    require(reserved == stats["reserved"] if whole else reserved <= stats["reserved"],
+            "Reservation count mismatch")
+    for k, total in (("prep_s", prep), ("execute_s", execution), ("overlap_s", overlap)):
+        value = stats[k]
+        delta = 1.1e-6 * len(frames)
+        require(math.isfinite(value) and value >= 0 and value >= total-delta
+                and (not whole or value <= total+delta), "Input stage timing mismatch")
+    require(stats["overlap_s"] <= min(stats["prep_s"], stats["execute_s"]),
+            "Overlap exceeds work")
+
+
 def check_threads(args, proto, rows):
     """Older runs have no worker-side LP_NUM_THREADS attestation."""
     if "return_clock" in proto or any("robosched_lp_threads" in r["metadata"] for r in rows):
@@ -442,6 +486,7 @@ def read_run(path):
         if "policy_cpus" in args:
             require(lane["cpus"] == cfg["placement"]["policy"], "Policy CPU placement mismatch")
         check_batches(srv, args["batch"])
+        check_stages(args, srv)
         check_simulation_window(args, srv, metrics)
         require(
             srv["current_checkpoint"] == args["checkpoints"][-1], "Wrong checkpoint"
@@ -473,6 +518,10 @@ def read_run(path):
         {
             "rule": rule,
             "pipeline": args.get("pipeline", "standard"),
+            **({"input_stage": args["input_stage"], **{
+                "input_" + k: sum(l["server"].get("input_stages", {}).get(k, 0) for l in lanes)
+                for k in ("reserved", "overlap_s", "prep_s", "execute_s")
+            }} if args.get("input_stage") == "ahead" else {}),
             "single_build": (args.get("single_build", False) or args.get("pipeline") == "shared")
                             and not args.get("fresh_reset", False),
             "seconds": wall,
@@ -551,11 +600,12 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
             cfg["args"].pop("policy_cpus", None)
             cfg.pop("placement", None)
     if include_pipeline:
-        # Only the initialization and shutdown controls can differ. Keep
+        # Only initialization, shutdown and input preparation may differ. Keep
         # workers, devices, evaluation protocol and service settings fixed.
         for cfg in (a, b):
             cfg["args"].pop("pipeline", None)
             cfg["args"].pop("single_build", None)
+            cfg["args"].pop("input_stage", None)
     if include_wait:
         for cfg in (a, b):
             for flag in ("service_wait", "adaptive_wait", "wait_ms", "cycle_wait_ms", "period_wait_ms",
@@ -610,7 +660,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--include-pipeline",
         action="store_true",
-        help="Also compare initialization and shutdown optimizations",
+        help="Also compare initialization, shutdown and input preparation optimizations",
     )
     parser.add_argument("candidate", type=Path)
     args = parser.parse_args()

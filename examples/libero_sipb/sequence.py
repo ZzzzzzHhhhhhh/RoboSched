@@ -23,7 +23,8 @@ def validate(rows):
     """Restrict the per-job interface. Policy and device belong to the session."""
     options = {"name", "suite", "partition", "episode_start", "episodes", "tasks",
                "scheduler", "workers", "preload", "simulation", "wait_ms", "cycle_wait_ms",
-               "sim_slots", "sim_order", "period_wait_ms", "routing", "mesh_passes", "lp_threads"}
+               "sim_slots", "sim_order", "period_wait_ms", "routing", "mesh_passes", "lp_threads",
+               "input_stage"}
     require(type(rows) is list and rows, "Expected a nonempty list of jobs")
     names = set()
     for row in rows:
@@ -52,6 +53,8 @@ def validate(rows):
             require(row["routing"] in ("fixed", "finish"), "Unknown replica routing")
         if "mesh_passes" in row:
             require(row["mesh_passes"] in ("combined", "separate"), "Unknown rendering mode")
+        if "input_stage" in row:
+            require(row["input_stage"] in ("serial", "ahead"), "Unknown input pipeline")
         if "sim_slots" in row:
             require(type(row["sim_slots"]) is int and row["sim_slots"] >= 0, "Invalid slot count")
         if "sim_order" in row:
@@ -148,11 +151,12 @@ def inspect(path):
     return jobs, dict(restart=info["restart"], seconds=outer, loads=loads, **totals)
 
 
-def compare_sequences(a, b, *, include_wait=False, include_simulation=False):
+def compare_sequences(a, b, *, include_wait=False, include_simulation=False, include_pipeline=False):
     jobs, ref = inspect(a)
     plan, new = inspect(b)
     require([j["name"] for j in jobs] == [j["name"] for j in plan], "Unmatched sequence")
     checks = [compare(a / j["name"], b / j["name"], include_wait=include_wait,
+                      include_pipeline=include_pipeline,
                       include_simulation=include_simulation) for j in jobs]
     matched = sum(x["matched"] for x in checks)
     require(ref["episodes"] == matched == new["episodes"] and ref["queries"] == new["queries"],
@@ -169,11 +173,13 @@ def main():
                         help="Control arm. Fully reload the same checkpoint for each job")
     parser.add_argument("--compare", type=Path, nargs=2)
     parser.add_argument("--include-wait", action="store_true")
+    parser.add_argument("--include-pipeline", action="store_true")
     parser.add_argument("--include-simulation", action="store_true")
     parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.compare:
         print(json.dumps(compare_sequences(*args.compare, include_wait=args.include_wait,
+                                           include_pipeline=args.include_pipeline,
                                            include_simulation=args.include_simulation), indent=2))
         return
     if not args.plan or not args.out or args.args[:1] != ["--"]:

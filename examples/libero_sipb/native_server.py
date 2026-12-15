@@ -55,6 +55,7 @@ def main():
     ap.add_argument("--base-seed", default="97")
     ap.add_argument("--wait-ms", type=float, default=15)
     ap.add_argument("--adaptive-wait", action="store_true")
+    ap.add_argument("--input-stage", choices=("serial", "ahead"), default="serial")
     ap.add_argument("--service-wait", action="store_true")
     ap.add_argument("--cycle-wait-ms", type=float, default=0.0)
     ap.add_argument("--period-wait-ms", type=float, default=0.0)
@@ -66,6 +67,8 @@ def main():
     t0 = time.monotonic()
     widths = Counter()
     if args.pi05:
+        if args.input_stage != "serial":
+            ap.error("The pi05 adapter owns input processing")
         if args.canonical_l != 200 or os.environ.get("PI05_STOCHASTIC_NOISE", "0") != "0":
             ap.error("Inconsistent pi05 request protocol")
         from pi05_libero_batched_policy import Pi05BatchedLiberoPolicy
@@ -107,17 +110,28 @@ def main():
             return engine
         return dict(policy.summary(), boot_s=boot_s)
 
+    from robosched.serving.ahead import InputStages
+
+    def prepare(rows):
+        observations = tuple(policy_input(x) for x in rows)
+        return policy.prepare_batch(observations)
+
+    def execute(payload):
+        return [chunk.actions.tolist() for chunk in policy.run_gpu(*payload[:4])]
+
+    stages = None if args.pi05 else InputStages(prepare, execute)
     if args.session:
         from session import serve_jobs
 
         try:
-            serve_jobs(args, infer, snapshot)
+            serve_jobs(args, infer, snapshot, stages=stages)
         finally:
             policy.unload()
         return
 
     server = MicroBatchPolicyServer(
         infer,
+        input_stages=stages if args.input_stage == "ahead" else None,
         socket_path=args.sock,
         max_batch_size=args.canonical_b,
         max_wait_ms=args.wait_ms,

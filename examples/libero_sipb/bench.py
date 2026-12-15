@@ -112,6 +112,7 @@ def protocol(args):
         service_script(args.adapter),
         HERE.parents[1] / "src/robosched/backends/libero_boot.py",
         HERE.parents[1] / "src/robosched/serving/sipb.py",
+        HERE.parents[1] / "src/robosched/serving/ahead.py",
         HERE.parents[1] / "src/robosched/serving/microbatch.py",
         HERE.parents[1] / "src/robosched/serving/routing.py",
         HERE.parents[1] / "src/robosched/core/return_schedule.py",
@@ -231,6 +232,8 @@ def main(argv=None, *, session=None):
         required=True,
     )
     parser.add_argument("--adaptive-wait", action="store_true")
+    parser.add_argument("--input-stage", choices=("serial", "ahead"), default="serial",
+                        help="Prepare only the next full FIFO batch while executing a frozen policy")
     parser.add_argument("--cycle-wait-ms", type=float, default=0.0,
                         help="Additional collection policy with a cap from window open (0 disables)")
     parser.add_argument("--period-wait-ms", type=float, default=0.0,
@@ -350,6 +353,9 @@ def main(argv=None, *, session=None):
         parser.error("Use positive capacities and a nonnegative llvmpipe thread count")
     if args.adapter in ("native", "pi05") and len(args.checkpoints) != 1:
         parser.error("The selected adapter serves one immutable checkpoint")
+    if args.input_stage != "serial" and (args.adapter == "pi05" or len(args.checkpoints) != 1
+                                         or args.sim_slots or args.reference_runtime):
+        parser.error("Input overlap requires one GR00T checkpoint without a simulation window")
     if not 1 <= args.replicas <= args.workers:
         parser.error("replicas must be between 1 and workers")
     if not 0 <= args.sim_slots <= args.workers or (not args.sim_slots and args.sim_order != "fcfs"):
@@ -586,6 +592,8 @@ def main(argv=None, *, session=None):
                     command.append("--pi05")
                 if args.adaptive_wait:
                     command.append("--adaptive-wait")
+                if args.input_stage != "serial":
+                    command.extend(["--input-stage", args.input_stage])
                 if args.service_wait:
                     command.append("--service-wait")
                 if args.cycle_wait_ms:

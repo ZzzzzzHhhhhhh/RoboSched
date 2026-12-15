@@ -38,6 +38,7 @@ from typing import Any, Callable
 
 from robosched.core.return_schedule import fastest_period
 
+from .ahead import FullBatchAhead, InputStages
 from .turns import SimulationWindow
 
 _HDR = struct.Struct("!I")
@@ -368,6 +369,7 @@ class MicroBatchPolicyServer:
         period_wait_ms: float = 0.0,
         sim_slots: int = 0,
         sim_order: str = "fcfs",
+        input_stages: InputStages | None = None,
     ) -> None:
         self.act_batch_fn = act_batch_fn
         self.socket_path = Path(socket_path)
@@ -400,6 +402,11 @@ class MicroBatchPolicyServer:
         self._prediction_batches = 0
 
         self._req_queue: queue.Queue[_PendingRequest | None] = queue.Queue()
+        if input_stages and (not initial_checkpoint or bucket_key_fn or canonical_batch or sim_slots):
+            raise ValueError("Input overlap requires a fixed checkpoint, FIFO and adapter-owned padding")
+        self._ahead = (FullBatchAhead(input_stages, self._req_queue, self.max_batch_size,
+                                      initial_checkpoint, record=record_timing)
+                       if input_stages is not None else None)
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._shm_cache: dict[str, shared_memory.SharedMemory] = {}
@@ -461,7 +468,10 @@ class MicroBatchPolicyServer:
     def _batch_loop(self) -> None:
         deferred: list[_PendingRequest] = []
         while not self._stop.is_set():
-            if deferred:
+            ready = self._ahead.take() if self._ahead else None
+            if ready:
+                first = ready[0][0]
+            elif deferred:
                 first = deferred.pop(0)
             else:
                 try:
@@ -473,7 +483,7 @@ class MicroBatchPolicyServer:
 
             key_fn = self.bucket_key_fn
             bucket_key = key_fn(first.obs) if key_fn is not None else None
-            batch = [first]
+            batch = ready[0] if ready else [first]
             with self._stats_lock:
                 # Fire immediately once all currently connected clients (or max_batch_size) submit!
                 active_c = max(1, self._active_clients)
@@ -541,7 +551,10 @@ class MicroBatchPolicyServer:
                     if any(p.expected_checkpoint is not None and
                            p.expected_checkpoint != self._current_checkpoint for p in batch):
                         raise RuntimeError("Stale request for a different policy checkpoint")
-                    outputs = self.act_batch_fn(obs_list)
+                    if self._ahead:
+                        outputs = self._ahead.run(batch, ready[1] if ready else None)
+                    else:
+                        outputs = self.act_batch_fn(obs_list)
                 expected_n = real_b + pad_n
                 if len(outputs) != expected_n:
                     raise RuntimeError(
@@ -621,7 +634,13 @@ class MicroBatchPolicyServer:
                     pending = _PendingRequest(
                         obs=obs, client=client, expected_checkpoint=req.get("expected_checkpoint")
                     )
-                    self._req_queue.put(pending)
+                    if self._ahead:
+                        if pending.expected_checkpoint not in (None, self._current_checkpoint):
+                            _send_msg(conn, {"ok": False, "error": "Stale request for a different policy checkpoint"})
+                            continue
+                        self._ahead.put(pending)
+                    else:
+                        self._req_queue.put(pending)
                     pending.event.wait()
                     if pending.error is not None:
                         _send_msg(conn, {"ok": False, "error": pending.error})
@@ -651,6 +670,9 @@ class MicroBatchPolicyServer:
                 elif op == "reload":
                     ckpt = str(req.get("checkpoint", ""))
                     force = bool(req.get("force", False))
+                    if self._ahead and (force or ckpt != self._current_checkpoint):
+                        _send_msg(conn, {"ok": False, "error": "Input overlap uses a fixed checkpoint"})
+                        continue
                     if self._turns is not None and (force or ckpt != self._current_checkpoint):
                         _send_msg(conn, {"ok": False, "error": "A simulation window uses a fixed checkpoint"})
                         continue
@@ -723,6 +745,8 @@ class MicroBatchPolicyServer:
 
     def stop(self) -> None:
         self._stop.set()
+        if self._ahead:
+            self._ahead.close()
         if self._turns is not None:
             self._turns.close()
         self._req_queue.put(None)
@@ -756,6 +780,7 @@ class MicroBatchPolicyServer:
             p95_ms = ms[int(0.95 * (len(ms) - 1))] if ms else 0.0
             return {
                 "batches": self._batches,
+                **({"input_stages": self._ahead.stats()} if self._ahead else {}),
                 "adaptive_wait": self._window is not None,
                 "service_wait": isinstance(self._window, ServiceWindow),
                 "cycle_wait_ms": self._cycle_wait_ms,

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -130,8 +131,12 @@ class PerItemRandnContext:
         orig = self._orig
         seeds = self.seeds
         min_ndim = self.min_ndim
+        owner = threading.get_ident()
 
         def _patched(*args: Any, **kwargs: Any) -> Any:
+            # A CPU input thread must never consume a policy query's seed.
+            if threading.get_ident() != owner:
+                return orig(*args, **kwargs)
             size = kwargs.get("size", None)
             if size is None and args:
                 size = args[0] if isinstance(args[0], (tuple, list)) else args

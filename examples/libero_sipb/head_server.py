@@ -217,6 +217,10 @@ class GrootSIPBEngine:
     def act_batch(
         self, obs_list: list[dict[str, Any]], *, count_stats: bool = True
     ) -> list[list[list[float]]]:
+        return self.execute(self.prepare(obs_list), count_stats=count_stats)
+
+    @torch.inference_mode()
+    def prepare(self, obs_list: list[dict[str, Any]]):
         t_prep0 = time.perf_counter()
         real_b = len(obs_list)
         samples = []
@@ -263,7 +267,11 @@ class GrootSIPBEngine:
         inp = BatchFeature(collated_dict)
         eff_b = real_b + pad_n
         prep_ms = (time.perf_counter() - t_prep0) * 1000.0
+        return inp, states_list, seeds, real_b, pad_n, eff_b, prep_ms
 
+    @torch.inference_mode()
+    def execute(self, inputs, *, count_stats: bool = True) -> list[list[list[float]]]:
+        inp, states_list, seeds, real_b, pad_n, eff_b, prep_ms = inputs
         t_gpu0 = time.perf_counter()
         model = self.policy.model
         head = model.action_head
@@ -393,6 +401,7 @@ def main() -> None:
     ap.add_argument("--memory-fraction", type=float, default=0.85)
     ap.add_argument("--stats-out", type=Path, default=None)
     ap.add_argument("--adaptive-wait", action="store_true")
+    ap.add_argument("--input-stage", choices=("serial", "ahead"), default="serial")
     ap.add_argument("--service-wait", action="store_true")
     ap.add_argument("--cycle-wait-ms", type=float, default=0.0)
     ap.add_argument("--period-wait-ms", type=float, default=0.0)
@@ -410,18 +419,24 @@ def main() -> None:
         base_seed=args.base_seed,
         memory_fraction=args.memory_fraction,
     )
+    from robosched.serving.ahead import InputStages
+
+    stages = InputStages(engine.prepare, engine.execute)
+    if args.input_stage == "ahead" and args.mode != "sipb":
+        ap.error("Input overlap requires a fixed canonical adapter")
     if args.session:
         from session import serve_jobs
 
         try:
             if args.mode != "sipb":
                 raise ValueError("Session requires the canonical adapter")
-            serve_jobs(args, engine.act_batch, engine.summary)
+            serve_jobs(args, engine.act_batch, engine.summary, stages=stages)
         finally:
             engine.close()
         return
     server = MicroBatchPolicyServer(
         engine.act_batch,
+        input_stages=stages if args.input_stage == "ahead" else None,
         socket_path=args.sock,
         max_batch_size=engine.canonical_b,
         max_wait_ms=(0.1 if args.mode == "b1" else args.wait_ms),

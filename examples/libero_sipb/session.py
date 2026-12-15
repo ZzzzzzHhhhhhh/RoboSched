@@ -58,7 +58,7 @@ def difference(current, previous):
     return out
 
 
-def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolicyServer):
+def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolicyServer, stages=None):
     """Child side. Only accept a new job after closing the previous socket."""
     stream = sys.stdin if stream is None else stream
     previous = {}
@@ -71,6 +71,9 @@ def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolic
         output = Path(job["stats"])
         if output.exists():
             raise FileExistsError(output)
+        ahead = job.get("input_stage", "serial")
+        if ahead not in ("serial", "ahead") or (ahead == "ahead" and stages is None):
+            raise ValueError("Unsupported input pipeline")
         def immutable(path):
             if path != initial:
                 raise ValueError("Session checkpoint is immutable")
@@ -82,6 +85,7 @@ def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolic
             period_wait_ms=job.get("period_wait_ms", 0.0),
             sim_slots=job["sim_slots"], sim_order=job["sim_order"],
             initial_checkpoint=initial, reload_fn=immutable, record_timing=True,
+            **({"input_stages": stages} if ahead == "ahead" else {}),
         )
         srv.start()
         try:
@@ -134,6 +138,10 @@ def split_command(command):
             pos = fixed.index(flag)
             job[name] = type(default)(fixed[pos + 1])
             del fixed[pos:pos+2]
+    if "--input-stage" in fixed:
+        pos = fixed.index("--input-stage")
+        job["input_stage"] = fixed[pos+1]
+        del fixed[pos:pos+2]
     return tuple(fixed), job
 
 

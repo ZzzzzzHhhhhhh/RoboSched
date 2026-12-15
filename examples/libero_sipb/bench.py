@@ -1,4 +1,4 @@
-"""Single-GPU measured exact sweep. The outer timer includes launch and teardown."""
+"""Measured exact sweep on one host. The outer timer includes launch and teardown."""
 
 from __future__ import annotations
 
@@ -109,6 +109,7 @@ def protocol(args):
         HERE.parents[1] / "src/robosched/backends/libero_boot.py",
         HERE.parents[1] / "src/robosched/serving/sipb.py",
         HERE.parents[1] / "src/robosched/serving/microbatch.py",
+        HERE.parents[1] / "src/robosched/serving/routing.py",
         HERE.parents[1] / "src/robosched/core/return_schedule.py",
         HERE.parents[1] / "src/robosched/serving/turns.py",
     ]
@@ -162,7 +163,11 @@ def main(argv=None, *, session=None):
     parser.add_argument("--suite", choices=(*HORIZONS, "libero_all"), default="libero_goal")
     parser.add_argument("--partition", choices=tuple(HORIZONS),
                         help="Run just one disjoint part of the libero_all manifest")
-    parser.add_argument("--replicas", type=int, default=1)
+    parser.add_argument("--replicas", type=int, help="Policy replicas on --gpu, default one")
+    parser.add_argument("--policy-devices", type=int, nargs="+",
+                        help="Distinct local GPUs, starting with --gpu. One replica per device.")
+    parser.add_argument("--routing", choices=("fixed", "finish"), default="fixed",
+                        help="Fixed worker assignment or predicted request finish on identical replicas")
     parser.add_argument("--replica-peak-gib", type=float, default=0.0)
     parser.add_argument("--cost-cache", type=Path)
     parser.add_argument("--seed", type=int, default=97)
@@ -227,13 +232,23 @@ def main(argv=None, *, session=None):
         help="Load policy before workers, keep reset images, use fixed coalescing",
     )
     args = parser.parse_args(argv)
+    from robosched.serving.routing import Reservations, policy_devices
+
     try:
         expand_simulation(args)
+        devices = policy_devices(args.policy_devices, args.gpu, args.replicas)
+        args.replicas = len(devices)
     except ValueError as exc:
         parser.error(str(exc))
-    if session is not None and (args.replicas != 1 or len(args.checkpoints) != 1
+    if session is not None and (len(args.checkpoints) != 1
                                 or args.pipeline != "shared" or args.reference_runtime):
-        parser.error("A session requires --pipeline shared, one replica and one checkpoint")
+        parser.error("A session requires --pipeline shared and one checkpoint")
+    if (args.policy_devices or args.routing == "finish") and (
+            args.pipeline != "shared" or args.renderer != "osmesa" or len(args.checkpoints) != 1):
+        parser.error("Device groups and routing require OSMesa, shared execution and one checkpoint")
+    if args.routing == "finish" and (args.replicas < 2 or args.cycle_wait_ms or args.period_wait_ms
+                                     or args.service_wait or args.sim_slots):
+        parser.error("Finish routing requires multiple replicas and fixed or adaptive collection")
     if args.startup_timeout_s <= 0:
         parser.error("A positive service startup timeout is required")
     if args.length is None:
@@ -356,6 +371,9 @@ def main(argv=None, *, session=None):
     (out / "settings.json").write_text(json.dumps(record, default=str, indent=2))
     fifo = args.scheduler == "fifo"
     with tempfile.TemporaryDirectory(prefix="rs_sipb_") as temp, ExitStack() as files:
+        route_path = Path(temp) / "routes"
+        if args.routing == "finish":
+            Reservations.create(route_path, args.replicas, args.workers, args.batch)
         sim_env = dict(
             env,
             MUJOCO_GL=args.renderer,
@@ -382,6 +400,8 @@ def main(argv=None, *, session=None):
             EXP_ENV_CACHE_SIZE=str(args.cache),
             EXP_SOCK_DIR=temp,
             EXP_REPLICAS=str(args.replicas),
+            EXP_ROUTING=args.routing,
+            EXP_WAIT_MS=str(args.wait_ms),
             EXP_BATCH_CAPACITY=str(args.batch),
             EXP_CYCLE_WAIT="1" if args.cycle_wait_ms or args.period_wait_ms else "0",
             EXP_SIM_SLOTS=str(args.sim_slots),
@@ -462,7 +482,8 @@ def main(argv=None, *, session=None):
         t0 = time.monotonic()
         from robosched.backends.replica_start import startup_width
 
-        width = startup_width(str(args.gpu), args.replicas, args.replica_peak_gib)
+        width = (len(devices) if args.policy_devices else
+                 startup_width(str(args.gpu), args.replicas, args.replica_peak_gib))
         # On consecutive sweeps, utilization may still reflect the previous
         # process. Recheck once, retaining all the original VRAM/idle gates.
         if width == 1 and args.replicas > 1 and args.replica_peak_gib > 0:
@@ -541,7 +562,7 @@ def main(argv=None, *, session=None):
                     command.extend(["--period-wait-ms", str(args.period_wait_ms)])
                 if args.sim_slots:
                     command.extend(["--sim-slots", str(args.sim_slots), "--sim-order", args.sim_order])
-                policy_env = dict(env, CUDA_VISIBLE_DEVICES=str(args.gpu),
+                policy_env = dict(env, CUDA_VISIBLE_DEVICES=str(devices[lane]),
                                   ROBOSCHED_EXTERNAL_SHM="1" if shared else "0")
                 if session is not None:
                     processes.append(session.start(pinned(policy_cpus, command), policy_env))
@@ -609,6 +630,12 @@ def main(argv=None, *, session=None):
         elapsed = time.monotonic() - t0
         if any(p.returncode for p in processes):
             raise RuntimeError("Failed service teardown")
+        if args.routing == "finish":
+            table = Reservations(route_path)
+            try:
+                (out / "routes.json").write_text(json.dumps(table.summary(), allow_nan=False))
+            finally:
+                table.close()
         if args.replicas > 1:
             stats = [json.loads(path.read_text()) for path in paths]
             counts = {
@@ -634,7 +661,8 @@ def main(argv=None, *, session=None):
     service_stats = json.loads((out / "stats.json").read_text())
     stats = service_stats["engine"]
     # A retained policy is absent from RUSAGE_CHILDREN until session exit.
-    retained_cpu = service_stats["session"]["policy_cpu_s"] if session is not None else 0
+    retained_cpu = (sum(r["session"]["policy_cpu_s"] for r in service_stats.get("replicas", [service_stats]))
+                    if session is not None else 0)
     timing = {
         "origin_s": t0,
         "total_s": round(elapsed, 4),

@@ -142,6 +142,7 @@ def main():
         policy.unload()
         args.stats_out.write_text(
             json.dumps({"engine": engine, "server": server.stats(),
+                        "device": os.environ.get("CUDA_VISIBLE_DEVICES"),
                         "cpus": sorted(os.sched_getaffinity(0))}, indent=2)
         )
 

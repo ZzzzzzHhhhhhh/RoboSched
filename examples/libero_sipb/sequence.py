@@ -16,14 +16,14 @@ from pathlib import Path
 
 import bench
 from compare import compare, read_run, require
-from session import PolicyProcess
+from session import PolicyGroup
 
 
 def validate(rows):
     """Restrict the per-job interface. Policy and device belong to the session."""
     options = {"name", "suite", "partition", "episode_start", "episodes", "tasks",
                "scheduler", "workers", "preload", "simulation", "wait_ms", "cycle_wait_ms",
-               "sim_slots", "sim_order", "period_wait_ms"}
+               "sim_slots", "sim_order", "period_wait_ms", "routing"}
     require(type(rows) is list and rows, "Expected a nonempty list of jobs")
     names = set()
     for row in rows:
@@ -46,6 +46,8 @@ def validate(rows):
                 require(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 5000, f"Invalid {key}")
         if "workers" in row:
             require(type(row["workers"]) is int and row["workers"] > 0, "Invalid worker count")
+        if "routing" in row:
+            require(row["routing"] in ("fixed", "finish"), "Unknown replica routing")
         if "sim_slots" in row:
             require(type(row["sim_slots"]) is int and row["sim_slots"] >= 0, "Invalid slot count")
         if "sim_order" in row:
@@ -65,7 +67,7 @@ def run(out, plan, common, restart):
     with ExitStack() as stack:
         def launch():
             log = stack.enter_context((out / "service.log").open("a"))
-            return PolicyProcess(log)
+            return PolicyGroup(log)
 
         session = None if restart else stack.enter_context(launch())
         for job in plan:
@@ -111,23 +113,30 @@ def inspect(path):
                 actual = row["rule"] if k == "scheduler" else cfg["args"][k]
                 require(val == actual, f"Job differs from plan on {k}")
         stats = json.loads((folder / "stats.json").read_text())
-        part = stats["session"]
+        lanes = stats.get("replicas", [stats])
         first = info["restart"] or idx == 0
-        loads += int(first)
+        loads += len(lanes) * int(first)
         fields = (cfg["args"]["checkpoints"], cfg["args"]["policy_python"], cfg["args"]["gpu"],
                   cfg["placement"]["policy"], cfg["protocol"]["seed"], cfg["protocol"]["adapter"],
                   cfg["protocol"]["B"], cfg["protocol"]["L"], cfg["protocol"]["code"],
-                  cfg["protocol"].get("assets_sha256"))
+                  cfg["protocol"].get("assets_sha256"), cfg["args"].get("policy_devices"),
+                  cfg["args"]["replicas"])
         if signature is None:
             signature = fields
-        require(fields == signature and fields[0] == [part["checkpoint"]]
-                and cfg["args"]["replicas"] == 1 and not stats["server"]["reloads"]
-                and not stats["server"]["active_clients"], "Unexpected policy session state")
-        require(part["index"] == (0 if first else idx) and part["pid"] > 0
-                and (first or pid == part["pid"]), "Unexpected service restart")
-        pid = part["pid"]
-        init = stats["engine"]["boot_s"]
-        require((first and init > 0) or (not first and init == 0), "Incorrect load accounting")
+        require(fields == signature and len(lanes) == fields[-1], "Unexpected policy session state")
+        pids = tuple(lane["session"]["pid"] for lane in lanes)
+        require(len(set(pids)) == len(lanes) and min(pids) > 0 and (first or pid == pids),
+                "Unexpected service restart")
+        pid = pids
+        init = 0.0
+        for lane in lanes:
+            part = lane["session"]
+            require(fields[0] == [part["checkpoint"]] and not lane["server"]["reloads"]
+                    and not lane["server"]["active_clients"]
+                    and part["index"] == (0 if first else idx), "Incomplete service drain")
+            boot = lane["engine"]["boot_s"]
+            require((first and boot > 0) or (not first and boot == 0), "Incorrect load accounting")
+            init += boot
         totals["episodes"] += len(queries)
         totals["calls"] += row["calls"]
         totals["queries"] += row["queries"]

@@ -36,6 +36,7 @@ from libero.libero.envs import OffScreenRenderEnv
 from robosched.backends.libero_boot import install_model_template
 from robosched.core.occupancy import missed_starts
 from robosched.serving.microbatch import MicroBatchPolicyClient
+from robosched.serving.routing import RoutedClient
 from robosched.worker import EpisodeContext, run_worker_loop
 
 
@@ -182,9 +183,10 @@ class _TaskSlot:
 _STATE: dict[str, Any] = {}
 
 
-def _policy_path() -> Path:
+def _policy_path(lane=None) -> Path:
     gpu_id = os.environ.get("ROBOSCHED_GPU", "0")
-    lane = int(os.environ["ROBOSCHED_WORKER_ID"]) % int(os.environ.get("EXP_REPLICAS", "1"))
+    if lane is None:
+        lane = int(os.environ["ROBOSCHED_WORKER_ID"]) % int(os.environ.get("EXP_REPLICAS", "1"))
     return Path(os.environ["EXP_SOCK_DIR"]) / f"groot_gpu{gpu_id}_r{lane}.sock"
 
 
@@ -277,8 +279,17 @@ def _teardown() -> None:
         client.close()
 
 
-def _connect() -> MicroBatchPolicyClient:
+def _connect() -> MicroBatchPolicyClient | RoutedClient:
     client = _STATE["client"]
+    if client is None and os.environ.get("EXP_ROUTING") == "finish":
+        # Open reservations here, never in the parent of a preloaded worker.
+        client = RoutedClient(
+            Path(os.environ["EXP_SOCK_DIR"]) / "routes",
+            [_policy_path(i) for i in range(int(os.environ["EXP_REPLICAS"]))],
+            int(os.environ["ROBOSCHED_WORKER_ID"]), os.environ["EXP_INITIAL_CHECKPOINT"],
+            float(os.environ["EXP_WAIT_MS"]) / 1000.0, float(os.environ["EXP_STARTUP_TIMEOUT_S"]),
+        )
+        _STATE["client"] = client
     if client is None:
         deadline = time.monotonic() + float(os.environ.get("EXP_STARTUP_TIMEOUT_S", "180"))
         path = _STATE["socket_path"]
@@ -484,6 +495,10 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
     waits = []
     batches = []
     service_times = []
+    lanes = [0] * int(os.environ.get("EXP_REPLICAS", "1"))
+    home = int(os.environ["ROBOSCHED_WORKER_ID"]) % len(lanes)
+    last_lane = None
+    changes = 0
     t_sim_s = 0.0
     use_slots = int(os.environ.get("EXP_SIM_SLOTS", "0")) > 0
     turn_limit = (max_steps + replan_steps - 1) // replan_steps
@@ -540,6 +555,10 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
                 audit_exchange=True,
             )
             previous_reply = time.perf_counter()
+            lane = resp.get("replica", home)
+            lanes[lane] += 1
+            changes += int(last_lane is not None and last_lane != lane)
+            last_lane = lane
             waits.append(previous_reply - tp0)
             if use_slots:
                 queue_s += resp["sim_wait_s"]
@@ -637,6 +656,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
                 "requests": queries,
                 **{name: stream.hexdigest() for name, stream in exchange.items()},
             },
+            "robosched_routes_v1": {"requests": lanes, "changes": changes},
             "robosched_trajectory_v1": {
                 record_id: {
                     "inputs": h_in.hexdigest(),

@@ -562,6 +562,7 @@ class MicroBatchPolicyServer:
                         self._timing.append([round(first.arrived, 6), round(opened, 6),
                                              round(t0, 6), round(finish, 6), b_len])
                     self._batches += 1
+                    batch_id = self._batches
                     self._requests += b_len
                     self._padded_slots += pad_n
                     self._max_seen_batch = max(self._max_seen_batch, b_len)
@@ -573,6 +574,7 @@ class MicroBatchPolicyServer:
                     p.response = {
                         "ok": True,
                         "action": out,
+                        "batch_id": batch_id,
                         "batch_size": b_len,
                         "service_s": finish - t0,
                         "canonical_batch_size": expected_n,

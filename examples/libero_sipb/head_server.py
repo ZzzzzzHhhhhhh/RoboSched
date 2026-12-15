@@ -452,6 +452,7 @@ def main() -> None:
     finally:
         server.stop()
         st = {"engine": engine.summary(), "server": server.stats(),
+              "device": os.environ.get("CUDA_VISIBLE_DEVICES"),
               "cpus": sorted(os.sched_getaffinity(0))}
         if args.stats_out is not None:
             args.stats_out.parent.mkdir(parents=True, exist_ok=True)

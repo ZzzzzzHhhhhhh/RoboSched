@@ -16,7 +16,7 @@ from robosched.serving.microbatch import MicroBatchPolicyClient
 HERE = Path(__file__).resolve().parents[1]
 EXAMPLES = HERE / "examples/libero_sipb"
 with patch.object(sys, "path", [str(EXAMPLES), *sys.path]):
-    from session import PolicyProcess, difference, split_command
+    from session import PolicyGroup, PolicyProcess, difference, split_command
     from sequence import validate
     from bench import expand_simulation, simulation_settings
 
@@ -94,6 +94,42 @@ class TestSession(unittest.TestCase):
         for bad in [dict(calls=6), dict(real_b_hist={"3":1}), dict(padded_slots=4)]:
             with self.assertRaises(RuntimeError):
                 difference(counter, bad)
+
+    def test_group_reuses_both_replicas_without_cross_job_counts(self):
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(EXAMPLES), str(HERE / "src"))))
+        pids = []
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryFile() as log:
+            root = Path(td)
+            with PolicyGroup(log) as session:
+                for n in range(2):
+                    paths = [root / f"j{n}s{i}" for i in range(2)]
+                    outputs = [q.with_suffix(".json") for q in paths]
+                    processes = []
+                    for i, (path, out) in enumerate(zip(paths, outputs)):
+                        cmd = [sys.executable, "-B", "-c", SCRIPT, "--sock", str(path),
+                               "--wait-ms", str(n), "--stats-out", str(out), "--adaptive-wait"]
+                        if n:
+                            cmd += ["--period-wait-ms", "35"]
+                        processes.append(session.start(cmd, dict(env, CUDA_VISIBLE_DEVICES=str(i))))
+                    pids.append([p.pid for p in processes])
+                    for i, sock in enumerate(paths):
+                        until = time.monotonic()+10
+                        while not sock.exists() and time.monotonic() < until:
+                            time.sleep(.005)
+                        with MicroBatchPolicyClient(sock, timeout_s=5) as client:
+                            for k in range(i+1):
+                                client.act({"value": k}, audit_exchange=True)
+                            client.end_episode()
+                    session.drain()
+                    for i, path in enumerate(outputs):
+                        data = json.loads(path.read_text())
+                        self.assertEqual(data["device"], str(i))
+                        self.assertEqual(data["engine"]["real_queries"], i+1)
+                        self.assertEqual(data["server"]["period_wait_ms"], 35*n)
+                        self.assertEqual(data["session"]["index"], n)
+                self.assertEqual(pids[0], pids[1])
+                self.assertNotEqual(*pids[0])
+        self.assertTrue(all(p.returncode == 0 for p in processes))
 
     def test_real_pipe_new_socket_and_fresh_histogram(self):
         env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(EXAMPLES), str(HERE / "src"))))

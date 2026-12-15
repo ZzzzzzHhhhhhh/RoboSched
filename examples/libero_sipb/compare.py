@@ -120,6 +120,45 @@ def check_simulation_window(args, srv, metrics):
                              abs_tol=1e-8 * len(metrics)), "Simulation wait accounting disagrees")
 
 
+def check_routing(args, rows, lanes, reservations):
+    """Charge every executed query to one replica, independently of launch order."""
+    from robosched.serving.routing import policy_devices
+
+    devices = policy_devices(args["policy_devices"], args["gpu"], args["replicas"])
+    dynamic = args["routing"] == "finish"
+    require(args["routing"] in ("fixed", "finish") and (reservations is not None) == dynamic
+            and len(lanes) == len(devices)
+            and (not dynamic or len(devices) == len(reservations) >= 2), "Inconsistent replica group")
+    totals = [0] * len(lanes)
+    for row in rows:
+        proof = row["metadata"]["robosched_routes_v1"]
+        uses = proof["requests"]
+        n = row["records"][0]["metrics"]["queries"]
+        wid, changes = row["worker_id"], proof["changes"]
+        require(type(wid) is int and 0 <= wid < args["workers"]
+                and len(uses) == len(lanes) and all(type(c) is int and c >= 0 for c in uses)
+                and sum(uses) == n and type(changes) is int
+                and sum(bool(c) for c in uses) - 1 <= changes <= min(n-1, 2*(n-max(uses)))
+                and (dynamic or uses[wid % len(lanes)] == n), "Invalid replica route")
+        totals = [a+b for a, b in zip(totals, uses)]
+    for i, lane in enumerate(lanes):
+        engine = lane["engine"]
+        server = lane["server"]
+        require(lane["device"] == str(devices[i])
+                and totals[i] == engine["real_queries"] == server["requests"]
+                and engine["calls"] == server["batches"]
+                and engine["canonical_b"] == args["batch"]
+                and engine["canonical_l"] == args["length"]
+                and engine["real_b_hist"] == server["batch_histogram"]
+                and engine["padded_slots"] + totals[i] == args["batch"] * engine["calls"]
+                and not server["active_clients"], "Wrong replica device, calls or shape")
+        if dynamic:
+            book = reservations[i]
+            require(book["requests"] == totals[i] and book["last_batch"] == engine["calls"]
+                    and math.isfinite(book["estimate_s"]) and book["estimate_s"] >= 0
+                    and (book["estimate_s"] > 0) == bool(totals[i]), "Replica reservations disagree")
+
+
 def read_run(path):
     def load(name):
         return json.loads((path / name).read_text())
@@ -308,6 +347,10 @@ def read_run(path):
                         for s in service), "Invalid return timing accounting")
     lanes = stats.get("replicas", [stats])
     require(len(lanes) == args.get("replicas", 1), "Replica count mismatch")
+    if ("routing" in args or (path / "routes.json").exists()
+            or any("robosched_routes_v1" in row["metadata"] for row in rows)):
+        book = load("routes.json") if (path / "routes.json").exists() else None
+        check_routing(args, rows, lanes, book)
     require(sum(r["server"]["requests"] for r in lanes) == valid
             and sum(r["server"]["batches"] for r in lanes) == eng["calls"],
             "Replica totals disagree")
@@ -395,12 +438,25 @@ def compare_suites(references, candidate):
 
 
 def compare(reference: Path, candidate: Path, *, include_pipeline=False, include_simulation=False,
-            include_wait=False, include_placement=False, include_workers=False):
+            include_wait=False, include_placement=False, include_workers=False,
+            include_devices=False, include_routing=False):
     a, left, q1, ref = read_run(reference)
     b, right, q2, new = read_run(candidate)
     if include_workers:
         for cfg, result in ((a, ref), (b, new)):
             result["workers"] = cfg["args"].pop("workers")
+    if include_devices:
+        from robosched.serving.routing import policy_devices
+
+        for cfg, result in ((a, ref), (b, new)):
+            options = cfg["args"]
+            result["policy_devices"] = policy_devices(
+                options.pop("policy_devices"), options.pop("gpu"), options.pop("replicas")
+            )
+            result["startup_width"] = cfg.pop("startup_width")
+    if include_routing:
+        for cfg, result in ((a, ref), (b, new)):
+            result["routing"] = cfg["args"].pop("routing")
     if include_placement:
         for cfg in (a, b):
             cfg["args"].pop("policy_cpus", None)
@@ -429,6 +485,7 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
     return {
         "matched": audit["trajectory_pairs"],
         **({"worker_count_changed": ref["workers"] != new["workers"]} if include_workers else {}),
+        **({"policy_devices_changed": ref["policy_devices"] != new["policy_devices"]} if include_devices else {}),
         "reference": ref,
         "candidate": new,
         "speedup": round(ref["seconds"] / new["seconds"], 5),
@@ -439,6 +496,10 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
+    parser.add_argument("--include-devices", action="store_true",
+                        help="Explicit GPU or replica scaling comparison, retaining the same CPU set")
+    parser.add_argument("--include-routing", action="store_true",
+                        help="Compare per-worker and per-request replica selection")
     parser.add_argument("--include-workers", action="store_true",
                         help="Allow different simulator counts on the same CPU set and GPU")
     parser.add_argument("--include-placement", action="store_true",
@@ -464,7 +525,8 @@ if __name__ == "__main__":
     try:
         if args.other_part:
             require(not (args.include_pipeline or args.include_wait or args.include_simulation
-                         or args.include_placement or args.include_workers),
+                         or args.include_placement or args.include_workers or args.include_devices
+                         or args.include_routing),
                     "Suite fusion requires matching execution settings")
             print(json.dumps(compare_suites([args.reference, *args.other_part], args.candidate), indent=2))
             raise SystemExit(0)
@@ -478,6 +540,8 @@ if __name__ == "__main__":
                     include_simulation=args.include_simulation,
                     include_wait=args.include_wait,
                     include_workers=args.include_workers,
+                    include_devices=args.include_devices,
+                    include_routing=args.include_routing,
                 ),
                 indent=2,
             )

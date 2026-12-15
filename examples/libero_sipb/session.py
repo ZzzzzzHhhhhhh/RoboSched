@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from robosched.serving.microbatch import MicroBatchPolicyServer
@@ -85,6 +86,7 @@ def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolic
             raise RuntimeError("Incomplete policy drain or crossed job boundary")
         now_cpu = time.process_time()
         data = dict(engine=engine, server=stats, cpus=sorted(os.sched_getaffinity(0)),
+                    device=os.environ.get("CUDA_VISIBLE_DEVICES"),
                     session=dict(index=index, pid=os.getpid(), checkpoint=initial,
                                  policy_cpu_s=now_cpu - policy_cpu))
         policy_cpu = now_cpu
@@ -199,3 +201,33 @@ class PolicyProcess:
             status = p.wait()
         if kind is None and (status or self.output is not None):
             raise RuntimeError("Unfinished policy job or unsuccessful shutdown")
+
+
+class PolicyGroup(ExitStack):
+    """Own a stable ordered list of replica processes and one immutable asset manifest."""
+
+    def __init__(self, log):
+        super().__init__()
+        self.log = log
+        self.owners = [self.enter_context(PolicyProcess(log))]
+        self.cursor = self.index = 0
+
+    def bind_assets(self, paths):
+        return self.owners[0].bind_assets(paths)
+
+    def start(self, command, env):
+        if self.cursor == len(self.owners):
+            if self.index:
+                raise RuntimeError("Cannot add a replica within a policy session")
+            self.owners.append(self.enter_context(PolicyProcess(self.log)))
+        proc = self.owners[self.cursor].start(command, env)
+        self.cursor += 1
+        return proc
+
+    def drain(self):
+        if self.cursor != len(self.owners):
+            raise RuntimeError("Missing replica in this job")
+        for owner in self.owners:
+            owner.drain()
+        self.cursor = 0
+        self.index += 1

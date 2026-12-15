@@ -36,6 +36,10 @@ episodes were requested.
 
 ## Exact optimum of a simplified closed-loop model
 
+See [return scheduling](return_schedule.md) for continuous start times,
+including noninteger ratios of return delay to service time, and a
+constructive finite optimum that also permits deliberate waiting.
+
 Suppose every episode i is ready at time zero and needs a known positive
 integer number q_i of serial requests. One service slot can process up to B
 distinct episodes. Consecutive requests from the same episode must be at

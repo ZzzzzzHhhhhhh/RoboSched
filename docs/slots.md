@@ -70,3 +70,17 @@ For fixed assignments and predicted chain totals the [forecast loss bound](calen
 In the ideal equal-job model, initialize every nonempty slot at time zero. Process each end and its immediate refill together at the nominal return time, before serving requests at that time. Up to a transfer the rule is longest remaining first on concatenated chains. At a transfer, the freed slot is eligible now. Move the donor's final episode there. Every previously feasible future continuation remains feasible by moving any of those last $p$ positions to the freed slot at exactly the same starts. This preserves the attainable optimum after every choice. No assignment can beat the balanced cut. This proves prefix optimality under immediate refill, including when a spare slot takes over an unstarted job.
 
 The [running server](../src/robosched/serving/remaining.py) sees the first request after setup and the measured completion after actions. Activation is asynchronous, success can shorten an episode, the successor may have a different cap and the batch calendar itself depends on the queue. Credits are hints. Priority uses the current episode's cap as a proxy for each successor and admits early arrivals. A separate event replay recomputes every transfer, score and decision. The CPU worker and original simulator retain control of termination. [Allocation tests](../tests/test_slot_work.py) and [queue tests](../tests/test_slot_queue.py) include both the ideal calculation and behavior outside its assumptions.
+
+## Inspect an actual assignment
+
+[slot_report.py](../examples/libero_sipb/slot_report.py) estimates the number of simulators needed for a finite target. It reads the episode sizes and the allocation of episodes to workers from a verified single-replica run. The default scenario uses the median service and within-episode return times in microseconds. Override either time for a sensitivity check.
+
+```bash
+PYTHONPATH=src python3 examples/libero_sipb/slot_report.py /path/to/one/job
+```
+
+Let $Q$ be the request count, $B$ the width, $S$ the common service time and $G$ the return delay. The volume target is $T=\lceil Q/B\rceil$ calls in $TS$ time. Attainment requires uninterrupted calls starting at time zero. On this grid a slot needs $d=\lceil(S+G)/S\rceil$ starts between uses. Write $T=hd+a$ with $0\le a<d$. In any complete group of $d$ starts a slot can be used at most once. Assigning the first $k$ slot IDs repeatedly in each group attains all the bounds
+
+$$R_k=h\min(k,dB)+\min(k,aB).$$
+
+If even one slot per episode misses the target, the report marks the target unattainable. Otherwise it bounds the minimum simulator count from below by the first count passing the load-floor tests, and from above by the first explicit feasible assignment. The endpoints coincide for equal jobs. The output also includes the optimal times for unrestricted episodes, the recorded allocation and the longest-first allocation under the [continuous return model](return_schedule.md). These can differ from the grid test because they allow idle time. All deficits count requests. Real elapsed seconds include work outside both models.

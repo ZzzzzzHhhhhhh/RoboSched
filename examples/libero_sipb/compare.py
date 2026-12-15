@@ -96,6 +96,30 @@ def check_identity(manifest, entries):
     return specs
 
 
+def check_simulation_window(args, srv, metrics):
+    window = srv.get("simulation_window")
+    n = args.get("sim_slots", 0)
+    order = args.get("sim_order", "fcfs")
+    if not n:
+        require(window is None and order == "fcfs" and not any("sim_wait_s" in m for m in metrics),
+                "Unexpected simulation window")
+        return
+    require(args["replicas"] == 1 and 1 <= n <= args["workers"]
+            and order in ("fcfs", "caas", "tail") and window and window["slots"] == n
+            and window["order"] == order and 1 <= window["grant_peak"] <= n,
+            "Simulation grant settings mismatch")
+    require(window["grants"] == srv["requests"] == sum(m["queries"] for m in metrics)
+            and window["ended"] == len(metrics)
+            and all(window[k] == 0 for k in ("active", "pending", "running", "abandoned"))
+            and 0 <= window["queued"] <= window["grants"]
+            and 0 <= window["reordered"] <= window["decisions"] <= window["grants"]
+            and (order != "fcfs" or not window["reordered"]), "Incomplete simulation grants")
+    require(0 <= window["max_wait_s"] <= window["wait_s"] and window["simulated_s"] > 0
+            and all(0 <= m["sim_wait_s"] <= m["policy_s"] + 0.0001 for m in metrics)
+            and math.isclose(sum(m["sim_wait_s"] for m in metrics), window["wait_s"],
+                             abs_tol=1e-8 * len(metrics)), "Simulation wait accounting disagrees")
+
+
 def read_run(path):
     def load(name):
         return json.loads((path / name).read_text())
@@ -265,6 +289,7 @@ def read_run(path):
         if "policy_cpus" in args:
             require(lane["cpus"] == cfg["placement"]["policy"], "Policy CPU placement mismatch")
         check_batches(srv, args["batch"])
+        check_simulation_window(args, srv, metrics)
         require(
             srv["current_checkpoint"] == args["checkpoints"][-1], "Wrong checkpoint"
         )
@@ -352,7 +377,7 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
             cfg["args"].pop("single_build", None)
     if include_wait:
         for cfg in (a, b):
-            for flag in ("service_wait", "adaptive_wait", "wait_ms", "cycle_wait_ms"):
+            for flag in ("service_wait", "adaptive_wait", "wait_ms", "cycle_wait_ms", "sim_order", "sim_slots"):
                 cfg["args"].pop(flag, None)
     if include_simulation:
         # The rasterizer and sample count remain part of the strict protocol.
@@ -382,7 +407,7 @@ if __name__ == "__main__":
                         help="Additional disjoint libero_all reference partition (repeat three times)")
     parser.add_argument(
         "--include-wait", action="store_true",
-        help="Compare collection window settings at fixed batch shape and worker count",
+        help="Compare collection or simulation window settings at fixed batch shape and worker count",
     )
     parser.add_argument(
         "--include-simulation",

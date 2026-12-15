@@ -1,4 +1,4 @@
-"""Native zero-dependency dynamic micro-batching policy server & zero-copy SHM client."""
+"""Dependency-free micro-batching server and reusable shared-memory client."""
 
 from .microbatch import (
     MicroBatchPolicyClient,

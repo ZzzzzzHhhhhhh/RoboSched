@@ -60,12 +60,14 @@ class TestSession(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryFile() as log:
             root = Path(td)
             with PolicyProcess(log) as session:
-                for n in (1, 2):
+                for n in (1, 2, 3, 4):
                     sock, out = root/f"s{n}", root/f"log{n}.json"
                     cmd = [sys.executable, "-B", "-c", SCRIPT, "--sock", str(sock),
                            "--wait-ms", str(n), "--stats-out", str(out), "--adaptive-wait"]
                     if n == 2:
                         cmd += ["--cycle-wait-ms", "40"]
+                    if n == 3:
+                        cmd += ["--sim-slots", "1", "--sim-order", "tail"]
                     self.assertEqual(split_command(cmd)[1]["stats"], str(out))
                     p = session.start(cmd, env)
                     deadline = time.monotonic() + 8
@@ -76,7 +78,8 @@ class TestSession(unittest.TestCase):
                         session.start(cmd, env)
                     with MicroBatchPolicyClient(sock, timeout_s=4) as client:
                         for i in range(n):
-                            self.assertEqual(client.act(dict(value=i))["action"], i)
+                            turn = ("g", i+1, n) if n == 3 else None
+                            self.assertEqual(client.act(dict(value=i), sim_turn=turn)["action"], i)
                         client.end_episode()
                     session.drain()
                     self.assertFalse(sock.exists())
@@ -88,6 +91,7 @@ class TestSession(unittest.TestCase):
                     self.assertEqual(data["engine"]["gpu_ms_total"], 400*n)
                     self.assertEqual(data["server"]["requests"], n)
                     self.assertEqual(data["server"]["active_clients"], 0)
+                    self.assertEqual("simulation_window" in data["server"], n == 3)
                     self.assertEqual(len(data["server"]["batch_timing"]), n)
                     with self.assertRaises(RuntimeError):
                         session.start(cmd + ["--pi05"], env)

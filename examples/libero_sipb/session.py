@@ -62,6 +62,7 @@ def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolic
             infer, socket_path=Path(job["socket"]), max_batch_size=args.canonical_b,
             max_wait_ms=job["wait_ms"], adaptive_wait=job["adaptive_wait"],
             service_wait=job["service_wait"], cycle_wait_ms=job["cycle_wait_ms"],
+            sim_slots=job["sim_slots"], sim_order=job["sim_order"],
             initial_checkpoint=initial, reload_fn=immutable, record_timing=True,
         )
         srv.start()
@@ -104,6 +105,12 @@ def split_command(command):
         job[name] = flag in fixed
         if job[name]:
             fixed.remove(flag)
+    for flag, name, default in (("--sim-slots", "sim_slots", 0), ("--sim-order", "sim_order", "fcfs")):
+        job[name] = default
+        if flag in fixed:
+            pos = fixed.index(flag)
+            job[name] = type(default)(fixed[pos + 1])
+            del fixed[pos:pos+2]
     return tuple(fixed), job
 
 

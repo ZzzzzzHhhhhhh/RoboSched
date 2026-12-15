@@ -69,6 +69,7 @@ def protocol(args):
         HERE.parents[1] / "src/robosched/backends/libero_boot.py",
         HERE.parents[1] / "src/robosched/serving/sipb.py",
         HERE.parents[1] / "src/robosched/serving/microbatch.py",
+        HERE.parents[1] / "src/robosched/serving/turns.py",
     ]
     if args.adapter == "native":
         files.append(HERE.parent / "groot_libero_sipb_policy.py")
@@ -122,6 +123,10 @@ def main(argv=None, *, session=None):
     parser.add_argument("--lp-threads", type=int, default=1)
     parser.add_argument("--policy-cpus", type=int, default=0,
                         help="Pin the service to the last N CPUs within taskset and simulation to the rest")
+    parser.add_argument("--sim-slots", type=int, default=0,
+                        help="Concurrent post-policy action chunks, 0 releases every reply immediately")
+    parser.add_argument("--sim-order", choices=("fcfs", "caas", "tail"), default="fcfs",
+                        help="Select which client may simulate when a slot becomes free")
     parser.add_argument("--startup-timeout-s", type=int, default=180,
                         help="Allow time to load a large checkpoint before the first connection")
     parser.add_argument("--renderer", choices=("osmesa", "egl"), default="osmesa")
@@ -245,6 +250,11 @@ def main(argv=None, *, session=None):
         parser.error("The selected adapter serves one immutable checkpoint")
     if not 1 <= args.replicas <= args.workers:
         parser.error("replicas must be between 1 and workers")
+    if not 0 <= args.sim_slots <= args.workers or (not args.sim_slots and args.sim_order != "fcfs"):
+        parser.error("Use a positive --sim-slots up to the worker count for simulation ordering")
+    if args.sim_slots and (args.replicas != 1 or len(args.checkpoints) != 1 or args.cycle_wait_ms
+                           or args.service_wait):
+        parser.error("Simulation slots require a fixed policy, one replica and ordinary collection")
     checkpoints = [str(p.resolve(strict=True)) for p in args.checkpoints]
     out = args.out.absolute()
     out.mkdir(parents=True, exist_ok=False)
@@ -301,6 +311,7 @@ def main(argv=None, *, session=None):
             EXP_REPLICAS=str(args.replicas),
             EXP_BATCH_CAPACITY=str(args.batch),
             EXP_CYCLE_WAIT="1" if args.cycle_wait_ms else "0",
+            EXP_SIM_SLOTS=str(args.sim_slots),
             EXP_RESET_FRAMES="1" if args.reference_runtime else "0",
             EXP_CHUNK_CAMERA="1",
             EXP_CLEAN_SOFT_RESET="0" if args.fresh_reset else "1",
@@ -453,6 +464,8 @@ def main(argv=None, *, session=None):
                     command.append("--service-wait")
                 if args.cycle_wait_ms:
                     command.extend(["--cycle-wait-ms", str(args.cycle_wait_ms)])
+                if args.sim_slots:
+                    command.extend(["--sim-slots", str(args.sim_slots), "--sim-order", args.sim_order])
                 policy_env = dict(env, CUDA_VISIBLE_DEVICES=str(args.gpu),
                                   ROBOSCHED_EXTERNAL_SHM="1" if shared else "0")
                 if session is not None:

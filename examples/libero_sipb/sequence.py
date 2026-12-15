@@ -22,7 +22,7 @@ from session import PolicyProcess
 def validate(rows):
     """Restrict the per-job interface. Policy and device belong to the session."""
     options = {"name", "suite", "partition", "episode_start", "episodes", "tasks",
-               "scheduler", "workers", "preload", "wait_ms", "cycle_wait_ms"}
+               "scheduler", "workers", "preload", "wait_ms", "cycle_wait_ms", "sim_slots", "sim_order"}
     require(type(rows) is list and rows, "Expected a nonempty list of jobs")
     names = set()
     for row in rows:
@@ -45,6 +45,10 @@ def validate(rows):
                 require(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 5000, f"Invalid {key}")
         if "workers" in row:
             require(type(row["workers"]) is int and row["workers"] > 0, "Invalid worker count")
+        if "sim_slots" in row:
+            require(type(row["sim_slots"]) is int and row["sim_slots"] >= 0, "Invalid slot count")
+        if "sim_order" in row:
+            require(row["sim_order"] in ("fcfs", "caas", "tail"), "Invalid simulation order")
     return rows
 
 

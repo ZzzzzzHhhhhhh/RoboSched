@@ -35,6 +35,8 @@ from pathlib import Path
 from statistics import median
 from typing import Any, Callable
 
+from .turns import SimulationWindow
+
 _HDR = struct.Struct("!I")
 
 
@@ -273,6 +275,8 @@ class MicroBatchPolicyServer:
         service_wait: bool = False,
         record_timing: bool = False,
         cycle_wait_ms: float = 0.0,
+        sim_slots: int = 0,
+        sim_order: str = "fcfs",
     ) -> None:
         self.act_batch_fn = act_batch_fn
         self.socket_path = Path(socket_path)
@@ -293,6 +297,10 @@ class MicroBatchPolicyServer:
                 raise ValueError("Cycle waits require one class, adaptive waits and no service waits")
             self._window = CycleWindow(self.max_batch_size, cycle_wait_ms/1000.0)
         self._cycle_wait_ms = cycle_wait_ms
+        if (type(sim_slots) is not int or sim_slots < 0 or (not sim_slots and sim_order != "fcfs")
+                or (sim_slots and (cycle_wait_ms or bucket_key_fn is not None or service_wait))):
+            raise ValueError("Simulation slots require a single request class and ordinary collection")
+        self._turns = SimulationWindow(sim_slots, sim_order, self.max_batch_size) if sim_slots else None
         self._timing = deque(maxlen=20000) if record_timing else None
         self._collect_s = 0.0
         self._prediction_batches = 0
@@ -475,7 +483,10 @@ class MicroBatchPolicyServer:
                         "service_s": finish - t0,
                         "canonical_batch_size": expected_n,
                     }
-                    p.event.set()
+                    if self._turns is None:
+                        p.event.set()
+                if self._turns is not None:
+                    self._turns.complete_batch(batch, finish - t0)
             except Exception as exc:
                 err_s = str(exc)
                 for p in batch:
@@ -494,6 +505,12 @@ class MicroBatchPolicyServer:
                     break
                 op = req.get("op", "act")
                 if op == "act":
+                    if self._turns is not None:
+                        try:
+                            self._turns.arrive(client, req.get("sim_turn"))
+                        except ValueError as exc:
+                            _send_msg(conn, {"ok": False, "error": str(exc)})
+                            break
                     obs = self._materialize_obs(req)
                     pending = _PendingRequest(
                         obs=obs, client=client, expected_checkpoint=req.get("expected_checkpoint")
@@ -502,9 +519,17 @@ class MicroBatchPolicyServer:
                     pending.event.wait()
                     if pending.error is not None:
                         _send_msg(conn, {"ok": False, "error": pending.error})
+                        if self._turns is not None:
+                            break
                     else:
                         _send_msg(conn, pending.response or {"ok": True, "action": None})
                 elif op == "episode_end":
+                    if self._turns is not None:
+                        try:
+                            self._turns.end(client)
+                        except ValueError as exc:
+                            _send_msg(conn, {"ok": False, "error": str(exc)})
+                            break
                     with self._stats_lock:
                         if isinstance(self._window, CycleWindow):
                             self._window.forget(client)
@@ -512,6 +537,9 @@ class MicroBatchPolicyServer:
                 elif op == "reload":
                     ckpt = str(req.get("checkpoint", ""))
                     force = bool(req.get("force", False))
+                    if self._turns is not None and (force or ckpt != self._current_checkpoint):
+                        _send_msg(conn, {"ok": False, "error": "A simulation window uses a fixed checkpoint"})
+                        continue
                     skipped = False
                     dt_s = 0.0
                     with self._model_lock:
@@ -542,6 +570,8 @@ class MicroBatchPolicyServer:
                 else:
                     _send_msg(conn, {"ok": False, "error": f"unknown op {op!r}"})
         finally:
+            if self._turns is not None:
+                self._turns.end(client, disconnected=True)
             try:
                 conn.close()
             except Exception:
@@ -579,6 +609,8 @@ class MicroBatchPolicyServer:
 
     def stop(self) -> None:
         self._stop.set()
+        if self._turns is not None:
+            self._turns.close()
         self._req_queue.put(None)
         if self._sock is not None:
             try:
@@ -613,6 +645,7 @@ class MicroBatchPolicyServer:
                 "adaptive_wait": self._window is not None,
                 "service_wait": isinstance(self._window, ServiceWindow),
                 "cycle_wait_ms": self._cycle_wait_ms,
+                **({"simulation_window": self._turns.stats()} if self._turns is not None else {}),
                 **({"cycle_extended": self._window.extended, "cycle_joined": self._window.joined,
                     "cycle_ends": self._window.ends} if isinstance(self._window, CycleWindow) else {}),
                 **({"batch_timing": list(self._timing)} if self._timing is not None else {}),
@@ -670,6 +703,7 @@ class MicroBatchPolicyClient:
         *,
         frames: dict[str, Any] | None = None,
         expected_checkpoint: str | Path | None = None,
+        sim_turn: tuple[str, int, int] | None = None,
     ) -> dict[str, Any]:
         """Submit one observation with optional shared-memory image frames."""
         shm_meta: dict[str, dict[str, Any]] = {}
@@ -696,6 +730,8 @@ class MicroBatchPolicyClient:
                     "nbytes": nbytes,
                 }
         packet = {"op": "act", "obs": dict(obs or {}), "shm_frames": shm_meta}
+        if sim_turn is not None:
+            packet["sim_turn"] = sim_turn
         if expected_checkpoint is not None:
             packet["expected_checkpoint"] = str(expected_checkpoint)
         _send_msg(self._sock, packet)

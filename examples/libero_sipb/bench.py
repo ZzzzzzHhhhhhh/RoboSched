@@ -24,6 +24,7 @@ def protocol(args):
         HERE / "worker_libero.py",
         HERE / "catalog.py",
         HERE / "renderer.py",
+        HERE / "sim_fast.py",
         HERE / (args.adapter + "_server.py"),
         HERE.parents[1] / "src/robosched/serving/sipb.py",
         HERE.parents[1] / "src/robosched/serving/microbatch.py",
@@ -72,6 +73,12 @@ def main():
     parser.add_argument("--egl-samples", type=int, choices=(0, 2, 4),
                         help="NVIDIA EGL multisampling. A change defines a new evaluation protocol.")
     parser.add_argument("--cache", type=int, default=2)
+    parser.add_argument("--share-models", action="store_true",
+                        help="Compile a scene XML once per sweep and load private copies")
+    parser.add_argument("--reuse-layouts", action="store_true",
+                        help="Rebind compatible Goal predicates on a clean resident tabletop")
+    parser.add_argument("--fast-physics", action="store_true",
+                        help="Reuse MuJoCo substep work with the validated Panda controller")
     parser.add_argument(
         "--scheduler",
         choices=["fifo", "split", "adaptive", "wait", "joint"],
@@ -96,6 +103,8 @@ def main():
     )
     args = parser.parse_args()
     shared = args.pipeline == "shared"
+    if (args.fast_physics or args.share_models or args.reuse_layouts) and not shared:
+        parser.error("Simulation optimizations require --pipeline shared")
     if args.renderer == "egl":
         if not shared:
             parser.error("EGL requires --pipeline shared")
@@ -148,6 +157,9 @@ def main():
             LP_NUM_THREADS=str(args.lp_threads),
             EXP_SUITE="libero_goal",
             EXP_SHARED_CATALOG="1" if shared else "0",
+            EXP_SHARE_MODELS="1" if args.share_models else "0",
+            EXP_REUSE_LAYOUTS="1" if args.reuse_layouts else "0",
+            EXP_FAST_PHYSICS="1" if args.fast_physics else "0",
             EXP_SINGLE_BUILD="1" if shared or args.single_build else "0",
             ROBOSCHED_PARALLEL_CLOSE="1" if shared else "0",
             EXP_INITIAL_CHECKPOINT=checkpoints[0],

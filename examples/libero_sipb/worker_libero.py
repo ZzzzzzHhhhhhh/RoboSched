@@ -23,6 +23,7 @@ if os.environ.get("MUJOCO_GL", "egl") == "egl" and "ROBOSCHED_GPU" in os.environ
 
 import numpy as np
 import renderer
+import sim_fast
 from libero.libero import get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
 
@@ -53,6 +54,8 @@ class _CameraGate:
     def __init__(self, image_size: int) -> None:
         self.enabled = True
         self._dummy = np.zeros((image_size, image_size, 3), dtype=np.uint8)
+        self.frames = 0
+        self.camera_s = 0.0
         self._wrapped_ids: set[int] = set()
 
     def attach(self, inner_env: Any) -> None:
@@ -73,7 +76,11 @@ class _CameraGate:
                 def _wrapped(obs_cache):
                     if not self.enabled:
                         return self._dummy
-                    return fn(obs_cache)
+                    t0 = time.perf_counter()
+                    image = fn(obs_cache)
+                    self.camera_s += time.perf_counter() - t0
+                    self.frames += 1
+                    return image
 
                 _wrapped._robosched_gated = True  # type: ignore[attr-defined]
                 return _wrapped
@@ -114,6 +121,11 @@ class _TaskSlot:
             inner.hard_reset = False
             if self.gate is not None:
                 self.gate.attach(inner)
+
+        self.step = (
+            sim_fast.make_step(env, _OBS_HASH_FIELDS)
+            if _STATE.get("fast_physics") else env.step
+        )
 
     def reset_for_episode(self, ep_idx: int) -> dict[str, Any]:
         if self.gate is not None:
@@ -159,7 +171,9 @@ def _setup() -> None:
     sock_path = sock_dir / f"groot_gpu{gpu_id}_r{lane}.sock"
     if suite_name != "libero_goal":
         raise ValueError("This adapter is restricted to LIBERO-Goal")
-    if os.environ.get("ROBOSCHED_LIBERO_MJCF_CACHE") == "1":
+    if os.environ.get("EXP_SHARE_MODELS") == "1":
+        _STATE["models"] = sim_fast.install_sweep_models(sock_dir)
+    elif os.environ.get("ROBOSCHED_LIBERO_MJCF_CACHE") == "1":
         _STATE["mjcf"] = install_model_template()
     bddl_root = Path(get_libero_path("bddl_files"))
     if os.environ.get("EXP_SHARED_CATALOG") == "1":
@@ -185,11 +199,18 @@ def _setup() -> None:
     replan_steps = int(os.environ.get("EXP_REPLAN_STEPS", "8"))
     max_steps = int(os.environ.get("EXP_MAX_STEPS", "300"))
     settle_steps = int(os.environ.get("EXP_SETTLE_STEPS", "10"))
+    layouts = None
+    if os.environ.get("EXP_REUSE_LAYOUTS") == "1":
+        if not clean_soft_reset or os.environ.get("EXP_SINGLE_BUILD") != "1":
+            raise ValueError("Layout reuse requires a persistent clean simulator")
+        layouts = sim_fast.GoalLayouts(tasks, bddl_root)
 
     _STATE.update(
         suite_name=suite_name,
+        layouts=layouts,
         tasks=tasks,
         single_build=os.environ.get("EXP_SINGLE_BUILD") == "1",
+        fast_physics=os.environ.get("EXP_FAST_PHYSICS") == "1",
         bddl_root=bddl_root,
         name_to_tid=name_to_tid,
         init_states_cache=init_states_cache,
@@ -269,11 +290,18 @@ def _resolve_tid(task_str: str) -> int:
 
 
 def _get_slot(tid: int) -> tuple[_TaskSlot, bool]:
-    lru: OrderedDict[int, _TaskSlot] = _STATE["env_lru"]
-    if tid in lru:
-        lru.move_to_end(tid)
-        renderer.activate(lru[tid].env)
-        return lru[tid], False
+    lru = _STATE["env_lru"]
+    layouts = _STATE["layouts"]
+    key = layouts.keys[tid] if layouts else tid
+    _STATE["rebound"] = False
+    if key in lru:
+        lru.move_to_end(key)
+        slot = lru[key]
+        renderer.activate(slot.env)
+        if slot.task_id != tid:
+            layouts.bind(slot, tid, _STATE["init_states_cache"][tid], _STATE["tasks"][tid].language)
+            _STATE["rebound"] = True
+        return slot, False
     while len(lru) >= _STATE["cache_size"]:
         _, old = lru.popitem(last=False)
         old.close()
@@ -306,8 +334,19 @@ def _get_slot(tid: int) -> tuple[_TaskSlot, bool]:
         chunk_camera=_STATE["chunk_camera"],
         image_size=img_sz,
     )
-    lru[tid] = slot
+    lru[key] = slot
     return slot, True
+
+
+def _cache_groups():
+    layouts = _STATE["layouts"]
+    groups = []
+    for key, slot in reversed(_STATE["env_lru"].items()):
+        groups.append(slot.group)
+        if layouts and slot.group == f"task-{slot.task_id:04d}":
+            groups.extend(f"task-{i:04d}" for i, k in enumerate(layouts.keys)
+                          if k == key and i != slot.task_id)
+    return groups
 
 
 _OBS_HASH_FIELDS = (
@@ -338,6 +377,9 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
     build_s = (time.perf_counter() - t_rst0) if env_created else 0.0
     obs = slot.reset_for_episode(ep_idx)
     t_reset_s = time.perf_counter() - t_rst0
+    if slot.gate is not None:
+        slot.gate.camera_s = 0.0
+        slot.gate.frames = 0
 
     h_in = hashlib.sha256()
     h_act = hashlib.sha256()
@@ -349,7 +391,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
     for s_i in range(settle_steps):
         if slot.gate is not None:
             slot.gate.enabled = s_i == settle_steps - 1
-        obs, rew, done, _ = slot.env.step(dummy_action)
+        obs, rew, done, _ = slot.step(dummy_action)
         h_st.update(np.ascontiguousarray(slot.env.get_sim_state()).tobytes())
         h_st.update(struct.pack("<dd", float(rew), float(done)))
     t_settle_s = time.perf_counter() - t_settle0
@@ -423,7 +465,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             slot.gate.enabled = len(action_queue) == 0
 
         ts0 = time.perf_counter()
-        obs, rew, done, _ = slot.env.step(act.tolist())
+        obs, rew, done, _ = slot.step(act.tolist())
         t_sim_s += time.perf_counter() - ts0
         h_st.update(np.ascontiguousarray(slot.env.get_sim_state()).tobytes())
         h_st.update(struct.pack("<dd", float(rew), float(done)))
@@ -444,7 +486,11 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
         "progress": 1.0 if success else round(steps / max(1, max_steps), 4),
         "metrics": {
             "queries": queries,
+            "camera_s": round(slot.gate.camera_s, 6) if slot.gate else None,
+            "camera_frames": slot.gate.frames if slot.gate else None,
+            **(_STATE["models"].take_stats() if "models" in _STATE else {}),
             "env_created": int(env_created),
+            "layout_switch": int(_STATE["rebound"]),
             "build_s": round(build_s, 5),
             "reset_s": round(t_reset_s, 4),
             "settle_s": round(t_settle_s, 4),
@@ -452,9 +498,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             "sim_s": round(t_sim_s, 4),
         },
         "metadata": {
-            "robosched_env_cache_v1": [
-                s.group for s in reversed(_STATE["env_lru"].values())
-            ],
+            "robosched_env_cache_v1": _cache_groups(),
             "elapsed_s": elapsed_s - build_s,
             "inference_wait_s": t_policy_s,
             "robosched_service": {

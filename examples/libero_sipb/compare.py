@@ -147,8 +147,8 @@ def read_run(path):
     )
 
 
-def compare(fifo: Path, candidate: Path, *, include_pipeline=False):
-    a, left, q1, ref = read_run(fifo)
+def compare(reference: Path, candidate: Path, *, include_pipeline=False, include_simulation=False):
+    a, left, q1, ref = read_run(reference)
     b, right, q2, new = read_run(candidate)
     if include_pipeline:
         # Only the initialization and shutdown controls can differ. Keep
@@ -156,6 +156,11 @@ def compare(fifo: Path, candidate: Path, *, include_pipeline=False):
         for cfg in (a, b):
             cfg["args"].pop("pipeline", None)
             cfg["args"].pop("single_build", None)
+    if include_simulation:
+        # The rasterizer and sample count remain part of the strict protocol.
+        for cfg in (a, b):
+            for flag in ("share_models", "fast_physics", "reuse_layouts"):
+                cfg["args"].pop(flag, None)
     require(a == b, "Unequal resources, startup width or evaluation settings")
     require(q1 == q2, "Per-episode query counts differ")
     audit = audit_pairs(left, right)
@@ -173,6 +178,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument(
+        "--include-simulation",
+        action="store_true",
+        help="Compare simulation optimizations under the same image and policy protocol",
+    )
+    parser.add_argument(
         "--include-pipeline",
         action="store_true",
         help="Also compare initialization and shutdown optimizations",
@@ -186,6 +196,7 @@ if __name__ == "__main__":
                     args.reference,
                     args.candidate,
                     include_pipeline=args.include_pipeline,
+                    include_simulation=args.include_simulation,
                 ),
                 indent=2,
             )

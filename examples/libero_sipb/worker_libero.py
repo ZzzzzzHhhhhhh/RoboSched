@@ -22,7 +22,7 @@ if os.environ.get("MUJOCO_GL", "egl") == "egl" and "ROBOSCHED_GPU" in os.environ
 
 
 import numpy as np
-from libero.libero import benchmark, get_libero_path
+from libero.libero import get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
 
 from robosched.backends.libero_boot import (
@@ -102,6 +102,9 @@ class _TaskSlot:
         self.init_gripper: np.ndarray | None = None
 
         if clean_soft_reset:
+            if _STATE["single_build"] and self.gate is not None:
+                self.gate.attach(env.env)
+                self.gate.enabled = False
             env.seed(0)
             env.reset()
             inner = env.env
@@ -155,12 +158,20 @@ def _setup() -> None:
         raise ValueError("This adapter is restricted to LIBERO-Goal")
     if os.environ.get("ROBOSCHED_LIBERO_MJCF_CACHE") == "1":
         _STATE["mjcf"] = install_model_template()
-    suite_obj = benchmark.get_benchmark_dict()[suite_name]()
     bddl_root = Path(get_libero_path("bddl_files"))
-    name_to_tid = {suite_obj.get_task(i).name: i for i in range(suite_obj.n_tasks)}
-    init_states_cache = {
-        i: suite_obj.get_task_init_states(i) for i in range(suite_obj.n_tasks)
-    }
+    if os.environ.get("EXP_SHARED_CATALOG") == "1":
+        from catalog import receive
+
+        tasks, init_states_cache = receive(sock_dir)
+    else:
+        from libero.libero import benchmark
+
+        suite_obj = benchmark.get_benchmark_dict()[suite_name]()
+        tasks = [suite_obj.get_task(i) for i in range(suite_obj.n_tasks)]
+        init_states_cache = {
+            i: suite_obj.get_task_init_states(i) for i in range(len(tasks))
+        }
+    name_to_tid = {task.name: i for i, task in enumerate(tasks)}
 
     clean_soft_reset = os.environ.get("EXP_CLEAN_SOFT_RESET", "1") == "1"
     chunk_camera = os.environ.get("EXP_CHUNK_CAMERA", "1") == "1"
@@ -174,7 +185,8 @@ def _setup() -> None:
 
     _STATE.update(
         suite_name=suite_name,
-        suite_obj=suite_obj,
+        tasks=tasks,
+        single_build=os.environ.get("EXP_SINGLE_BUILD") == "1",
         bddl_root=bddl_root,
         name_to_tid=name_to_tid,
         init_states_cache=init_states_cache,
@@ -261,10 +273,17 @@ def _get_slot(tid: int) -> tuple[_TaskSlot, bool]:
     while len(lru) >= _STATE["cache_size"]:
         _, old = lru.popitem(last=False)
         old.close()
-    task = _STATE["suite_obj"].get_task(tid)
+    task = _STATE["tasks"][tid]
     bddl_file = str(_STATE["bddl_root"] / task.problem_folder / task.bddl_file)
     img_sz = _STATE["image_size"]
+    if _STATE["single_build"]:
+        # Match the seeded cold-reset construction in the standard adapter.
+        import random
+
+        np.random.seed(0)
+        random.seed(0)
     env = OffScreenRenderEnv(
+        hard_reset=not _STATE["single_build"],
         bddl_file_name=bddl_file,
         camera_heights=img_sz,
         camera_widths=img_sz,
@@ -336,6 +355,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
     queries = 0
     t_policy_s = 0.0
     waits = []
+    batches = []
+    service_times = []
     t_sim_s = 0.0
 
     for step_i in range(max_steps):
@@ -381,6 +402,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
                 expected_checkpoint=ctx.checkpoint,
             )
             waits.append(time.perf_counter() - tp0)
+            batches.append(int(resp["batch_size"]))
+            service_times.append(float(resp["service_s"]))
             t_policy_s += waits[-1]
             queries += 1
             chunk = np.asarray(resp["action"], dtype=np.float32)
@@ -429,6 +452,12 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
             "robosched_service": {
                 "p10_s": sorted(waits)[(len(waits) - 1) // 10] if waits else 0,
                 "queries": queries,
+                "width": int(os.environ["EXP_BATCH_CAPACITY"]),
+                "stride": replan_steps,
+                "service_s": sum(service_times) / max(queries, 1),
+                "batch_equivalents": sum(1.0 / b for b in batches),
+                "sim_s": t_sim_s,
+                "settle_s": t_settle_s,
             },
             "robosched_sim": {
                 "build_s": build_s,

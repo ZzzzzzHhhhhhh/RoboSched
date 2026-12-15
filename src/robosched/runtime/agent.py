@@ -313,7 +313,9 @@ def run_python_agent(
                             resp = http_json(
                                 f"{base_url}/pull",
                                 {"node_id": node_id, "want": min(need, len(free_workers)),
-                                 "block": not inflight, "bounded": True},
+                                 "block": not inflight, "bounded": True,
+                                 "progress": _progress_snapshot()
+                                 if reg.get("affinity_tail") == "joint" and inflight else None},
                                 auth_token=auth_token,
                             )
                         except urllib.error.URLError:
@@ -709,7 +711,7 @@ def run_roboscope_agent(
             data["target_concurrency"] = min(probe.target, _active_limit())
         return data
 
-    adaptive = reg.get("affinity_tail") == "adaptive"
+    adaptive = reg.get("affinity_tail") in ("adaptive", "joint")
 
     def _roboscope_progress_snapshot() -> dict[str, list[Any]]:
         snap: dict[str, list[Any]] = {}

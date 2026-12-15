@@ -40,3 +40,49 @@ Use the same host and immutable software and model versions for both runs. The c
 * A fixed collection window is the default. `--adaptive-wait` learns the interval between a reply and the next request from the same client within an episode. It drains queued requests first, caps extra collection by the oldest arrival and the measured batch service time, and keeps the policy tensor shape fixed. Inspect `server.gap_samples`, `server.prediction_batches` and `server.collect_s` in `stats.json`. Use the engine's real queries divided by calls and canonical width for slot utilization. Padding happens inside the adapter.
 * To test the collection rule alone, compare with `--wait-ms 15` and omit `--adaptive-wait`. To measure a serial-start reference that also renders unused reset frames, add `--reference-runtime` to that fixed configuration. The reference is a controlled variant of this runner.
 * Each completed episode reports actual builds, worker times and SHA-256 digests for query observations, executed actions and simulator states with rewards and termination flags. Hash equality covers the recorded fields. A new device, render path, model, suite, precision or shape needs its own paired check. Reject a speed comparison if the two paths disagree.
+
+## Measure the whole pipeline and the scheduler separately
+
+The `shared` pipeline and the `joint` scheduler are independent switches.
+Both are opt-in. Use the Bash variables and `common` array above. Each command
+starts a fresh evaluation. Choose a new output directory for each repetition.
+
+```bash
+run_libero_trial() {
+  local name=$1
+  shift
+  /usr/bin/time -f '%e %U %S %M' -o "$name.wall" taskset -c "$CPU_SET" \
+    "$SIM_PY" examples/libero_sipb/bench.py "${common[@]}" --out "$name" "$@"
+}
+run_libero_trial standard --scheduler split
+run_libero_trial shared   --scheduler split --pipeline shared
+run_libero_trial joint    --scheduler joint --pipeline shared
+check=("$SIM_PY" examples/libero_sipb/compare.py)
+"${check[@]}" --include-pipeline standard shared
+"${check[@]}" shared joint
+"${check[@]}" --include-pipeline standard joint
+```
+
+The comparator accepts any reference scheduler. By default it requires the same
+pipeline. `--include-pipeline` permits changes to `--pipeline` and `--single-build`
+while retaining all resource, protocol and per-episode checks. Repeat in reverse
+order. Record other workloads on shared hosts. Use the outer timer for end-to-end
+speed, and `timing.json` to separate the sweep subprocess and coordinator
+evaluation intervals. The first result can include model startup.
+
+* With `--pipeline shared`, one simulator-side process reads the trusted task
+  metadata and initial states while the policy starts. Workers map immutable
+  numeric arrays after atomic publication. Each worker owns its live MuJoCo
+  environments and restores the clean snapshot before each episode.
+* For this LIBERO-Goal adapter a seeded constructor and a soft first reset avoid
+  recompiling the same scene. `--single-build` enables only this part on the
+  standard pipeline. Check trajectories again after any simulator or asset change.
+* After the evaluation pool drains, the shared pipeline closes independent
+  simulators concurrently. Only the simulator client owns its shared memory.
+  The separate policy interpreter detaches without unlinking client segments.
+  Keep this ownership scheme limited to independent processes.
+* `--scheduler joint` uses the [batch model](../../docs/worker_affinity.md#account-for-fixed-shape-batches).
+  Use `stats.json` to check real requests, padded slots and call counts.
+  `completed.jsonl` records episode-level timings and batch shares.
+  `timeline.jsonl` records the options and actual choice. Neither adds any
+  policy query or changes the model, precision, horizon or tensor shape.

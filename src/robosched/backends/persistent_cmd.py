@@ -405,8 +405,16 @@ class PersistentCommandBackend(EvalBackend):
         return max(max_reload, time.monotonic() - started)
 
     def teardown_node(self) -> None:
-        for slot in list(self._slots.values()):
-            slot.stop()
+        slots = list(self._slots.values())
+        if len(slots) > 1 and os.environ.get("ROBOSCHED_PARALLEL_CLOSE") == "1":
+            # Called only after the agent's execution pool has drained.
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=min(32, len(slots))) as pool:
+                list(pool.map(lambda slot: slot.stop(), slots))
+        else:
+            for slot in slots:
+                slot.stop()
         self._slots.clear()
 
     def execute_item(

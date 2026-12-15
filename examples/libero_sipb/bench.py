@@ -22,6 +22,7 @@ def protocol(args):
     # Stamp the evaluator and checkpoint metadata separately from them.
     files = [
         HERE / "worker_libero.py",
+        HERE / "catalog.py",
         HERE / (args.adapter + "_server.py"),
         HERE.parents[1] / "src/robosched/serving/sipb.py",
         HERE.parents[1] / "src/robosched/serving/microbatch.py",
@@ -67,15 +68,31 @@ def main():
     parser.add_argument("--lp-threads", type=int, default=1)
     parser.add_argument("--cache", type=int, default=2)
     parser.add_argument(
-        "--scheduler", choices=["fifo", "split", "adaptive", "wait"], required=True
+        "--scheduler",
+        choices=["fifo", "split", "adaptive", "wait", "joint"],
+        required=True,
     )
     parser.add_argument("--adaptive-wait", action="store_true")
+    parser.add_argument(
+        "--pipeline",
+        choices=("standard", "shared"),
+        default="standard",
+        help="Use one numeric state catalog, a single scene build and concurrent shutdown",
+    )
+    parser.add_argument(
+        "--single-build",
+        action="store_true",
+        help="Enable only the single-build optimization",
+    )
     parser.add_argument(
         "--reference-runtime",
         action="store_true",
         help="Load policy before workers, keep reset images, use fixed coalescing",
     )
     args = parser.parse_args()
+    shared = args.pipeline == "shared"
+    if args.reference_runtime and (shared or args.single_build):
+        parser.error("The serial reference requires standard initialization")
     if args.reference_runtime and args.adaptive_wait:
         parser.error("The reference runtime uses a fixed wait window")
     if min(args.workers, args.cache, args.batch, args.length, args.lp_threads) <= 0:
@@ -116,10 +133,14 @@ def main():
             PYOPENGL_PLATFORM="osmesa",
             LP_NUM_THREADS=str(args.lp_threads),
             EXP_SUITE="libero_goal",
+            EXP_SHARED_CATALOG="1" if shared else "0",
+            EXP_SINGLE_BUILD="1" if shared or args.single_build else "0",
+            ROBOSCHED_PARALLEL_CLOSE="1" if shared else "0",
             EXP_INITIAL_CHECKPOINT=checkpoints[0],
             EXP_ENV_CACHE_SIZE=str(args.cache),
             EXP_SOCK_DIR=temp,
             EXP_REPLICAS=str(args.replicas),
+            EXP_BATCH_CAPACITY=str(args.batch),
             EXP_RESET_FRAMES="1" if args.reference_runtime else "0",
             EXP_CHUNK_CAMERA="1",
             EXP_CLEAN_SOFT_RESET="1",
@@ -194,7 +215,13 @@ def main():
         paths = []
         processes = []
         sockets = []
+        catalog = None
         try:
+            if shared:
+                catalog = subprocess.Popen(
+                    [sys.executable, str(HERE / "catalog.py"), temp],
+                    env=dict(sim_env, CUDA_VISIBLE_DEVICES=""),
+                )
             for lane in range(args.replicas):
                 if lane >= width:
                     until = time.monotonic() + 180
@@ -237,7 +264,11 @@ def main():
                 processes.append(
                     subprocess.Popen(
                         command,
-                        env=dict(env, CUDA_VISIBLE_DEVICES=str(args.gpu)),
+                        env=dict(
+                            env,
+                            CUDA_VISIBLE_DEVICES=str(args.gpu),
+                            ROBOSCHED_EXTERNAL_SHM="1" if shared else "0",
+                        ),
                         stdout=log,
                         stderr=subprocess.STDOUT,
                     )
@@ -250,9 +281,12 @@ def main():
                     ):
                         raise RuntimeError("Reference server failed to start")
                     time.sleep(0.05)
+            sweep_start = time.monotonic()
             with subprocess.Popen(cmd, env=sim_env) as sweep:
                 while sweep.poll() is None:
-                    if any(p.poll() is not None for p in processes):
+                    if any(p.poll() is not None for p in processes) or (
+                        catalog is not None and catalog.poll() not in (None, 0)
+                    ):
                         (Path(temp) / "failed").touch()
                     try:
                         sweep.wait(timeout=0.25)
@@ -260,9 +294,15 @@ def main():
                         continue
                 if sweep.returncode:
                     raise subprocess.CalledProcessError(sweep.returncode, cmd)
+            sweep_end = time.monotonic()
+            if catalog is not None and catalog.wait(timeout=30):
+                raise RuntimeError("Failed to publish state catalog")
             if any(p.poll() is not None for p in processes):
                 raise RuntimeError("Unexpected policy exit")
         finally:
+            if catalog is not None and catalog.poll() is None:
+                catalog.kill()
+                catalog.wait()
             for server in processes:
                 server.terminate()
             for server in processes:
@@ -300,6 +340,8 @@ def main():
     stats = json.loads((out / "stats.json").read_text())["engine"]
     timing = {
         "total_s": round(elapsed, 4),
+        "sweep_process_s": round(sweep_end - sweep_start, 4),
+        "before_sweep_s": round(sweep_start - t0, 4),
         "startup_width": width,
         "makespan_s": summary["makespan_s"],
         "successes": summary["successes"],

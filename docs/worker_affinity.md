@@ -77,3 +77,56 @@ robosched audit-pairs /path/to/fifo /path/to/affinity --require-trajectory --out
 ```
 
 This command returns nonzero for missing digests, incomplete comparisons, a different protocol ID, or differences in the audited outputs. It checks the two images and four robot fields at each policy query, the instruction and step, the consumed actions, the simulation states after initialization and each step, rewards, termination flags, success and episode length. It stores per-episode SHA-256 digests in the completion log. Initial camera frames that never go to the policy are outside this check. Digest equality checks these recorded values for the observed runs. It does not establish determinism for arbitrary hardware or future rollouts. Treat any failing comparison as diagnostic and rerun FIFO against itself to measure background variability.
+
+## Account for fixed-shape batches
+
+Use `--policy worker_affinity --affinity-tail joint` or the
+[LIBERO-Goal runner](../examples/libero_sipb/README.md) with `--scheduler joint`.
+This option estimates how an assignment changes the time until the local queue
+finishes. The default remains `split`. The controller returns to that rule
+until the first valid service sample, for pools above 32 workers, or while
+more than 64 pending items belong to this checkpoint. A missing service trace
+does not prevent dispatch.
+
+The controller needs `metadata.robosched_service` from the worker. For each
+completed episode, report `width` (fixed capacity B), `stride` (actions per
+request), `queries`, mean measured batch execution time `service_s`, total
+rollout simulation time `sim_s`, and `batch_equivalents`. Each request served
+with b real requests contributes 1/b to that last field. The sum across all
+episodes equals the number of executed batches for a complete run. No padded
+slot counts as a real request.
+
+Given q requests, e batch equivalents and m other assigned workers on this
+replica at completion, estimate p as (q/e − 1)/m, capped at one. A lone worker
+provides timing but no estimate of p. Use medians over the last 32 completed
+leases on the node. A different capacity or stride clears the window.
+For n workers actively rolling out on a replica, s seconds per batch and
+g simulation seconds per query, the model uses
+
+```text
+real width     b(n) = min(B, 1 + p (n − 1))
+cycle time     c(n) = max(g + s, n s / b(n))
+padding rate   r(n) = n s / (b(n) c(n)) × (1 − b(n) / B)
+```
+
+The two time bounds account for a client's simulation and reply cycle and the
+service capacity shared by all clients. A worker setting up a scene uses no
+policy capacity in that interval. Recompute the rate at each setup or rollout
+completion in the projection. The amount of work comes from task statistics
+and observed progress, including conditional remaining steps when available.
+
+For each candidate, project the remaining makespan T, additional builds M and
+the integral P of the padding rate over all active replicas. If H is the
+observed build cost and K the number of local slots available to this projection,
+choose the lowest `T + (H M + P) / K`. The extra term is a heuristic charge
+for tied-up resources. It can favor an inexpensive split even when it creates
+one more environment. Only the current assignment is committed. Inspect
+`affinity_decision` in the timeline for the curve, unadjusted finish times,
+builds, projected padding seconds and adjusted scores.
+
+This is a bounded local approximation. Active peers at completion can differ
+from peers during a lease. Early finishers can underrepresent timeouts. A
+single curve pools replicas and cannot predict changes in outside load.
+The projection tracks one selected resident per worker after matching all
+advertised environments. It can overestimate later switches. Validate elapsed
+time and recorded trajectories on each target workload.

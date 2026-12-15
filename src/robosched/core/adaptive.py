@@ -1,8 +1,8 @@
 """Online predictions for native worker affinity. All model times are in seconds.
 
-A lease has an unshared setup and a rollout. At q concurrent rollouts on one
-replica, one second drains 1/(1 + pressure * (q - 1)) seconds of solo work
-per rollout. Only the first action of each projection is committed.
+A lease has an unshared setup and a rollout. At q rollouts per replica,
+the slowdown is either 1 + pressure * (q - 1) or a measured batch curve.
+Only the first action of each projection is committed.
 """
 
 from __future__ import annotations
@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from math import isfinite
 from statistics import median
 
+from .batch_cost import BatchHistory
+
 
 @dataclass(frozen=True)
 class Job:
@@ -20,7 +22,19 @@ class Job:
     work: float
 
 
-def project(running, pending, resident, slots, replicas, pressure, build, hold=()):
+def project(
+    running,
+    pending,
+    resident,
+    slots,
+    replicas,
+    pressure,
+    build,
+    hold=(),
+    *,
+    curve=None,
+    accounting=None,
+):
     """Project a finite local queue with a deterministic greedy continuation.
 
     pending maps each group to a sequence of (reset, solo rollout) pairs.
@@ -32,6 +46,7 @@ def project(running, pending, resident, slots, replicas, pressure, build, hold=(
     todo = {g: deque(xs) for g, xs in pending.items() if xs}
     now = 0.0
     builds = 0
+    padded_s = 0.0
     while todo or jobs:
         if todo:
             active = Counter(j.group for j in jobs.values())
@@ -56,8 +71,13 @@ def project(running, pending, resident, slots, replicas, pressure, build, hold=(
             # No legal wait without another worker making progress.
             return float("inf"), builds
         busy = Counter(i % replicas for i, j in jobs.items() if not j.setup)
-        factors = {r: 1.0 + pressure * (n - 1) for r, n in busy.items()}
+        factors = {
+            r: (curve.factor(n) if curve else 1.0 + pressure * (n - 1))
+            for r, n in busy.items()
+        }
         dt = min(j.setup or j.work * factors[i % replicas] for i, j in jobs.items())
+        if curve is not None:
+            padded_s += dt * sum(curve.waste_rate(n) for n in busy.values())
         now += dt
         for i, j in list(jobs.items()):
             if j.setup:
@@ -70,6 +90,8 @@ def project(running, pending, resident, slots, replicas, pressure, build, hold=(
                     hold = ()
                 else:
                     jobs[i] = Job(j.group, 0.0, left)
+    if accounting is not None:
+        accounting["padded_lane_s"] = padded_s
     return now, builds
 
 
@@ -142,13 +164,16 @@ class Calibration:
 class Controller:
     """Node-local counterfactuals with shared, unleased coordinator work."""
 
-    def __init__(self):
+    def __init__(self, *, joint=False):
+        self.joint = joint
+        self.batches = defaultdict(BatchHistory)
         self.history = defaultdict(Calibration)
         self.cold = set()
         self.last_wait = {}
 
     def forget(self, node_id):
         self.history.pop(node_id, None)
+        self.batches.pop(node_id, None)
         self.last_wait.pop(node_id, None)
 
     def observe(self, node, result, lease, routes):
@@ -164,6 +189,8 @@ class Controller:
         )
         try:
             self.history[node.node_id].update(result, lease, peers)
+            if self.joint:
+                self.batches[node.node_id].observe(result, peers)
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
             # Profiling is best effort. A missing or malformed optional timing
             # must never invalidate a durable result or strand its lease.
@@ -178,6 +205,9 @@ class Controller:
             if history.solo
             else 1 / estimator.predict_worker_rate(node, 1)
         )
+        curve = self.batches[nid].curve() if self.joint else None
+        if curve:
+            step_s = curve.step_s
         reset = median(history.resets) if history.resets else 0.0
         build = median(history.switches or history.initial or [0.0])
         pressure = median(history.contention) if history.contention else 0.0
@@ -205,7 +235,8 @@ class Controller:
                 setup = 0.0
             else:
                 predicted = step_s * count * estimator.task_cost_units(key[2], key[0])
-                factor = 1.0 + pressure * (busy[i % replicas] - 1)
+                n = busy[i % replicas]
+                factor = curve.factor(n) if curve else 1.0 + pressure * (n - 1)
                 work = max(0.10 * predicted, predicted - max(0.0, age - setup) / factor)
                 setup = max(0.0, setup - age)
             running[i] = Job(key, setup, work)
@@ -265,6 +296,7 @@ class Controller:
                 candidates.append(None)
 
             scores = []
+            costs = {}
             for key in candidates:
                 jobs = dict(running)
                 todo = dict(pending)
@@ -273,6 +305,7 @@ class Controller:
                     fixed, solo = pending[key][0]
                     jobs[i] = Job(key, fixed + (build if cold else 0.0), solo)
                     todo[key] = pending[key][1:]
+                costs[key] = {"padded_lane_s": 0.0}
                 makespan, extra = project(
                     jobs,
                     todo,
@@ -282,6 +315,8 @@ class Controller:
                     pressure,
                     build,
                     hold=ready[pos:] if key is None else (),
+                    curve=curve,
+                    accounting=costs[key],
                 )
                 scores.append((makespan, extra + int(cold), key))
             # The continuation can hide a switch on a different worker. Require
@@ -290,8 +325,15 @@ class Controller:
             has_hit = warm[i] in pending
             has_fresh = any(not global_active[k] for k in available)
 
-            def score(row, i=i, has_hit=has_hit, has_fresh=has_fresh):
+            def score(row, i=i, has_hit=has_hit, has_fresh=has_fresh, costs=costs):
                 span, builds, k = row
+                if curve:
+                    # Express speculative build and unoccupied GPU service in
+                    # equivalent wall seconds. Underfill on the critical path
+                    # has already reduced the rollout rate inside project().
+                    return span + (build * builds + costs[k]["padded_lane_s"]) / len(
+                        slots
+                    )
                 risky = (
                     k is not None
                     and k != warm[i]
@@ -325,12 +367,14 @@ class Controller:
                         "live": live,
                         "active": len(local),
                         "predicted_s": best,
+                        **({"batch_curve": curve.trace()} if curve else {}),
                         "options": [
                             {
                                 "group": k[2] if k else None,
                                 "seconds": span,
                                 "builds": n,
                                 "adjusted_s": score((span, n, k)),
+                                **(costs[k] if curve else {}),
                             }
                             for span, n, k in scores
                         ],

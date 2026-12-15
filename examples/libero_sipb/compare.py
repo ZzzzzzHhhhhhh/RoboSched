@@ -49,6 +49,7 @@ def read_run(path):
     require(
         summary["budget_mode"] == "exact"
         and summary["integrity"]["uniqueness_verified"]
+        and summary["integrity"]["coverage_verified"]
         and not any(
             summary[k]
             for k in (
@@ -73,6 +74,19 @@ def read_run(path):
     ]
     metrics = [row["records"][0]["metrics"] for row in rows]
     queries = {row["item_id"]: m["queries"] for row, m in zip(rows, metrics)}
+    require(
+        len(rows)
+        == len(queries)
+        == manifest["total_records"]
+        == summary["total_episodes"]
+        and sum(row["records"][0]["steps"] for row in rows)
+        == timing["steps"]
+        == summary["total_steps"]
+        and sum(row["records"][0]["success"] for row in rows)
+        == timing["successes"]
+        == summary["successes"],
+        "Episode counts disagree",
+    )
     eng = stats["engine"]
     valid = sum(queries.values())
     capacity = eng["calls"] * args["batch"]
@@ -82,6 +96,21 @@ def read_run(path):
         and capacity > 0,
         "Batch counters disagree",
     )
+    service = [row["metadata"]["robosched_service"] for row in rows]
+    if "pipeline" in args:
+        # Each batch contributes exactly one unit, spread over real requests.
+        require(
+            all(
+                s["width"] == args["batch"] and s["queries"] == m["queries"]
+                for s, m in zip(service, metrics)
+            )
+            and math.isclose(
+                sum(s["batch_equivalents"] for s in service),
+                eng["calls"],
+                abs_tol=1e-7,
+            ),
+            "Worker and server batch accounting disagree",
+        )
     lanes = stats.get("replicas", [stats])
     require(len(lanes) == args.get("replicas", 1), "Replica count mismatch")
     for lane in lanes:
@@ -102,19 +131,31 @@ def read_run(path):
         queries,
         {
             "rule": rule,
+            "pipeline": args.get("pipeline", "standard"),
+            "single_build": args.get("single_build", False)
+            or args.get("pipeline") == "shared",
             "seconds": wall,
+            "eval_s": summary["makespan_s"],
+            "outside_eval_s": round(wall - summary["makespan_s"], 4),
             "builds": sum(m["env_created"] for m in metrics),
+            "build_worker_s": round(sum(m["build_s"] for m in metrics), 4),
+            "queries": valid,
+            "padded_slots": eng["padded_slots"],
             "calls": eng["calls"],
             "fill": round(valid / capacity, 5),
         },
     )
 
 
-def compare(fifo: Path, candidate: Path):
+def compare(fifo: Path, candidate: Path, *, include_pipeline=False):
     a, left, q1, ref = read_run(fifo)
     b, right, q2, new = read_run(candidate)
-    require(ref["rule"] == "fifo", "Expected a FIFO reference")
-    require(new["rule"] != "fifo", "Expected a non-FIFO candidate")
+    if include_pipeline:
+        # Only the initialization and shutdown controls can differ. Keep
+        # workers, devices, evaluation protocol and service settings fixed.
+        for cfg in (a, b):
+            cfg["args"].pop("pipeline", None)
+            cfg["args"].pop("single_build", None)
     require(a == b, "Unequal resources, startup width or evaluation settings")
     require(q1 == q2, "Per-episode query counts differ")
     audit = audit_pairs(left, right)
@@ -130,10 +171,24 @@ def compare(fifo: Path, candidate: Path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("fifo", type=Path)
+    parser.add_argument("reference", type=Path)
+    parser.add_argument(
+        "--include-pipeline",
+        action="store_true",
+        help="Also compare initialization and shutdown optimizations",
+    )
     parser.add_argument("candidate", type=Path)
     args = parser.parse_args()
     try:
-        print(json.dumps(compare(args.fifo, args.candidate), indent=2))
+        print(
+            json.dumps(
+                compare(
+                    args.reference,
+                    args.candidate,
+                    include_pipeline=args.include_pipeline,
+                ),
+                indent=2,
+            )
+        )
     except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
         parser.error(str(exc))

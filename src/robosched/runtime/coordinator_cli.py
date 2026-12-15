@@ -79,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cost-cache", type=Path, default=None)
     parser.add_argument("--min-steal-gain-s", type=float, default=0.5)
     parser.add_argument("--locality-block-size", type=int, default=2)
-    parser.add_argument("--affinity-tail", choices=("split", "wait", "adaptive"), default="split")
+    parser.add_argument("--affinity-tail", choices=("split", "wait", "adaptive", "joint"), default="split")
     parser.add_argument("--rebalance-interval-s", type=float, default=15.0)
     parser.add_argument("--speculative-tail", action="store_true")
     parser.add_argument("--speculative-mode", choices=SPECULATIVE_MODES, default=None)

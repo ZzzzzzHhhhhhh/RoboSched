@@ -185,7 +185,18 @@ class MicroBatchPolicyServer:
         with self._shm_lock:
             shm = self._shm_cache.get(name)
             if shm is None:
-                shm = shared_memory.SharedMemory(name=name, create=False)
+                # The stand-alone SIPB server and its clients have independent
+                # resource trackers. Only the client owns/unlinks the segment.
+                if os.environ.get("ROBOSCHED_EXTERNAL_SHM") == "1" and os.name == "posix":
+                    import sys
+                    if sys.version_info >= (3, 13):
+                        shm = shared_memory.SharedMemory(name=name, create=False, track=False)
+                    else:
+                        from multiprocessing import resource_tracker
+                        shm = shared_memory.SharedMemory(name=name, create=False)
+                        resource_tracker.unregister(shm._name, "shared_memory")
+                else:
+                    shm = shared_memory.SharedMemory(name=name, create=False)
                 self._shm_cache[name] = shm
             return shm
 
@@ -316,6 +327,7 @@ class MicroBatchPolicyServer:
                         "ok": True,
                         "action": out,
                         "batch_size": b_len,
+                        "service_s": finish - t0,
                         "canonical_batch_size": expected_n,
                     }
                     p.event.set()

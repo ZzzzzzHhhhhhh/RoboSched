@@ -17,10 +17,12 @@ class AffinityQueue:
     """
 
     def __init__(self, items: dict[str, dict[str, Any]], *, tail="split"):
-        if tail not in ("split", "wait", "adaptive"):
-            raise ValueError("affinity tail must be split, wait or adaptive")
+        if tail not in ("split", "wait", "adaptive", "joint"):
+            raise ValueError("affinity tail must be split, wait, adaptive or joint")
         self.tail = tail
-        self.controller = Controller() if tail == "adaptive" else None
+        self.controller = (
+            Controller(joint=tail == "joint") if tail in ("adaptive", "joint") else None
+        )
         self.items = items
         self.pending = {}
         self.routes = {}
@@ -140,6 +142,8 @@ class AffinityQueue:
                 groups.remove(key)
             self.resident.pop(slot, None)
             self.sim_cache.pop(slot, None)
+            if self.tail == "joint" and reason != "hit":
+                self.controller.cold.add(iid)
             self.routes[iid] = slot
             active[key] += 1
             pairs.append((slot[1], iid, reason))
@@ -150,7 +154,10 @@ class AffinityQueue:
             self.controller is not None
             and node is not None
             and estimator is not None
-            and width <= 16
+            and width <= (32 if self.tail == "joint" else 16)
+            # No demand trace exists at the cold start. Use the cheap
+            # balanced split rule until an observation is available.
+            and (self.tail != "joint" or bool(self.controller.batches[node_id].samples))
             and sum(len(self.pending[k]) for k in groups) <= 64
         ):
             self.controller.dispatch(

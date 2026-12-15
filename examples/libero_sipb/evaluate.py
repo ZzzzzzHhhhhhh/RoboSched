@@ -9,6 +9,8 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -56,14 +58,115 @@ def rerun(size, quota, workers, ranks):
     return job
 
 
-def seal(path):
-    """Bind the draw to the completed primary trial, including raw trajectory digests."""
-    cfg, folder, q, _ = read_run(path)
-    require(audit_pairs(folder, folder)["trajectory_verified"], "Primary evidence missing")
+def evidence(path, folder):
     files = [path / name for name in ("assets.json", "settings.json", "stats.json", "timing.json")]
     files.extend(folder / name for name in ("manifest.json", "completed.jsonl", "summary.json"))
     files.append(path.with_suffix(".wall"))
+    return files
+
+
+def seal(path):
+    """Bind the draw to the completed primary trial, including raw trajectory digests."""
+    _, folder, _, _ = read_run(path)
+    require(audit_pairs(folder, folder)["trajectory_verified"], "Missing trajectory evidence")
+    files = evidence(path, folder)
     return hashlib.sha256(b"".join(hashlib.sha256(p.read_bytes()).digest() for p in files)).hexdigest()
+
+
+def check_reference(path, size, expected):
+    """Require the standalone, original-layout, full-grid fresh job."""
+    require(seal(path) == expected, "Saved reference changed")
+    cfg, _, q, job = read_run(path)
+    args = cfg["args"]
+    settings = dict(bench.simulation_settings("fresh", "libero_all"), suite="libero_all",
+                    partition=None, tasks="0-9", episode_start=0, episodes=size,
+                    controller="stock", input_stage="serial", input_layout="original",
+                    mesh_passes="combined", lp_threads=2, render_batch=0, replicas=1,
+                    record_actions=True, fingerprint_assets=True, audit_model_inputs=True)
+    require(len(q) == len(GROUPS)*size and job["rule"] == "split" and "resident" not in cfg
+            and "selection" not in args and all(args.get(k) == v for k, v in settings.items()),
+            "Require the full fresh reference for this grid")
+    return cfg
+
+
+def source_index(roots, versions):
+    """Make an installation-independent list of Python source bytes."""
+    trees = {}
+    for name, root in sorted(roots.items()):
+        require(root.is_dir(), f"Cannot locate the {name} source tree")
+        files = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                 for p in sorted(root.rglob("*.py")) if p.is_file()}
+        require(files, f"No Python sources in {root}")
+        trees[name] = files
+    return encode(dict(format="libero-sources-v1", trees=trees, policy=versions))
+
+
+def software(policy_python):
+    from libero import libero
+    import robosuite
+
+    for name in ("GR00T_REPO_PATH", "ROBOSCOPE_KIT_SRC"):
+        require(os.environ.get(name), f"Set {name} to the installed checkout")
+    paths = dict(gr00t=Path(os.environ["GR00T_REPO_PATH"])/"gr00t",
+                 kit=Path(os.environ["ROBOSCOPE_KIT_SRC"])/"roboscope_kit",
+                 libero=Path(next(iter(libero.__path__))),
+                 robosuite=Path(next(iter(robosuite.__path__))))
+    script = """
+import json, sys
+from importlib import metadata
+versions = {}
+for key in ('numpy', 'accelerate', 'transformers', 'torch', 'torchvision', 'pillow'):
+    try:
+        versions[key] = metadata.version(key)
+    except metadata.PackageNotFoundError:
+        versions[key] = None
+print(json.dumps(dict(python=sys.version, packages=versions)))
+"""
+    versions = subprocess.check_output([policy_python, "-B", "-c", script], timeout=60)
+    return source_index(paths, json.loads(versions))
+
+
+def verify_software(out, primary, archived):
+    listing = json.loads((primary/"assets.json").read_bytes())["files"]
+    # Original, independently paired outputs remain inspectable.
+    if "software" not in listing:
+        require(not archived and not (out/"sources.json").exists(), "Missing source fingerprint")
+        return
+    raw = (out/"sources.json").read_bytes()
+    require(listing["software"] == {".": [len(raw), hashlib.sha256(raw).hexdigest()]}
+            and json.loads(raw).get("format") == "libero-sources-v1", "Saved source fingerprint changed")
+
+
+def save_reference(previous, out, *, size, seed, gpu, checkpoint):
+    """Retain only the validated fresh evidence, never a prior primary or a sampled draw."""
+    saved = (previous/"result.json").read_bytes()
+    old = json.loads(saved)
+    require(old.get("format") == "libero-check-v1" and old.get("reference_digest")
+            and old["checks"].get("scope") == "all" and old["checks"].get("trajectory_verified") is True
+            and old["episodes"] == size*len(GROUPS), "Need a successful independent full rerun")
+    require(encode(report(previous)) == saved, "Previous report differs from its evidence")
+    path = previous/"run"/"reference"
+    digest = old["reference_digest"]
+    cfg = check_reference(path, size, digest)
+    require(cfg["protocol"]["seed"] == seed and cfg["args"]["gpu"] == gpu
+            and cfg["args"]["checkpoints"] == [str(checkpoint.resolve())],
+            "Saved reference has a different seed, GPU or checkpoint")
+    require((previous/"sources.json").read_bytes() == (out/"sources.json").read_bytes()
+            and cfg["cpus"] == sorted(os.sched_getaffinity(0))
+            and cfg["runtime"]["device_uuid"][0], "Software, hardware identity or CPU mask changed")
+    current = bench.protocol(argparse.Namespace(**cfg["args"]))
+    require(dict(current, assets_sha256=cfg["protocol"]["assets_sha256"]) == cfg["protocol"],
+            "Evaluator sources or simulator protocol changed")
+    target = out/"archive"/"reference"
+    target.mkdir(parents=True, exist_ok=False)
+    files = evidence(path, path/"eval"/"continuous__libero_all") + [path/"pool.json"]
+    for f in files:
+        dest = target.parent / f.relative_to(path.parent)
+        dest.parent.mkdir(exist_ok=True, parents=True)
+        with f.open("rb") as src, dest.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+    check_reference(target, size, digest)
+    return digest
 
 
 def report(out):
@@ -75,26 +178,40 @@ def report(out):
     first = path / "primary"
     require(draw["primary"] == seal(first), "Primary results changed after selection")
     plan = [primary(size, workers, draw["profile"], draw["separate"], draw["threads"])]
+    archived = "archived_reference" in draw
+    require(archived == (out/"archive").exists() and (not archived or quota == 0),
+            "Archived and new checks cannot be combined")
     reference = rerun(size, quota, workers, draw["ranks"])
     if reference:
         plan.append(reference)
     require(plan == jobs and program["episodes"] == (size+quota)*len(GROUPS), "Unexpected job selection")
     cfg, folder, q, row = read_run(first)
     proto = cfg["protocol"]
+    verify_software(out, first, archived)
     require(len(q) == size*len(GROUPS) and proto.get("tensor_audit") == "canonical-cpu-sha256-v1"
             and proto.get("exchange_audit") == "bidirectional-sha256-v1"
             and proto.get("action_record") == "float32-le-libero-v1"
             and proto.get("assets_sha256") and proto["adapter"] == "native"
+            and proto["max_steps"] == bench.HORIZONS and proto["settle"] == 10
+            and proto["size"] == 224 and proto["rendering"] == "osmesa" and proto["constructor_seed"] == 0
+            and proto["reset_target"] == "libero-fresh-instance-hard-reset-v2"
+            and proto["state_audit"] == "mjSTATE_INTEGRATION-v1"
             and (proto["B"], proto["L"], proto["horizon"]) == (8, 160, 8), "Unexpected GR00T protocol")
     proof = dict(scope="none", trajectory_verified=False, selection_verified=False,
                  unobserved=len(q), trajectory_pairs=0)
-    if reference:
-        ref = path / "reference"
+    ref = None
+    if reference or archived:
+        ref = (out/"archive" if archived else path) / "reference"
+        if archived:
+            check_reference(ref, size, draw["archived_reference"])
         cfg2, second, selected, _ = read_run(ref)
         require(cfg2["protocol"] == proto and cfg["cpus"] == cfg2["cpus"]
-                and cfg["runtime"] == cfg2["runtime"], "Reference protocol or hardware changed")
+                and cfg["runtime"] == cfg2["runtime"] and cfg["placement"] == cfg2["placement"]
+                and cfg["args"]["policy_python"] == cfg2["args"]["policy_python"],
+                "Reference protocol or hardware changed")
         proof = audit_selection(folder, second)
-        require(proof["trajectory_pairs"] == len(selected) == quota*len(GROUPS)
+        count = size if archived else quota
+        require(proof["trajectory_pairs"] == len(selected) == count*len(GROUPS)
                 and proof["protocol_ids_match"], "Unpaired rerun")
         proof["query_count_changes"] = sorted(k for k, n in selected.items() if q[k] != n)
         if proof["query_count_changes"]:
@@ -114,12 +231,14 @@ def report(out):
         part["successes"] += int(rec["success"])
         part["steps"] += rec["steps"]
     require(all(v["episodes"] == size*10 for v in suites.values()), "Unbalanced primary coverage")
-    return dict(format="libero-check-v1", episodes=len(q), successes=sum(v["successes"] for v in suites.values()),
+    return dict(format="libero-archive-v1" if archived else "libero-check-v1",
+                **(dict(reference_origin="previous_full_rerun", fresh_episodes_this_run=0) if archived else {}),
+                episodes=len(q), successes=sum(v["successes"] for v in suites.values()),
                 primary_seconds=row["seconds"], program_seconds=program["seconds"],
                 primary_queries=sum(q.values()), primary_calls=row["calls"], primary_fill=sum(q.values()) /
                 (row["calls"]*proto["B"]), suites=suites, checks=proof,
                 assets=proto["assets_sha256"], primary_digest=draw["primary"],
-                reference_digest=seal(path/"reference") if reference else None)
+                reference_digest=seal(ref) if ref else None)
 
 
 def setup(args):
@@ -162,15 +281,21 @@ def execute(args):
     require(args.out is not None, "Choose a new --out directory")
     out = args.out.absolute()
     size = args.episodes
-    quota = size if args.verify == "all" else int(args.verify)
+    quota = 0 if args.reference else (size if args.verify == "all" else int(args.verify))
     require(0 <= quota <= size, "Rerun quota must be between zero and episodes per task")
     options = dict(size=size, workers=args.workers, profile=args.profile,
                    separate=bool(args.pass_library), threads=args.lp_threads)
     first = primary(**options)
     sequence.validate([first])
     common = setup(args)
-    out.mkdir(parents=True, exist_ok=False)
     started = time.monotonic()
+    identity = software(args.policy_python)
+    out.mkdir(parents=True, exist_ok=False)
+    (out/"sources.json").write_bytes(identity)
+    common.extend(["--asset", f"software={out/'sources.json'}"])
+    if args.reference:
+        saved = save_reference(args.reference, out, size=size, seed=args.seed, gpu=args.gpu,
+                               checkpoint=args.checkpoint)
     previous = Path.cwd()
     with tempfile.TemporaryDirectory(prefix="rs-check-") as temp:
         # Some upstream releases look up the backbone by its original relative name.
@@ -183,12 +308,15 @@ def execute(args):
                 digest = seal(submit(first))
                 ranks = sample_ranks(len(GROUPS), size, quota) if 0 < quota < size else []
                 draw = dict(**options, primary=digest, quota=quota, ranks=ranks)
+                if args.reference:
+                    draw["archived_reference"] = saved
                 (out / "draw.json").write_bytes(encode(draw))
                 repeat = rerun(size, quota, args.workers, ranks)
                 if repeat:
                     submit(repeat)
         finally:
             os.chdir(previous)
+    require(software(args.policy_python) == identity, "Installed code changed during the evaluation")
     (out / "run.wall").write_text(f"{time.monotonic() - started:.9f}\n")
     data = report(out)
     (out / "result.json").write_bytes(encode(data))
@@ -206,13 +334,17 @@ def main():
     ap.add_argument("--workers", type=int, default=24)
     ap.add_argument("--episodes", type=int, default=50, help="Initial states per task, starting at zero")
     ap.add_argument("--seed", type=int, default=97)
-    ap.add_argument("--verify", default="all", help="Fresh reruns per task after the primary trial, all by default")
+    checks = ap.add_mutually_exclusive_group()
+    checks.add_argument("--verify", default="all", help="Fresh reruns per task after the primary trial, all by default")
+    checks.add_argument("--reference", type=Path, help="Earlier successful --verify all output, same grid and protocol")
     ap.add_argument("--profile", choices=PROFILES, default="portable",
                     help="Direct modes compile a CPU pixel packer with cc on the policy host")
     ap.add_argument("--lp-threads", type=int, default=2)
     ap.add_argument("--pass-library", type=Path, help="Optional trusted draw.so from mesa/build.py")
     args = ap.parse_args()
     if args.inspect:
+        if args.reference or args.out:
+            ap.error("--inspect reads its own saved reference and requires no new output")
         data = report(args.inspect)
         require(encode(data) == (args.inspect / "result.json").read_bytes(), "Saved report changed")
     else:

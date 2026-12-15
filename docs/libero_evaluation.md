@@ -47,7 +47,22 @@ An optional `--pass-library /absolute/path/draw.so` enables separate direct and 
 * `--verify 1` samples one initial state per task after recording all primary results. Larger integers choose that many states per task without replacement. A total of 40 checks in a full run leaves 1,960 unchecked. A passing subset has `selection_verified=true` and `trajectory_verified=false`. Any observed disagreement exits nonzero.
 * `--verify 0` runs just the requested evaluation. No equality claim is made. The action records remain available for later simulator checks.
 
-`result.json` separates the primary task scores from the checks. `draw.json` contains the primary evidence digest and the subset ranks. `run/primary` stores the actual manifest, per-episode records, timings and service traces. `run/reference` exists only when requested. Inspection recomputes the result from the saved evidence and requires no simulator or GPU. The hashes check internal consistency of trusted logs. They are not digital signatures.
+`result.json` separates the primary task scores from the checks. `draw.json` contains the primary evidence digest and the subset ranks. `run/primary` stores the actual manifest, per-episode records, timings and service traces. `run/reference` contains a fresh rerun when requested. Inspection recomputes the result from the saved evidence and requires no simulator or GPU. The hashes check internal consistency of trusted logs. They are not digital signatures.
+
+## Reuse a complete reference while tuning
+
+**When a grid already has a successful independent rerun, a second scheduling experiment can check every new trajectory against that saved reference.** This saves the cost of generating the reference again. The new primary still executes every episode. Choose a previously completed output directory from this command with the same seed, checkpoint, initial states, CPU mask and GPU. For the full run above, a different worker count can be checked as follows.
+
+```bash
+taskset -c "$CPU_SET" "$SIM_PY" examples/libero_sipb/evaluate.py \
+  --policy-python "$POLICY_PY" --checkpoint "$CHECKPOINT" --gpu "$GPU" \
+  --workers 16 --reference results/full --out results/other-workers
+PYTHONPATH=src python examples/libero_sipb/evaluate.py --inspect results/other-workers
+```
+
+The command rechecks the prior full report and copies only the evidence for its fresh job to `archive/reference`. It rejects partial checks, earlier archived comparisons, incompatible protocols and unavailable device identities. `sources.json` lists the declared GR00T, Kit, LIBERO and robosuite Python source hashes and policy package versions. Their digest joins the asset fingerprint. An older result without this file can be inspected but cannot supply a saved reference. Keep software and assets immutable and use the same checkout path. Changed installed code, local binary libraries and driver behavior can require fresh checks. These checks identify the declared inputs and the recorded runtime, without certifying the entire operating system.
+
+The format `libero-archive-v1` records `reference_origin=previous_full_rerun` and `fresh_episodes_this_run=0`. A successful comparison still requires a complete query and trajectory match. For speed measurements include the reference cost where it was paid and time each new primary independently. The saved job ran under a different background load and after checkpoint startup. Its own elapsed time is unsuitable as a paired cold-start baseline.
 
 ## Exact conditional limit for a zero-discrepancy sample
 

@@ -15,6 +15,8 @@ from contextlib import ExitStack
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# Conventional LIBERO rollout limits, excluding the ten warm-up actions.
+HORIZONS = {"libero_goal": 300, "libero_spatial": 220, "libero_object": 280, "libero_10": 520}
 
 
 def write_items(path, tasks, start, count):
@@ -47,13 +49,14 @@ def protocol(args):
     ]
     if args.adapter == "native":
         files.append(HERE.parent / "groot_libero_sipb_policy.py")
+    suite = getattr(args, "suite", "libero_goal")
     return {
-        "suite": "libero_goal",
+        "suite": suite,
         "rendering": args.renderer,
         "egl_samples": args.egl_samples,
         "horizon": 8,
         "settle": 10,
-        "max_steps": 300,
+        "max_steps": HORIZONS[suite],
         "size": 224,
         "seed": args.seed,
         "episode_start": getattr(args, "episode_start", 0),
@@ -80,6 +83,7 @@ def main():
     parser.add_argument("--episode-start", type=int, default=0,
                         help="First initial state index for each task. Useful for held-out tests")
     parser.add_argument("--tasks", default="0-9")
+    parser.add_argument("--suite", choices=tuple(HORIZONS), default="libero_goal")
     parser.add_argument("--replicas", type=int, default=1)
     parser.add_argument("--replica-peak-gib", type=float, default=0.0)
     parser.add_argument("--cost-cache", type=Path)
@@ -100,7 +104,7 @@ def main():
     parser.add_argument("--share-models", action="store_true",
                         help="Compile a scene XML once per sweep and load private copies")
     parser.add_argument("--reuse-layouts", action="store_true",
-                        help="Rebind compatible Goal predicates on a clean resident tabletop")
+                        help="Rebind compatible Goal or Spatial tasks on a clean resident tabletop")
     parser.add_argument("--fast-physics", action="store_true",
                         help="Reuse MuJoCo substep work with the validated Panda controller")
     parser.add_argument(
@@ -132,7 +136,11 @@ def main():
     if args.service_wait:
         args.adaptive_wait = True
     if args.episode_start < 0 or args.episodes <= 0 or args.episode_start + args.episodes > 50:
-        parser.error("LIBERO-Goal needs a nonempty range of initial states within 0..49")
+        parser.error("LIBERO needs a nonempty range of initial states within 0..49")
+    if args.reuse_layouts and args.suite not in ("libero_goal", "libero_spatial"):
+        parser.error("Task rebinding requires the Goal or Spatial tabletop adapter")
+    if args.suite != "libero_goal" and args.renderer != "osmesa":
+        parser.error("The experimental EGL adapter is restricted to LIBERO-Goal")
     if args.preload != "off" and (not shared or args.renderer != "osmesa" or sys.platform != "linux"):
         parser.error("Preload requires Linux, --pipeline shared and --renderer osmesa")
     if args.preload == "scene" and not args.reuse_layouts:
@@ -200,7 +208,7 @@ def main():
             EXP_RENDER_WAIT=str(args.render_wait_ms),
             EXP_EGL_SAMPLES=str(args.egl_samples),
             LP_NUM_THREADS=str(args.lp_threads),
-            EXP_SUITE="libero_goal",
+            EXP_SUITE=args.suite,
             EXP_SHARED_CATALOG="1" if shared else "0",
             EXP_SHARE_MODELS="1" if args.share_models else "0",
             EXP_REUSE_LAYOUTS="1" if args.reuse_layouts else "0",
@@ -218,7 +226,7 @@ def main():
             EXP_IMAGE_SIZE="224",
             EXP_SETTLE_STEPS="10",
             EXP_REPLAN_STEPS="8",
-            EXP_MAX_STEPS="300",
+            EXP_MAX_STEPS=str(HORIZONS[args.suite]),
             TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1",
         )
         if args.renderer == "egl":
@@ -250,7 +258,7 @@ def main():
             "--episodes",
             str(args.episodes),
             "--suite",
-            "libero_goal",
+            args.suite,
             "--benchmark",
             "libero",
             "--budget-mode",
@@ -445,7 +453,7 @@ def main():
                 json.dumps({"engine": counts, "replicas": stats}, indent=2)
             )
     summary = json.loads(
-        (out / "eval/continuous__libero_goal/summary.json").read_text()
+        (out / f"eval/continuous__{args.suite}/summary.json").read_text()
     )
     stats = json.loads((out / "stats.json").read_text())["engine"]
     timing = {

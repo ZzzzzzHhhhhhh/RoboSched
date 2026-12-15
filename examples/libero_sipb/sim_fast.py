@@ -1,4 +1,4 @@
-"""Opt-in optimizations for the pinned LIBERO-Goal evaluator.
+"""Opt-in optimizations for the pinned LIBERO evaluator.
 
 The model cache belongs to one local sweep with immutable assets. The
 stepping specialization relies on robosuite 1.4's Panda OSC call order.
@@ -21,7 +21,7 @@ def check_versions():
         raise RuntimeError(f"Unvalidated LIBERO fast path for robosuite and MuJoCo {versions}")
 
 
-def layout_key(tokens):
+def layout_key(tokens, *, movable=()):
     """Compare ordered BDDL syntax. Even a change in placement order is significant."""
     mutable = {":goal", ":language", ":obj_of_interest"}
     if not tokens or tokens[0] != "define":
@@ -31,33 +31,50 @@ def layout_key(tokens):
         if sum(group[0] == tag for group in groups) != 1:
             raise ValueError(f"Expected one {tag} declaration")
     layout = [group for group in groups if group[0] not in mutable]
+    if movable:
+        # In Spatial these predicates feed a placement sampler, not the
+        # scene constructor. Never ignore changes to fixture placement or
+        # property samplers. Rebuild placement logic on every task switch.
+        def retained(group):
+            if group[0] != ":init":
+                return group
+            return [group[0]] + [
+                p for p in group[1:]
+                if not (len(p) == 3 and p[0] in {"on", "in"} and p[1] in movable)
+            ]
+        layout = [retained(group) for group in layout]
     return hashlib.sha256(json.dumps(layout, separators=(",", ":")).encode()).hexdigest()
 
 
-class GoalLayouts:
-    """Only for the stock LIBERO-Goal tabletop with RGB cameras.
+class TabletopLayouts:
+    """Only for the stock Goal and Spatial tabletops with RGB cameras.
 
     Construction and placement use ordered fixtures, objects, regions and
     initial predicates. The stock reward evaluates parsed_problem on each
     step. Rebind the task *before* the usual full clean reset and set_init_state.
     """
 
-    def __init__(self, tasks, root):
+    def __init__(self, tasks, root, suite):
         check_versions()
         from libero.libero.envs import bddl_utils as bddl
 
         self.parser = bddl
+        self.rebuild_placement = suite == "libero_spatial"
         self.paths = []
         self.keys = []
         for task in tasks:
-            if task.problem_folder != "libero_goal":
-                raise ValueError("Goal reuse is only validated on LIBERO-Goal")
+            if task.problem_folder != suite or suite not in ("libero_goal", "libero_spatial"):
+                raise ValueError("Expected a uniform Goal or Spatial suite")
             path = str(root / task.problem_folder / task.bddl_file)
             tokens = bddl.scan_tokens(filename=path)
             if ["problem", "libero_tabletop_manipulation"] not in tokens:
                 raise ValueError("Unsupported LIBERO domain")
             self.paths.append(path)
-            self.keys.append(layout_key(tokens))
+            movable = set()
+            if self.rebuild_placement:
+                parsed = bddl.robosuite_parse_problem(path)
+                movable = {name for names in parsed["objects"].values() for name in names}
+            self.keys.append(layout_key(tokens, movable=movable))
 
     def bind(self, slot, tid, states, fallback):
         if self.keys[slot.task_id] != self.keys[tid] or not slot.clean_soft_reset:
@@ -73,6 +90,12 @@ class GoalLayouts:
         inner.bddl_file_name = path
         inner.parsed_problem = parsed
         inner.obj_of_interest = parsed["obj_of_interest"]
+        if self.rebuild_placement:
+            # Stock BDDLBaseDomain creates fresh sequential, conditional-site
+            # and conditional-object samplers. Its arena argument is unused.
+            # _add_placement_initializer appends to the property list.
+            inner.object_property_initializers = []
+            inner._setup_placement_initializer(None)
         env.language_instruction = info["language_instruction"]
         slot.lang = str(env.language_instruction or fallback)
         slot.task_id, slot.init_states = tid, states

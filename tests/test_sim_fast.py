@@ -13,6 +13,20 @@ FAST = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/libero
 
 
 class LayoutTest(unittest.TestCase):
+    def test_spatial_rebinds_only_movable_on_and_in(self):
+        scene = ["define", ["problem", "table"], [":objects", "cup", "dish"],
+                 [":goal", ["on"]], [":language", "test"], [":obj_of_interest", "cup"]]
+
+        def signature(*init):
+            return FAST["layout_key"](scene + [[":init", *init]], movable={"cup", "dish"})
+
+        a = ["on", "cup", "table"]
+        b = ["in", "cup", "cabinet"]
+        self.assertEqual(signature(a), signature(b))
+        self.assertNotEqual(signature(a), signature(b, ["open", "cabinet"]))
+        self.assertNotEqual(signature(a), signature(b, ["on", "cabinet", "table"]))
+        self.assertNotEqual(signature(a), signature(b, ["unexpected", "cup", "dish"]))
+
     def test_only_the_three_goal_fields_can_change(self):
         key = FAST["layout_key"]
         scene = ["define", ["problem", "table"], [":objects", "x", "y"], [":init", "near"]]
@@ -28,8 +42,9 @@ class LayoutTest(unittest.TestCase):
                 key(invalid)
 
     def test_bind_replaces_full_goal_and_initial_states(self):
-        cls = FAST["GoalLayouts"]
+        cls = FAST["TabletopLayouts"]
         layouts = cls.__new__(cls)
+        layouts.rebuild_placement = False
         layouts.paths = ["f0", "f1", "f2"]
         layouts.keys = ["a", "a", "b"]
         layouts.parser = Obj(

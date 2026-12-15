@@ -14,6 +14,7 @@ import socket
 import sys
 import time
 import traceback
+from collections import Counter
 from pathlib import Path
 
 _IDS = ("ROBOSCHED_WORKER_ID", "ROBOSCHED_GPU", "ROBOSCHED_SCRATCH_DIR", "ROBOSCHED_CANCEL_DIR")
@@ -91,14 +92,18 @@ def prepare(mode, root):
     before = time.monotonic()
     if mode == "scene":
         w._setup()
-        if (not w._STATE["layouts"] or len(set(w._STATE["layouts"].keys)) != 1
+        if (not w._STATE["layouts"]
                 or not w._STATE["settle_steps"] or w._STATE["reset_frames"]
                 or not w._STATE["chunk_camera"]):
-            raise ValueError("Scene preload requires one validated camera-gated layout")
+            raise ValueError("Scene preload requires a validated camera-gated layout")
+        keys = w._STATE["layouts"].keys
+        # Only the most common layout is inherited. Incompatible tasks
+        # (e.g. a different cabinet state) use the normal construction path.
+        common = Counter(keys).most_common(1)[0][0]
         original = base.MjRenderContextOffscreen
         base.MjRenderContextOffscreen = Deferred
         try:
-            slot, _ = w._get_slot(0)
+            slot, _ = w._get_slot(keys.index(common))
             if not isinstance(slot.env.env.sim._render_context_offscreen, Deferred):
                 raise RuntimeError("GL allocation before fork is not allowed")
         finally:

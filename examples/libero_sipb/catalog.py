@@ -19,7 +19,7 @@ import numpy as np
 def publish(root: Path):
     from libero.libero import benchmark
 
-    suite = benchmark.get_benchmark_dict()["libero_goal"]()
+    suite = benchmark.get_benchmark_dict()[os.environ.get("EXP_SUITE", "libero_goal")]()
     records = []
     for i in range(suite.n_tasks):
         task = suite.get_task(i)

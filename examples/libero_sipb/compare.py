@@ -30,7 +30,9 @@ def read_run(path):
     wall = float(path.with_name(path.name + ".wall").read_text().split()[0])
     require(math.isfinite(wall) and wall > 0, "Missing outer wall time")
     require(wall + 0.02 >= timing["total_s"], "Outer timer ended too early")
-    d = path / "eval/continuous__libero_goal"
+    suite = cfg["protocol"]["suite"]
+    require(suite == args.get("suite", "libero_goal"), "Suite mismatch")
+    d = path / f"eval/continuous__{suite}"
     summary = json.loads((d / "summary.json").read_text())
     expected = "central_fifo" if rule == "fifo" else "worker_affinity"
     require(summary["policy"] == expected, "Scheduling policy mismatch")

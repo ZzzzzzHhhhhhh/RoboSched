@@ -1,4 +1,4 @@
-"""RoboSched persistent-cmd LIBERO-Goal worker talking to GrootSIPB SHM server."""
+"""RoboSched persistent-cmd LIBERO worker talking to GrootSIPB SHM server."""
 
 from __future__ import annotations
 
@@ -106,6 +106,7 @@ class _TaskSlot:
         image_size: int,
     ) -> None:
         self.task_id = task_id
+        self.group = f"task-{task_id:04d}"
         self.env = env
         self.init_states = init_states
         self.lang = lang
@@ -180,8 +181,8 @@ def _setup() -> None:
         renderer.configure_worker()
     suite_name = os.environ.get("EXP_SUITE", "libero_goal")
     sock_dir = Path(os.environ["EXP_SOCK_DIR"])
-    if suite_name != "libero_goal":
-        raise ValueError("This adapter is restricted to LIBERO-Goal")
+    if suite_name not in {"libero_goal", "libero_spatial", "libero_object", "libero_10"}:
+        raise ValueError("Unsupported LIBERO suite")
     if os.environ.get("EXP_SHARE_MODELS") == "1":
         _STATE["models"] = sim_fast.install_sweep_models(sock_dir)
     elif os.environ.get("ROBOSCHED_LIBERO_MJCF_CACHE") == "1":
@@ -214,7 +215,7 @@ def _setup() -> None:
     if os.environ.get("EXP_REUSE_LAYOUTS") == "1":
         if not clean_soft_reset or os.environ.get("EXP_SINGLE_BUILD") != "1":
             raise ValueError("Layout reuse requires a persistent clean simulator")
-        layouts = sim_fast.GoalLayouts(tasks, bddl_root)
+        layouts = sim_fast.TabletopLayouts(tasks, bddl_root, suite_name)
 
     _STATE.update(
         suite_name=suite_name,

@@ -6,14 +6,64 @@ import argparse
 import hashlib
 import json
 import math
+from collections import Counter
 from pathlib import Path
 
+from robosched.backends.command import parse_task_list
 from robosched.cli.pairs import audit_pairs
 
 
 def require(cond, reason):
     if not cond:
         raise ValueError(reason)
+
+
+def check_items(manifest, args, protocol):
+    """Two equally incomplete runs can agree. Recreate the requested product."""
+    start = args.get("episode_start", 0)
+    tasks = parse_task_list(args["tasks"])
+    checkpoints = manifest["checkpoints"]
+    require(manifest["suite"] == protocol["suite"]
+            and start == protocol.get("episode_start", 0)
+            and args["seed"] == protocol["seed"]
+            and len(tasks) == len(set(tasks))
+            and 0 <= start < start + args["episodes"] <= 50
+            and len(set(checkpoints)) == len(checkpoints)
+            and [manifest["checkpoint_paths"][k] for k in checkpoints] == args["checkpoints"],
+            "Inconsistent task, checkpoint, seed or episode range")
+    expected = {(ck, task, ep) for ck in checkpoints for task in tasks
+                for ep in range(start, start + args["episodes"])}
+    items = manifest["items"]
+    require(len(items) == len(expected) == manifest["total_records"], "Incorrect manifest size")
+    for item in items:
+        payload = item["payload"]
+        key = item["checkpoint_id"], payload["task"], payload["episode"]
+        require(key in expected and item["expected_results"] == 1
+                and item["group_id"] == key[1]
+                and item["env_seed"] == payload["seed"] == key[2],
+                "Missing, repeated or mis-seeded episode")
+        expected.remove(key)
+
+
+def check_batches(server, width):
+    """Check chronological service spans and the histogram, including partial traces."""
+    histogram = {int(b): n for b, n in server["batch_histogram"].items()}
+    require(all(1 <= b <= width and type(n) is int and n > 0 for b, n in histogram.items())
+            and sum(histogram.values()) == server["batches"]
+            and sum(b*n for b, n in histogram.items()) == server["requests"],
+            "Inconsistent service histogram")
+    if "batch_timing" not in server:
+        return
+    # Long-running services keep only the latest 20,000 batches.
+    trace = server["batch_timing"]
+    require(len(trace) == min(server["batches"], 20_000), "Truncated batch trace")
+    prev = 0.0
+    for arrival, opened, begin, finish, b in trace:
+        require(0 <= arrival <= opened <= begin <= finish and prev <= opened
+                and math.isfinite(finish) and type(b) is int and histogram.get(b, 0) > 0,
+                "Invalid or overlapping batch trace")
+        histogram[b] -= 1
+        prev = finish
 
 
 def read_run(path):
@@ -38,6 +88,7 @@ def read_run(path):
     require(summary["policy"] == expected, "Scheduling policy mismatch")
     manifest = json.loads((d / "manifest.json").read_text())
     digest = manifest.pop("sha256")
+    check_items(manifest, args, cfg["protocol"])
     require(
         digest
         == summary["manifest_sha256"]
@@ -74,6 +125,7 @@ def read_run(path):
         json.loads(x)["result"]
         for x in (d / "completed.jsonl").read_text().splitlines()
     ]
+    require(all(len(row["records"]) == 1 for row in rows), "Expected one record per lease")
     metrics = [row["records"][0]["metrics"] for row in rows]
     pool = {}
     if args.get("preload", "off") != "off":
@@ -92,6 +144,13 @@ def read_run(path):
                 and 0 < rs["max_batch_size_seen"] <= args["render_batch"],
                 "Render service accounting mismatch")
     queries = {row["item_id"]: m["queries"] for row, m in zip(rows, metrics)}
+    proto = cfg["protocol"]
+    require(all(
+        0 < rec["steps"] <= rec["max_steps"] == proto["max_steps"]
+        and (rec["success"] or rec["steps"] == rec["max_steps"])
+        and rec["metrics"]["queries"] == math.ceil(rec["steps"] / proto["horizon"])
+        for row in rows for rec in row["records"]
+    ), "Short episode or wrong policy cadence")
     require(
         len(rows)
         == len(queries)
@@ -131,8 +190,12 @@ def read_run(path):
         )
     lanes = stats.get("replicas", [stats])
     require(len(lanes) == args.get("replicas", 1), "Replica count mismatch")
+    require(sum(r["server"]["requests"] for r in lanes) == valid
+            and sum(r["server"]["batches"] for r in lanes) == eng["calls"],
+            "Replica totals disagree")
     for lane in lanes:
         srv = lane["server"]
+        check_batches(srv, args["batch"])
         require(
             srv["current_checkpoint"] == args["checkpoints"][-1], "Wrong checkpoint"
         )
@@ -169,7 +232,8 @@ def read_run(path):
     )
 
 
-def compare(reference: Path, candidate: Path, *, include_pipeline=False, include_simulation=False):
+def compare(reference: Path, candidate: Path, *, include_pipeline=False, include_simulation=False,
+            include_wait=False):
     a, left, q1, ref = read_run(reference)
     b, right, q2, new = read_run(candidate)
     if include_pipeline:
@@ -178,6 +242,10 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
         for cfg in (a, b):
             cfg["args"].pop("pipeline", None)
             cfg["args"].pop("single_build", None)
+    if include_wait:
+        for cfg in (a, b):
+            for flag in ("service_wait", "adaptive_wait", "wait_ms"):
+                cfg["args"].pop(flag, None)
     if include_simulation:
         # The rasterizer and sample count remain part of the strict protocol.
         for cfg in (a, b):
@@ -201,6 +269,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument(
+        "--include-wait", action="store_true",
+        help="Compare collection window settings at fixed batch shape and worker count",
+    )
+    parser.add_argument(
         "--include-simulation",
         action="store_true",
         help="Compare simulation optimizations under the same image and policy protocol",
@@ -220,6 +292,7 @@ if __name__ == "__main__":
                     args.candidate,
                     include_pipeline=args.include_pipeline,
                     include_simulation=args.include_simulation,
+                    include_wait=args.include_wait,
                 ),
                 indent=2,
             )

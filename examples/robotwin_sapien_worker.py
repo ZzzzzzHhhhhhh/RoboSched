@@ -7,8 +7,8 @@ hardcoded paths or modifying policy internals:
      (eliminates repeated cold URDF/shader/cuRobo setup while releasing per-episode scenes).
   2. Chunk-boundary multi-camera Vulkan observation gating (`--chunk-camera`), skipping
      redundant intermediate `get_obs()` renders during open-loop action chunk execution.
-  3. Zero-copy POSIX shared-memory micro-batching via `MicroBatchPolicyClient` +
-     optional per-episode trajectory auditing via `ctx.trajectory_digest()`.
+  3. POSIX shared-memory micro-batching via `MicroBatchPolicyClient` and
+     auditing at policy requests and applied qpos action boundaries.
 
 Example:
   export ROBOTWIN_ROOT=/path/to/RoboTwin
@@ -31,6 +31,41 @@ from typing import Any
 
 from robosched.serving.microbatch import MicroBatchPolicyClient
 from robosched.worker import EpisodeContext, run_worker_loop
+
+
+STATE_SCHEMA = "sapien-physx-and-poses-v1"
+
+
+def _record_physics(digest, env, step: int, success: bool) -> None:
+    """Record the exposed solver and entity poses, including at reset.
+
+    pack_poses alone misses a velocity change at fixed pose. Success and
+    counters alone cannot distinguish two failed episodes. Do not substitute
+    either for PhysX when running a different version of SAPIEN.
+    """
+    scene = env.scene
+    try:
+        physics = scene.physx_system.pack()
+        poses = scene.pack_poses()
+    except (AttributeError, NotImplementedError) as exc:
+        raise RuntimeError("RoboTwin auditing requires SAPIEN 3 PhysX and pose snapshots") from exc
+    for data in (physics, poses):
+        if not isinstance(data, (bytes, bytearray, memoryview)) or not len(data):
+            raise ValueError("Missing or unsupported SAPIEN state snapshot")
+    digest.record_state(STATE_SCHEMA, step, success, physics, poses)
+
+
+def _action_chunk(values, width: int):
+    """Reject missing, extra or nonfinite joints before sending qpos to PhysX."""
+    import numpy as np
+
+    chunk = np.asarray(values, dtype=np.float32)
+    if chunk.ndim == 1:
+        chunk = chunk[None, :]
+    if (width <= 0 or chunk.ndim != 2 or not chunk.shape[0]
+            or chunk.shape[1] != width or not np.isfinite(chunk).all()):
+        raise ValueError(f"Expected nonempty finite qpos actions of width {width}, got {chunk.shape}")
+    return chunk
 
 
 def _load_task_config(robotwin_root: Path, task_config: str) -> dict[str, Any]:
@@ -124,13 +159,14 @@ def main() -> None:
     ap.add_argument("--max-steps", type=int, default=40)
     ap.add_argument("--seed-base", type=int, default=100000)
     args = ap.parse_args()
+    if min(args.max_steps, args.chunk_horizon) <= 0:
+        ap.error("max-steps and chunk-horizon must be positive")
 
     robotwin_root = args.robotwin_root.resolve()
+    args.sock = args.sock.resolve()
     if str(robotwin_root) not in sys.path:
         sys.path.insert(0, str(robotwin_root))
     os.chdir(robotwin_root)
-
-    import numpy as np
 
     base_cfg = _load_task_config(robotwin_root, args.task_config)
     state: dict[str, Any] = {"client": None, "envs": {}}
@@ -156,7 +192,9 @@ def main() -> None:
     def eval_episode(ctx: EpisodeContext) -> dict[str, Any]:
         task_name = str(ctx.task)
         ep_idx = int(ctx.episode)
-        max_steps = int(ctx.max_steps or args.max_steps)
+        max_steps = int(args.max_steps if ctx.max_steps is None else ctx.max_steps)
+        if max_steps <= 0:
+            raise ValueError("Episode limit must be positive")
         seed = args.seed_base + ep_idx
 
         t_setup0 = time.perf_counter()
@@ -185,6 +223,11 @@ def main() -> None:
         cancelled = False
 
         try:
+            if getattr(env, "step_lim", None) is not None:
+                max_steps = min(max_steps, int(env.step_lim))
+            if max_steps <= 0 or env.take_action_cnt != 0 or env.eval_success:
+                raise ValueError("RoboTwin did not reset to an executable state")
+            _record_physics(digest, env, 0, False)
             t0 = time.perf_counter()
             obs = env.get_obs()
             obs_s += time.perf_counter() - t0
@@ -196,7 +239,7 @@ def main() -> None:
                     break
 
                 head, wrist, prop = _extract_images_and_state(obs)
-                digest.record_input(head, wrist, prop, prompt)
+                digest.record_input(head, wrist, prop, prompt, ctx.item_id, ctx.policy_seed, steps_done)
 
                 t_pol0 = time.perf_counter()
                 resp = state["client"].act(
@@ -213,25 +256,18 @@ def main() -> None:
                 policy_s += time.perf_counter() - t_pol0
                 queries += 1
 
-                raw_act = np.asarray(resp["action"], dtype=np.float32)
-                if raw_act.ndim == 1:
-                    raw_act = raw_act[None, :]
+                raw_act = _action_chunk(resp["action"], prop.size)
                 n_sub = min(args.chunk_horizon, raw_act.shape[0], max_steps - steps_done)
 
                 for j in range(n_sub):
                     step_act = raw_act[j]
-                    if step_act.size < prop.size:
-                        padded = np.zeros_like(prop)
-                        padded[: step_act.size] = step_act
-                        step_act = padded
-                    elif step_act.size > prop.size:
-                        step_act = step_act[: prop.size]
-                    digest.record_action(step_act)
-
                     t_sim0 = time.perf_counter()
                     env.take_action(step_act.tolist(), action_type="qpos")
                     sim_s += time.perf_counter() - t_sim0
                     steps_done += 1
+                    if env.take_action_cnt != steps_done:
+                        raise RuntimeError("RoboTwin skipped or repeated an action")
+                    digest.record_action(step_act)
 
                     need_obs = (not args.chunk_camera) or (j == n_sub - 1)
                     if need_obs:
@@ -240,8 +276,8 @@ def main() -> None:
                         obs_s += time.perf_counter() - t_obs0
                         obs_calls += 1
 
-                    done = bool(env.check_success())
-                    digest.record_state(steps_done, done)
+                    done = bool(env.eval_success or env.check_success())
+                    _record_physics(digest, env, steps_done, done)
                     if done:
                         success = True
                         break
@@ -273,7 +309,11 @@ def main() -> None:
                 "obs_calls": obs_calls,
                 "queries": queries,
             },
-            "metadata": digest.to_metadata(),
+            "metadata": digest.to_metadata({
+                "robotwin_state_schema": STATE_SCHEMA,
+                "robotwin_state_samples": steps_done + 1,
+                "robotwin_seed": seed,
+            }),
         }
 
     run_worker_loop(

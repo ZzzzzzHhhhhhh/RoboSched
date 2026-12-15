@@ -24,7 +24,7 @@ def validate(rows):
     options = {"name", "suite", "partition", "episode_start", "episodes", "tasks",
                "scheduler", "workers", "preload", "simulation", "wait_ms", "cycle_wait_ms",
                "sim_slots", "sim_order", "period_wait_ms", "routing", "mesh_passes", "lp_threads",
-               "input_stage", "controller", "batch_order"}
+               "input_stage", "controller", "batch_order", "worker_nice"}
     require(type(rows) is list and rows, "Expected a nonempty list of jobs")
     names = set()
     for row in rows:
@@ -49,6 +49,9 @@ def validate(rows):
             require(type(row["workers"]) is int and row["workers"] > 0, "Invalid worker count")
         if "lp_threads" in row:
             require(type(row["lp_threads"]) is int and row["lp_threads"] >= 0, "Invalid thread count")
+        if "worker_nice" in row:
+            require(type(row["worker_nice"]) is int and 0 <= row["worker_nice"] <= 19,
+                    "Invalid worker nice increment")
         if "routing" in row:
             require(row["routing"] in ("fixed", "finish"), "Unknown replica routing")
         if "mesh_passes" in row:

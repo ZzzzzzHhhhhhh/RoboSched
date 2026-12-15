@@ -26,11 +26,14 @@ def normalize(recipes):
 
     require(type(recipes) is list and len(recipes) >= 2, "Supply a reference and at least one candidate")
     entries = []
+    defaults = DEFAULTS.copy()
+    if any(isinstance(r, dict) and "worker_nice" in r for r in recipes):
+        defaults["worker_nice"] = 0
     for r in recipes:
-        require(type(r) is dict and FIELDS <= r.keys() <= FIELDS | DEFAULTS.keys(), "Unexpected recipe keys")
+        require(type(r) is dict and FIELDS <= r.keys() <= FIELDS | defaults.keys(), "Unexpected recipe keys")
         require(isinstance(r["name"], str) and re.fullmatch("[A-Za-z][A-Za-z0-9_-]{0,43}", r["name"]),
                 "Unsafe or invalid recipe name")
-        row = DEFAULTS | r
+        row = defaults | r
         require(row["scheduler"] in ("fifo", *AFFINITY_TAILS), "Invalid scheduler")
         require(row["mesh_passes"] in ("combined", "separate"), "Only combined and separate are eligible")
         require(row["simulation"] == "optimized" or
@@ -47,7 +50,7 @@ def normalize(recipes):
 
 
 def signature(item):
-    return tuple(item[k] for k in OPTIONS)
+    return tuple(item[k] for k in OPTIONS) + (item.get("worker_nice", 0),)
 
 
 def plan(recipes, start, episodes, rounds):
@@ -104,6 +107,8 @@ def rank(recipes, blocks, tolerance_pct=0.0):
     chosen = min(eligible, key=lambda r: (r["cpu_s"], r["seconds"], r["index"]))
     entry = entries[chosen["index"]]
     flags = [v for k in OPTIONS for v in ("--"+k.replace("_", "-"), str(entry[k]))]
+    if "worker_nice" in entry:
+        flags.extend(["--worker-nice", str(entry["worker_nice"])])
     return dict(reference=names[0], selected=chosen["name"], recipe=entry, recommended_flags=flags,
                 time_margin_pct=tolerance_pct, candidates=rows)
 
@@ -136,6 +141,8 @@ def summarize(folder: Path, recipes, tolerance_pct=0.0):
             require(args.pop(k) == v, "Simulation profile mismatch")
         for k in ("workers", *DEFAULTS):
             args.pop(k)
+        if "worker_nice" in entries[0]:
+            args.pop("worker_nice")
         pair = args.pop("pass_library"), args.pop("pass_sha256")
         if values["mesh_passes"] == "separate":
             require(all(pair) and library in (None, pair), "Use a single identified pass library")

@@ -30,7 +30,16 @@ def describe(path, run):
     for spec in meta["items"]:
         groups[spec["suite_id"]].append(queries[spec["item_id"]])
     require(len(meta["checkpoints"]) == 1, "Separate checkpoint load intervals first")
-    events = sorted(json.loads(x)["t_s"] for x in (folder / "completed.jsonl").read_text().splitlines())
+    entries = list(map(json.loads, (folder / "completed.jsonl").read_text().splitlines()))
+    events = sorted(e["t_s"] for e in entries)
+    cpu = {}
+    if "worker_nice" in cfg["args"]:
+        thread = json.loads((path / "stats.json").read_text())["server"]["batch_cpu"]
+        cpu = dict(batch_thread_cpu_s=thread["cpu_ns"] / 1e9,
+                   batch_thread_preemptions=thread["involuntary"],
+                   batch_thread_voluntary=thread["voluntary"],
+                   episode_process_cpu_s=sum(e["result"]["metadata"]["robosched_worker_cpu"]["cpu_ns"]
+                                             for e in entries) / 1e9)
     n = cfg["args"]["batch"]
     return dict(
         before_open_s=clock.before, idle_s=clock.idle, collect_s=clock.collect,
@@ -40,6 +49,7 @@ def describe(path, run):
         staged_calls_floor=sum(chain_slots(q, n) for q in groups.values()),
         longest_chain=max(queries.values()), first_result_s=events[0],
         tail_after_all_but_batch_s=(events[-1] - events[-1 - n] if len(events) > n else None),
+        **cpu,
     )
 
 

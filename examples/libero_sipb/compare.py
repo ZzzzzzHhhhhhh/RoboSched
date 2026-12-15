@@ -6,7 +6,6 @@ import argparse
 import hashlib
 import json
 import math
-from collections import Counter
 from pathlib import Path
 
 from robosched.backends.command import parse_task_list
@@ -166,6 +165,31 @@ def check_threads(args, proto, rows):
             type(r["metadata"].get("robosched_lp_threads")) is int
             and r["metadata"]["robosched_lp_threads"] == count for r in rows),
             "Worker thread settings differ from plan")
+    if ("worker_nice" in args or "base_nice" in args
+            or any("robosched_worker_cpu" in r["metadata"] for r in rows)):
+        base, step = args.get("base_nice"), args.get("worker_nice")
+        require(type(base) is int and type(step) is int and -20 <= base <= 19
+                and 0 <= step <= 19 and base + step <= 19, "Invalid worker CPU priority")
+        for row in rows:
+            obs = row["metadata"].get("robosched_worker_cpu")
+            require(isinstance(obs, dict) and type(obs.get("nice")) is int
+                    and obs["nice"] == base + step and type(obs.get("cpu_ns")) is int
+                    and obs["cpu_ns"] > 0, "Unexpected simulator priority or CPU time")
+
+
+def check_batch_cpu(args, server):
+    if "worker_nice" not in args and "batch_cpu" not in server:
+        return
+    cpu, n = server.get("batch_cpu"), server["batches"]
+    require(isinstance(cpu, dict) and cpu.get("calls") == n
+            and type(cpu.get("cpu_ns")) is int and (cpu["cpu_ns"] > 0 if n else cpu["cpu_ns"] == 0)
+            and cpu.get("nice") == (args.get("base_nice") if n else None)
+            and all(type(cpu.get(k)) is int and cpu[k] >= 0 for k in ("voluntary", "involuntary")),
+            "Unexpected batch thread priority, switch counts or CPU time")
+    trace = server["batch_timing"]
+    if len(trace) == n:
+        require(cpu["cpu_ns"] * 1e-9 <= sum(r[3]-r[2] for r in trace)+2e-6*n+0.001,
+                "Batch thread CPU exceeds measured service spans")
 
 
 def check_control(mode, metrics, steps):
@@ -513,6 +537,7 @@ def read_run(path):
         if "policy_cpus" in args:
             require(lane["cpus"] == cfg["placement"]["policy"], "Policy CPU placement mismatch")
         check_batches(srv, args["batch"])
+        check_batch_cpu(args, srv)
         check_stages(args, srv)
         order = args.get("batch_order", "fifo")
         if order == "fifo":
@@ -619,6 +644,8 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
         for cfg, result in ((a, ref), (b, new)):
             require(cfg["args"]["renderer"] == "osmesa", "Thread comparisons require OSMesa")
             result["lp_threads"] = cfg["args"].pop("lp_threads")
+            if "worker_nice" in cfg["args"]:
+                result["worker_nice"] = cfg["args"].pop("worker_nice")
     if include_devices:
         from robosched.serving.routing import policy_devices
 
@@ -664,6 +691,8 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
         "matched": audit["trajectory_pairs"],
         **({"worker_count_changed": ref["workers"] != new["workers"]} if include_workers else {}),
         **({"render_threads_changed": ref["lp_threads"] != new["lp_threads"]} if include_threads else {}),
+        **({"worker_priority_changed": ref["worker_nice"] != new["worker_nice"]}
+           if include_threads and "worker_nice" in ref else {}),
         **({"policy_devices_changed": ref["policy_devices"] != new["policy_devices"]} if include_devices else {}),
         "reference": ref,
         "candidate": new,
@@ -680,7 +709,7 @@ if __name__ == "__main__":
     parser.add_argument("--include-routing", action="store_true",
                         help="Compare per-worker and per-request replica selection")
     parser.add_argument("--include-threads", action="store_true",
-                        help="Allow different LP_NUM_THREADS within the same CPU set")
+                        help="Allow different LP_NUM_THREADS or worker priority within the same CPU set")
     parser.add_argument("--include-workers", action="store_true",
                         help="Allow different simulator counts on the same CPU set and GPU")
     parser.add_argument("--include-placement", action="store_true",

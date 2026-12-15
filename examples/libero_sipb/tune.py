@@ -191,7 +191,7 @@ def main():
                     "--out", "--preload", "--fresh-reset", "--reuse-layouts", "--cull-meshes",
                     "--share-models", "--fast-physics", "--reference-runtime", "--single-build"}
         if recipe_list:
-            reserved.update("--"+key.replace("_", "-") for key in recipes.DEFAULTS)
+            reserved.update("--"+key.replace("_", "-") for key in (*recipes.DEFAULTS, "worker_nice"))
             shared = {v.split("=")[0] for v in common}
             require("--fingerprint-assets" in shared, "Recipe selection requires --fingerprint-assets")
             if any(r["mesh_passes"] == "separate" for r in recipe_list):

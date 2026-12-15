@@ -480,6 +480,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
         raise RuntimeError("Episode checkpoint differs from the worker's active lease")
 
     t_ep0 = time.perf_counter()
+    cpu_start_ns = time.process_time_ns()
     ep_idx = int(ctx.episode)
     suite_name = _STATE["suite_name"]
     if suite_name == "libero_all":
@@ -675,6 +676,8 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
         },
         "metadata": {
             "robosched_cpus": sorted(os.sched_getaffinity(0)),
+            "robosched_worker_cpu": {"nice": os.getpriority(os.PRIO_PROCESS, 0),
+                                     "cpu_ns": time.process_time_ns() - cpu_start_ns},
             "robosched_runtime": _runtime(),
             "robosched_lp_threads": int(os.environ["LP_NUM_THREADS"]),
             "robosched_pass_sha256": getattr(_STATE.get("pass_renderer"), "digest", None),

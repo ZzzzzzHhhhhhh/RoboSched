@@ -65,6 +65,14 @@ def cpu_masks(cpus, policy_cpus):
     return cpus[:-policy_cpus], cpus[-policy_cpus:]
 
 
+def background_workers(base, increment):
+    """Lower only the simulator pool's CPU priority. Leave the caller untouched."""
+    if (type(base) is not int or not -20 <= base <= 19 or type(increment) is not int
+            or not 0 <= increment <= 19 or base + increment > 19):
+        raise ValueError("Use a nonnegative worker nice increment, up to an effective nice value of 19")
+    return ["nice", "-n", str(increment)] if increment else []
+
+
 def cpu_seconds():
     """Benchmark driver and reaped descendants on this Linux host."""
     import resource
@@ -200,6 +208,8 @@ def main(argv=None, *, session=None):
                         help="LP_NUM_THREADS per OSMesa context. Zero runs llvmpipe without a thread pool")
     parser.add_argument("--policy-cpus", type=int, default=0,
                         help="Pin the service to the last N CPUs within taskset and simulation to the rest")
+    parser.add_argument("--worker-nice", type=int, default=0,
+                        help="Lower OSMesa worker CPU priority by N nice levels within the existing CPU mask")
     parser.add_argument("--sim-slots", type=int, default=0,
                         help="Concurrent post-policy action chunks, 0 releases every reply immediately")
     parser.add_argument("--sim-order", choices=("fcfs", "caas", "tail"), default="fcfs",
@@ -291,6 +301,10 @@ def main(argv=None, *, session=None):
     allowed = sorted(os.sched_getaffinity(0))
     try:
         sim_cpus, policy_cpus = cpu_masks(allowed, args.policy_cpus)
+        args.base_nice = os.getpriority(os.PRIO_PROCESS, 0)
+        background = background_workers(args.base_nice, args.worker_nice)
+        if background and (sys.platform != "linux" or args.renderer != "osmesa" or args.render_batch):
+            raise ValueError("Worker priority requires Linux OSMesa")
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -477,7 +491,10 @@ def main(argv=None, *, session=None):
                 "ICD": {"library_path": "libEGL_nvidia.so.0"},
             }))
             sim_env.setdefault("__EGL_VENDOR_LIBRARY_FILENAMES", str(vendor))
-        worker = "exec " + shlex.join([sys.executable, "-u", str(HERE / "worker_libero.py")])
+        # With preloading, the process launched by this string only attaches
+        # the pipes. The actual simulators inherit priority from preload.py.
+        prefix = background if args.preload == "off" else []
+        worker = "exec " + shlex.join([*prefix, sys.executable, "-u", str(HERE / "worker_libero.py")])
         work = ["--tasks", args.tasks]
         if args.episode_start or combined:
             path = out / "items.jsonl"
@@ -560,7 +577,8 @@ def main(argv=None, *, session=None):
                 )
             elif args.preload != "off":
                 auxiliary = subprocess.Popen(
-                    pinned(sim_cpus, [sys.executable, "-u", str(HERE / "preload.py"), args.preload, str(out / "pool.json")]),
+                    pinned(sim_cpus, [*background, sys.executable, "-u", str(HERE / "preload.py"),
+                                      args.preload, str(out / "pool.json")]),
                     env=dict(sim_env, CUDA_VISIBLE_DEVICES="", ROBOSCHED_GPU=str(args.gpu),
                              ROBOSCHED_WORKER_ID="0"),
                     stdin=subprocess.DEVNULL,

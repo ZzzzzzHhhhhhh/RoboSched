@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import queue
 import socket
@@ -43,6 +42,43 @@ from .remaining import RemainingQueue
 from .turns import SimulationWindow
 
 _HDR = struct.Struct("!I")
+
+
+class ServiceCPU:
+    """CPU time and preemptions of the batch thread *inside* the service span.
+
+    Other threads, input lookahead and client work are excluded. The wall
+    residual includes I/O, synchronization and scheduling delays. It is
+    neither GPU work nor a direct measure of time waiting for a CPU.
+    """
+    def __init__(self):
+        try:
+            import resource
+
+            self._usage = resource.getrusage
+            self._scope = resource.RUSAGE_THREAD
+        except (ImportError, AttributeError):
+            self._usage = None
+        self.calls = self.ns = self.voluntary = self.involuntary = 0
+        self.nice = None
+
+    def sample(self):
+        other = self._usage(self._scope) if self._usage else None
+        return time.thread_time_ns(), other
+
+    def record(self, start, end):
+        self.calls += 1
+        self.ns += end[0] - start[0]
+        if self._usage:
+            self.voluntary += end[1].ru_nvcsw - start[1].ru_nvcsw
+            self.involuntary += end[1].ru_nivcsw - start[1].ru_nivcsw
+        if self.calls == 1 and hasattr(os, "getpriority"):
+            self.nice = os.getpriority(os.PRIO_PROCESS, 0)
+
+    def stats(self):
+        return dict(calls=self.calls, cpu_ns=self.ns, nice=self.nice,
+                    voluntary=self.voluntary if self._usage else None,
+                    involuntary=self.involuntary if self._usage else None)
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -402,6 +438,7 @@ class MicroBatchPolicyServer:
             raise ValueError("Simulation slots require a single request class and ordinary collection")
         self._turns = SimulationWindow(sim_slots, sim_order, self.max_batch_size) if sim_slots else None
         self._timing = deque(maxlen=20000) if record_timing else None
+        self._batch_cpu = ServiceCPU() if record_timing and hasattr(time, "thread_time_ns") else None
         self._collect_s = 0.0
         self._prediction_batches = 0
 
@@ -548,6 +585,8 @@ class MicroBatchPolicyServer:
 
             t0 = time.monotonic()
             try:
+                if self._batch_cpu:
+                    cpu_begin = self._batch_cpu.sample()
                 real_b = len(batch)
                 obs_list = [p.obs for p in batch]
                 pad_n = (self.max_batch_size - real_b) if (self.canonical_batch and real_b < self.max_batch_size) else 0
@@ -569,6 +608,8 @@ class MicroBatchPolicyServer:
                         f"act_batch_fn returned {len(outputs)} outputs for batch of {expected_n}"
                     )
                 outputs = outputs[:real_b]
+                if self._batch_cpu:
+                    cpu_end = self._batch_cpu.sample()
                 finish = time.monotonic()
                 dt_ms = (finish - t0) * 1000.0
                 b_len = real_b
@@ -582,6 +623,8 @@ class MicroBatchPolicyServer:
                     if self._timing is not None:
                         self._timing.append([round(first.arrived, 6), round(opened, 6),
                                              round(t0, 6), round(finish, 6), b_len])
+                    if self._batch_cpu:
+                        self._batch_cpu.record(cpu_begin, cpu_end)
                     self._batches += 1
                     batch_id = self._batches
                     self._requests += b_len
@@ -805,6 +848,7 @@ class MicroBatchPolicyServer:
             p95_ms = ms[int(0.95 * (len(ms) - 1))] if ms else 0.0
             return {
                 "batches": self._batches,
+                **({"batch_cpu": self._batch_cpu.stats()} if self._batch_cpu else {}),
                 **({"input_stages": self._ahead.stats()} if self._ahead else {}),
                 **({"request_order": self._priority.stats()} if self._priority is not None else {}),
                 "adaptive_wait": self._window is not None,

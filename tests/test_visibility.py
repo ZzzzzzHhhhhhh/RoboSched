@@ -156,6 +156,25 @@ class VisibleTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_mesh_passes(args, [row])
 
+    def test_old_adapter_cannot_filter_clipped_meshes(self):
+        import hashlib
+        import os
+        from unittest.mock import Mock
+
+        implementation = Path(__file__).resolve().parents[1] / "examples/libero_sipb/mesa_pass.py"
+        adapter = runpy.run_path(str(implementation))["MesaPass"]
+        old = Obj(rs_pass_version=Mock(return_value=323), rs_draw=Mock(), rs_draw_sampled=Mock())
+        mj = Obj(__version__="3.2.3", mj_version=lambda: 323)
+        sha = hashlib.sha256(implementation.read_bytes()).hexdigest()
+        with patch("ctypes.CDLL", return_value=old), patch.object(sys, "platform", "linux"), \
+                patch.dict(os.environ, MUJOCO_GL="osmesa"):
+            adapter(implementation, sha, mj)
+            with self.assertRaisesRegex(RuntimeError, "clip guard"):
+                adapter(implementation, sha, mj, sampled=True)
+            old.rs_draw_interior = Mock()
+            renderer = adapter(implementation, sha, mj, sampled=True)
+            self.assertIs(renderer.sample, old.rs_draw_interior)
+
     def test_native_indexer_protects_mesh_shapes_and_ranges(self):
         import numpy as np
 

@@ -86,7 +86,7 @@ int rs_draw(int w, int h, int n, int capacity, int base_mesh, int buffer_w,
 // Optional second entry point keeps rs_draw's ABI intact for per-pass builds.
 // Geometry storage and the output counters belong to the synchronous caller.
 __attribute__((visibility("default")))
-int rs_draw_sampled(int w, int h, int n, int capacity, int base_mesh, int buffer_w,
+int rs_draw_interior(int w, int h, int n, int capacity, int base_mesh, int buffer_w,
                     const void* flags, const void* tr, const void* rotation,
                     const void* fog, const void* auxw, const void* auxh,
                     const unsigned char* mask, const Indexed* items, int count,

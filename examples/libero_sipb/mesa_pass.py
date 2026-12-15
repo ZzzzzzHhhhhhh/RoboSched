@@ -84,7 +84,12 @@ class MesaPass:
         self.fn.restype = ctypes.c_int
         self.sampled = sampled
         if sampled:
-            self.sample = self.lib.rs_draw_sampled
+            # Earlier experimental builds filtered clipped meshes and
+            # changed a few pixels. Never silently load that entry point.
+            try:
+                self.sample = self.lib.rs_draw_interior
+            except AttributeError as exc:
+                raise RuntimeError("Rebuild the OSMesa adapter with the full mesh clip guard") from exc
             self.sample.argtypes = self.fn.argtypes + [ctypes.POINTER(_Mesh), ctypes.c_int,
                                                         ctypes.POINTER(ctypes.c_int64)]
             self.sample.restype = ctypes.c_int

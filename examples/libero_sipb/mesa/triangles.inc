@@ -87,7 +87,6 @@ static inline float high(float a, float b) { return a > b ? a : b; }
 static inline int keep(const Pixel* p, const unsigned* i, int front, int w,
                        int h, float samples[4][2]) {
   Pixel a = p[i[0]], b = p[i[1]], c = p[i[2]];
-  if (a.x == 1e8f || b.x == 1e8f || c.x == 1e8f) return 1;
   float x0 = low(a.x, low(b.x, c.x)) - E;
   if (x0 > w) return 0;
   float x1 = high(a.x, high(b.x, c.x)) + E;
@@ -134,6 +133,9 @@ static void rs_list(int base, int dataid) {
   }
   const Indexed* m = table + dataid / 2;
   const Corner* c = m->corners;
+  // Account for the whole call even when the original list is required.
+  corners_seen += m->size;
+  corners_kept += m->size;
   int vp[4], face, cm, ns;
   float view[16], proj[16], samples[4][2];
   // The outer call has established a compatibility context with no VBO
@@ -142,7 +144,8 @@ static void rs_list(int base, int dataid) {
   glGetIntegerv(GL_FRONT_FACE, &face);
   glGetIntegerv(GL_CULL_FACE_MODE, &cm);
   glGetIntegerv(GL_SAMPLES, &ns);
-  if (ns != 4 || !glIsEnabled(GL_MULTISAMPLE) || vp[0] || vp[1] ||
+  if (ns != 4 || !glIsEnabled(GL_MULTISAMPLE) || glIsEnabled(GL_CLIP_PLANE0) ||
+      vp[0] || vp[1] ||
       vp[2] != 224 || vp[3] != 224) {
     glCallList(base + dataid);
     return;
@@ -164,24 +167,24 @@ static void rs_list(int base, int dataid) {
     }
   Pixel* p = malloc(sizeof(Pixel) * m->count);
   unsigned* kept = malloc(sizeof(unsigned) * m->size);
-  if (!p || !kept) {
-    free(p);
-    free(kept);
-    glCallList(base + dataid);
-    return;
-  }
+  if (!p || !kept) goto original;
+  // llvmpipe can choose a different setup path when *any* vertex in a
+  // submission needs clipping. Deleting an invisible face can then change
+  // another face's rasterization. Preserve the entire original draw for a
+  // mesh touching the frustum, on both the wrist and the exterior camera.
   for (int i = 0; i < m->count; ++i) {
     const float* v = c[i].v;
     float w = mat[3] * v[0] + mat[7] * v[1] + mat[11] * v[2] + mat[15];
     float x = mat[0] * v[0] + mat[4] * v[1] + mat[8] * v[2] + mat[12];
     float y = mat[1] * v[0] + mat[5] * v[1] + mat[9] * v[2] + mat[13];
-    if (!(w > .06f)) {
-      p[i] = (Pixel){1e8f, 0.f};
-      continue;
-    }
+    float z = mat[2] * v[0] + mat[6] * v[1] + mat[10] * v[2] + mat[14];
+    if (!(w > .06f && z > 1e-5f * w && z < .99999f * w)) goto original;
     float inv = 1.f / w;
     float sx = (inv * x + 1) * .5f * vp[2], sy = (inv * y + 1) * .5f * vp[3];
-    p[i] = (Pixel){fabsf(sx) < 2000 && fabsf(sy) < 2000 ? sx : 1e8f, sy};
+    if (!(sx > .0625f && sx < vp[2] - .0625f &&
+          sy > .0625f && sy < vp[3] - .0625f))
+      goto original;
+    p[i] = (Pixel){sx, sy};
   }
   int n = 0;
   for (int i = 0; i < m->size; i += 3) {
@@ -191,8 +194,7 @@ static void rs_list(int base, int dataid) {
       n += 3;
     }
   }
-  corners_seen += m->size;
-  corners_kept += n;
+  corners_kept -= m->size - n;
   if (n) {
     glPushClientAttrib(GL_CLIENT_VERTEX_ARRAY_BIT);
     glEnableClientState(GL_VERTEX_ARRAY);
@@ -213,5 +215,10 @@ static void rs_list(int base, int dataid) {
   if (m->uv) glTexCoord2fv(last->uv);
   free(p);
   free(kept);
+  return;
+original:
+  free(p);
+  free(kept);
+  glCallList(base + dataid);
 }
 #undef E

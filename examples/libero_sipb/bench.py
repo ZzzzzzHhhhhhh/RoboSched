@@ -191,7 +191,8 @@ def main(argv=None, *, session=None):
     parser.add_argument("--batch", type=int, default=8)
     parser.add_argument("--length", type=int, help="Token length, 200 for pi05 or 180 otherwise by default")
     parser.add_argument("--wait-ms", type=float, default=15)
-    parser.add_argument("--lp-threads", type=int, default=1)
+    parser.add_argument("--lp-threads", type=int, default=1,
+                        help="LP_NUM_THREADS per OSMesa context. Zero runs llvmpipe without a thread pool")
     parser.add_argument("--policy-cpus", type=int, default=0,
                         help="Pin the service to the last N CPUs within taskset and simulation to the rest")
     parser.add_argument("--sim-slots", type=int, default=0,
@@ -345,8 +346,8 @@ def main(argv=None, *, session=None):
         parser.error("The serial reference requires standard initialization")
     if args.reference_runtime and args.adaptive_wait:
         parser.error("The reference runtime uses a fixed wait window")
-    if min(args.workers, args.cache, args.batch, args.length, args.lp_threads) <= 0:
-        parser.error("Resource limits and canonical dimensions must be positive")
+    if min(args.workers, args.cache, args.batch, args.length) <= 0 or args.lp_threads < 0:
+        parser.error("Use positive capacities and a nonnegative llvmpipe thread count")
     if args.adapter in ("native", "pi05") and len(args.checkpoints) != 1:
         parser.error("The selected adapter serves one immutable checkpoint")
     if not 1 <= args.replicas <= args.workers:

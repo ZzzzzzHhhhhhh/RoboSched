@@ -75,12 +75,14 @@ def replica_summary(path, run):
 
 
 def explain(a, b, *, include_simulation=False, include_wait=False, include_pipeline=False,
-            include_placement=False, include_workers=False, include_devices=False, include_routing=False):
+            include_placement=False, include_workers=False, include_devices=False, include_routing=False,
+            include_threads=False):
     # Require the same full manifests and trajectories BEFORE reporting effects.
     result = compare(a, b, include_simulation=include_simulation,
                      include_wait=include_wait, include_pipeline=include_pipeline,
                      include_placement=include_placement, include_workers=include_workers,
-                     include_devices=include_devices, include_routing=include_routing)
+                     include_devices=include_devices, include_routing=include_routing,
+                     include_threads=include_threads)
     run_a, run_b = read_run(a), read_run(b)
     if any(run[0]["args"]["replicas"] > 1 for run in (run_a, run_b)):
         left, right = replica_summary(a, run_a), replica_summary(b, run_b)
@@ -108,6 +110,7 @@ if __name__ == "__main__":
     parser.add_argument("--include-pipeline", action="store_true")
     parser.add_argument("--include-placement", action="store_true")
     parser.add_argument("--include-workers", action="store_true")
+    parser.add_argument("--include-threads", action="store_true")
     parser.add_argument("--include-devices", action="store_true")
     parser.add_argument("--include-routing", action="store_true")
     print(json.dumps(explain(**vars(parser.parse_args())), indent=2, allow_nan=False))

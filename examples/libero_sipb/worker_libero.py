@@ -650,6 +650,7 @@ def _evaluate(ctx: EpisodeContext) -> dict[str, Any]:
         "metadata": {
             "robosched_cpus": sorted(os.sched_getaffinity(0)),
             "robosched_runtime": _runtime(),
+            "robosched_lp_threads": int(os.environ["LP_NUM_THREADS"]),
             "robosched_pass_sha256": getattr(_STATE.get("pass_renderer"), "digest", None),
             "robosched_bench_protocol": os.environ.get("EXP_BENCH_PROTOCOL_SHA256"),
             "robosched_clock": {"start": t_ep0, "ready": ready_s, "request": first_request_s,

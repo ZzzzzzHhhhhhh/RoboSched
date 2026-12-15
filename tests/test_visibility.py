@@ -107,6 +107,28 @@ class VisibleTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate([dict(name="case", episodes=1, pass_library="/tmp/plugin")])
 
+    def test_zero_threads_is_distinct_from_false_or_missing(self):
+        root = Path(__file__).resolve().parents[1] / "examples/libero_sipb"
+        with patch.object(sys, "path", [str(root), *sys.path]):
+            from compare import check_threads
+            from sequence import validate
+        base = dict(name="case", episodes=1)
+        validate([{**base, "lp_threads": 0}])
+        for bad in (False, 0., -1, "0"):
+            with self.assertRaises(ValueError):
+                validate([{**base, "lp_threads": bad}])
+        cfg = dict(lp_threads=0)
+        old = dict(metadata={})
+        zero = dict(metadata=dict(robosched_lp_threads=0))
+        check_threads(cfg, {}, [old])
+        check_threads(cfg, dict(return_clock="v1"), [zero])
+        for row in (old, dict(metadata=dict(robosched_lp_threads=False)),
+                    dict(metadata=dict(robosched_lp_threads=1))):
+            with self.assertRaises(ValueError):
+                check_threads(cfg, dict(return_clock="v1"), [row])
+            with self.assertRaises(ValueError):
+                check_threads(cfg, {}, [zero, row])
+
     def test_solver_state_change_cannot_hide_behind_identical_pose(self):
         import numpy as np
 

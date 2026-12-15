@@ -196,8 +196,8 @@ def main():
     args = parser.parse_args()
     out = args.out.resolve()
     suites = list(HORIZONS) if args.suite == "libero_all" else [args.suite]
-    if not 1 <= args.steps <= min(HORIZONS[s] for s in suites) or args.lp_threads < 1:
-        parser.error("Specify a valid prefix length and positive LP thread count")
+    if not 1 <= args.steps <= min(HORIZONS[s] for s in suites) or args.lp_threads < 0:
+        parser.error("Specify a valid prefix length and nonnegative LP thread count")
     if args.pass_library and args.simulation != "optimized":
         parser.error("The optional pass library requires optimized simulation")
     if args._child:

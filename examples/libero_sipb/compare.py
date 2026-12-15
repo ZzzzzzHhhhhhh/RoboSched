@@ -114,6 +114,16 @@ def check_returns(proto, rows):
                 "Incomplete or impossible return intervals")
 
 
+def check_threads(args, proto, rows):
+    """Older runs have no worker-side LP_NUM_THREADS attestation."""
+    if "return_clock" in proto or any("robosched_lp_threads" in r["metadata"] for r in rows):
+        count = args.get("lp_threads")
+        require(type(count) is int and count >= 0 and all(
+            type(r["metadata"].get("robosched_lp_threads")) is int
+            and r["metadata"]["robosched_lp_threads"] == count for r in rows),
+            "Worker thread settings differ from plan")
+
+
 def check_mesh_passes(args, rows):
     """Tie every episode, including fallback frames, to one requested renderer."""
     library = args.get("pass_library")
@@ -311,6 +321,7 @@ def read_run(path):
     if "policy_cpus" in args:
         require(all(row["metadata"]["robosched_cpus"] == cfg["placement"]["sim"] for row in rows),
                 "Simulator worker escaped CPU placement")
+    check_threads(args, cfg["protocol"], rows)
     require(all(len(row["records"]) == 1 for row in rows), "Expected one record per lease")
     check_mesh_passes(args, rows)
     metrics = [row["records"][0]["metrics"] for row in rows]
@@ -510,13 +521,17 @@ def compare_suites(references, candidate):
 
 
 def compare(reference: Path, candidate: Path, *, include_pipeline=False, include_simulation=False,
-            include_wait=False, include_placement=False, include_workers=False,
+            include_wait=False, include_placement=False, include_workers=False, include_threads=False,
             include_devices=False, include_routing=False):
     a, left, q1, ref = read_run(reference)
     b, right, q2, new = read_run(candidate)
     if include_workers:
         for cfg, result in ((a, ref), (b, new)):
             result["workers"] = cfg["args"].pop("workers")
+    if include_threads:
+        for cfg, result in ((a, ref), (b, new)):
+            require(cfg["args"]["renderer"] == "osmesa", "Thread comparisons require OSMesa")
+            result["lp_threads"] = cfg["args"].pop("lp_threads")
     if include_devices:
         from robosched.serving.routing import policy_devices
 
@@ -559,6 +574,7 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
     return {
         "matched": audit["trajectory_pairs"],
         **({"worker_count_changed": ref["workers"] != new["workers"]} if include_workers else {}),
+        **({"render_threads_changed": ref["lp_threads"] != new["lp_threads"]} if include_threads else {}),
         **({"policy_devices_changed": ref["policy_devices"] != new["policy_devices"]} if include_devices else {}),
         "reference": ref,
         "candidate": new,
@@ -574,6 +590,8 @@ if __name__ == "__main__":
                         help="Explicit GPU or replica scaling comparison, retaining the same CPU set")
     parser.add_argument("--include-routing", action="store_true",
                         help="Compare per-worker and per-request replica selection")
+    parser.add_argument("--include-threads", action="store_true",
+                        help="Allow different LP_NUM_THREADS within the same CPU set")
     parser.add_argument("--include-workers", action="store_true",
                         help="Allow different simulator counts on the same CPU set and GPU")
     parser.add_argument("--include-placement", action="store_true",
@@ -600,7 +618,7 @@ if __name__ == "__main__":
         if args.other_part:
             require(not (args.include_pipeline or args.include_wait or args.include_simulation
                          or args.include_placement or args.include_workers or args.include_devices
-                         or args.include_routing),
+                         or args.include_routing or args.include_threads),
                     "Suite fusion requires matching execution settings")
             print(json.dumps(compare_suites([args.reference, *args.other_part], args.candidate), indent=2))
             raise SystemExit(0)
@@ -614,6 +632,7 @@ if __name__ == "__main__":
                     include_simulation=args.include_simulation,
                     include_wait=args.include_wait,
                     include_workers=args.include_workers,
+                    include_threads=args.include_threads,
                     include_devices=args.include_devices,
                     include_routing=args.include_routing,
                 ),

@@ -194,6 +194,7 @@ class _PersistentWorkerSlot:
                     "item_id": item.item_id,
                     "group_id": item.group_id,
                     "checkpoint_id": item.checkpoint_id,
+                    "suite_id": item.suite_id,
                     "worker_id": self.worker_id,
                     "records": msg["records"],
                 }
@@ -218,6 +219,7 @@ class _PersistentWorkerSlot:
                 "item_id": item.item_id,
                 "group_id": item.group_id,
                 "checkpoint_id": item.checkpoint_id,
+                "suite_id": item.suite_id,
                 "worker_id": self.worker_id,
                 "records": [rec],
             }

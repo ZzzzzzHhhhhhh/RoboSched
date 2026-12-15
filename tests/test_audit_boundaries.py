@@ -50,6 +50,20 @@ class RobotwinTest(unittest.TestCase):
 
 
 class ProductTest(unittest.TestCase):
+    def test_suite_can_be_derived_only_from_the_same_canonical_lease(self):
+        key = "ck::libero_10/task-0001-ep-0001"
+        spec = dict(item_id=key, checkpoint_id="ck", suite_id="libero_10",
+                    group_id="libero_10/task-0001")
+        legacy = {k: v for k, v in spec.items() if k != "suite_id"}
+        check = AUDIT["check_identity"]
+        def verify(*rows):
+            return check(dict(items=[spec]), [dict(item_id=key, result=r) for r in rows])
+        self.assertEqual(verify(legacy), verify(spec))
+        for invalid in [(), (spec, legacy), (dict(legacy, suite_id="libero_goal"),),
+                        (dict(legacy, item_id="other"),), (dict(legacy, group_id="task-0001"),)]:
+            with self.assertRaises(ValueError):
+                verify(*invalid)
+
     def test_shifted_repeated_or_missing_initial_state(self):
         data = dict(checkpoints=["a"], checkpoint_paths={"a": "/model"}, suite="s",
                     items=[dict(group_id="task-0000", checkpoint_id="a", expected_results=1,

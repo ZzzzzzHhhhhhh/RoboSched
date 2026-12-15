@@ -76,6 +76,26 @@ def check_batches(server, width):
         prev = finish
 
 
+def check_identity(manifest, entries):
+    """Earlier persistent workers only echoed the namespaced group.
+
+    Use the validated manifest item, never the task number, ordinal or a
+    substring of the filename, to select each episode's simulation limit.
+    """
+    specs = {item["item_id"]: item for item in manifest["items"]}
+    seen = set()
+    for entry in entries:
+        iid = entry["item_id"]
+        require(iid in specs and iid not in seen, "Unknown or repeated episode")
+        seen.add(iid)
+        row, spec = entry["result"], specs[iid]
+        require(all(row.get(k) == spec[k] for k in ("item_id", "group_id", "checkpoint_id"))
+                and row.get("suite_id", spec["suite_id"]) == spec["suite_id"],
+                "Completion differs from the episode lease")
+    require(seen == specs.keys(), "Missing episode")
+    return specs
+
+
 def read_run(path):
     def load(name):
         return json.loads((path / name).read_text())
@@ -131,10 +151,9 @@ def read_run(path):
         "Resource mismatch",
     )
     cfg["used_cost_cache"] = summary["used_cost_cache"]
-    rows = [
-        json.loads(x)["result"]
-        for x in (d / "completed.jsonl").read_text().splitlines()
-    ]
+    entries = [json.loads(x) for x in (d / "completed.jsonl").read_text().splitlines()]
+    specs = check_identity(manifest, entries)
+    rows = [entry["result"] for entry in entries]
     require(all(len(row["records"]) == 1 for row in rows), "Expected one record per lease")
     metrics = [row["records"][0]["metrics"] for row in rows]
     if args.get("cull_meshes"):
@@ -166,7 +185,7 @@ def read_run(path):
                 "Incomplete integration state stream")
     def horizon(row):
         limits = proto["max_steps"]
-        return limits[row["suite_id"]] if proto["suite"] == "libero_all" else limits
+        return limits[specs[row["item_id"]]["suite_id"]] if proto["suite"] == "libero_all" else limits
 
     require(all(
         0 < rec["steps"] <= rec["max_steps"] == horizon(row)

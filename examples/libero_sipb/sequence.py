@@ -1,0 +1,159 @@
+"""Execute ordered LIBERO jobs with a fixed checkpoint and fresh job state.
+
+Call with --plan PLAN --out DIR [--restart] -- followed by bench.py options.
+The parent owns the model and waits for its shutdown. An external GNU time
+measurement named DIR.wall is required for a comparison of entire sequences.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+import bench
+from compare import compare, read_run, require
+from session import PolicyProcess
+
+
+def validate(rows):
+    """Restrict the per-job interface. Policy and device belong to the session."""
+    options = {"name", "suite", "partition", "episode_start", "episodes", "tasks",
+               "scheduler", "workers", "preload", "wait_ms", "cycle_wait_ms"}
+    require(type(rows) is list and rows, "Expected a nonempty list of jobs")
+    names = set()
+    for row in rows:
+        require(type(row) is dict and {"name", "episodes"} <= row.keys() <= options, "Bad job keys")
+        name = row["name"]
+        require(isinstance(name, str) and re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", name)
+                and name not in names, "Unsafe or repeated job name")
+        names.add(name)
+        start = row.get("episode_start", 0)
+        count = row["episodes"]
+        require(type(start) is int and type(count) is int and 0 <= start < start + count <= 50,
+                "Bad episode range")
+        for key in ("tasks", "partition", "suite", "scheduler", "preload"):
+            if key in row:
+                require(isinstance(row[key], str) and row[key] and not row[key].startswith("-"),
+                        f"Invalid {key}")
+        for key in ("wait_ms", "cycle_wait_ms"):
+            if key in row:
+                v = row[key]
+                require(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 5000, f"Invalid {key}")
+        if "workers" in row:
+            require(type(row["workers"]) is int and row["workers"] > 0, "Invalid worker count")
+    return rows
+
+
+def run(out, plan, common, restart):
+    validate(plan)
+    require(not any(v.split("=")[0] == "--out" for v in common), "Use only the sequence output")
+    out.mkdir(parents=True, exist_ok=False)
+    started = time.monotonic()
+    info = dict(plan=plan, restart=restart, jobs=[])
+    with ExitStack() as stack:
+        def launch():
+            log = stack.enter_context((out / "service.log").open("a"))
+            return PolicyProcess(log)
+
+        session = None if restart else stack.enter_context(launch())
+        for job in plan:
+            name = job["name"]
+            begin = time.monotonic()
+            extra = [f"--{k.replace('_', '-')}={v}" for k, v in job.items() if k != "name"]
+            argv = [*common, "--out", str(out / name), *extra]
+            if restart:
+                with launch() as owner:
+                    bench.main(argv, session=owner)
+            else:
+                bench.main(argv, session=session)
+            elapsed = time.monotonic() - begin
+            # One job interval, not an additional independent cold-start sample.
+            (out / (name + ".wall")).write_text(f"{elapsed:.9f}\n")
+            info["jobs"].append(dict(name=name, elapsed_s=elapsed))
+    info["total_s"] = time.monotonic() - started
+    (out / "sequence.json").write_text(json.dumps(info, indent=2, allow_nan=False))
+
+
+def inspect(path):
+    info = json.loads((path / "sequence.json").read_text())
+    jobs = validate(info["plan"])
+    require(type(info["restart"]) is bool and len(info["jobs"]) == len(jobs), "Incomplete program")
+    outer = float(path.with_name(path.name + ".wall").read_text().split()[0])
+    require(math.isfinite(outer) and outer + 0.02 >= info["total_s"] >= sum(
+        row["elapsed_s"] for row in info["jobs"]), "Invalid outer timer")
+    pid = signature = None
+    loads = 0
+    totals = dict(episodes=0, calls=0, queries=0, boot_s=0.0)
+    for idx, (job, measured) in enumerate(zip(jobs, info["jobs"])):
+        name = job["name"]
+        folder = path / name
+        require(name == measured["name"], "Wrong job order")
+        cfg, _, queries, row = read_run(folder)
+        require(abs(measured["elapsed_s"] - row["seconds"]) < 1e-6, "Incorrect job timing")
+        for k, val in job.items():
+            if k != "name":
+                actual = row["rule"] if k == "scheduler" else cfg["args"][k]
+                require(val == actual, f"Job differs from plan on {k}")
+        stats = json.loads((folder / "stats.json").read_text())
+        part = stats["session"]
+        first = info["restart"] or idx == 0
+        loads += int(first)
+        fields = (cfg["args"]["checkpoints"], cfg["args"]["policy_python"], cfg["args"]["gpu"],
+                  cfg["placement"]["policy"], cfg["protocol"]["seed"], cfg["protocol"]["adapter"],
+                  cfg["protocol"]["B"], cfg["protocol"]["L"], cfg["protocol"]["code"])
+        if signature is None:
+            signature = fields
+        require(fields == signature and fields[0] == [part["checkpoint"]]
+                and cfg["args"]["replicas"] == 1 and not stats["server"]["reloads"]
+                and not stats["server"]["active_clients"], "Unexpected policy session state")
+        require(part["index"] == (0 if first else idx) and part["pid"] > 0
+                and (first or pid == part["pid"]), "Unexpected service restart")
+        pid = part["pid"]
+        init = stats["engine"]["boot_s"]
+        require((first and init > 0) or (not first and init == 0), "Incorrect load accounting")
+        totals["episodes"] += len(queries)
+        totals["calls"] += row["calls"]
+        totals["queries"] += row["queries"]
+        totals["boot_s"] += init
+    return jobs, dict(restart=info["restart"], seconds=outer, loads=loads, **totals)
+
+
+def compare_sequences(a, b, *, include_wait=False, include_simulation=False):
+    jobs, ref = inspect(a)
+    plan, new = inspect(b)
+    require([j["name"] for j in jobs] == [j["name"] for j in plan], "Unmatched sequence")
+    checks = [compare(a / j["name"], b / j["name"], include_wait=include_wait,
+                      include_simulation=include_simulation) for j in jobs]
+    matched = sum(x["matched"] for x in checks)
+    require(ref["episodes"] == matched == new["episodes"] and ref["queries"] == new["queries"],
+            "Sequence coverage or query mismatch")
+    return dict(reference=ref, candidate=new, matched=matched,
+                speedup=ref["seconds"]/new["seconds"], jobs=[j["name"] for j in jobs])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--restart", action="store_true",
+                        help="Control arm. Fully reload the same checkpoint for each job")
+    parser.add_argument("--compare", type=Path, nargs=2)
+    parser.add_argument("--include-wait", action="store_true")
+    parser.add_argument("--include-simulation", action="store_true")
+    parser.add_argument("args", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.compare:
+        print(json.dumps(compare_sequences(*args.compare, include_wait=args.include_wait,
+                                           include_simulation=args.include_simulation), indent=2))
+        return
+    if not args.plan or not args.out or args.args[:1] != ["--"]:
+        parser.error("Expected --plan PLAN --out DIR -- followed by benchmark flags")
+    run(args.out, json.loads(args.plan.read_text()), args.args[1:], args.restart)
+
+
+if __name__ == "__main__":
+    main()

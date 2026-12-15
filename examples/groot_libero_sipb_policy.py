@@ -277,8 +277,9 @@ class GrootN17LiberoSIPBPolicy(Policy):
         collated, batched_states, seeds, real_b, _ = self.prepare_batch(observations)
         return self.run_gpu(collated, batched_states, seeds, real_b)
 
-    def unload(self) -> None:
-        summary = {
+    def summary(self) -> dict[str, Any]:
+        """Read counters without unloading the model or changing its random streams."""
+        return {
             "mode": self.mode,
             "canonical_b": self.canonical_b,
             "canonical_l": self.canonical_l,
@@ -293,6 +294,9 @@ class GrootN17LiberoSIPBPolicy(Policy):
             "overlapped_batches": self.overlapped_batches,
             "real_b_hist": {str(k): v for k, v in sorted(self.real_b_hist.items())},
         }
+
+    def unload(self) -> None:
+        summary = self.summary()
         print(f"[sipb-groot] {json.dumps(summary)}", file=sys.stderr, flush=True)
         if self.stats_path:
             Path(self.stats_path).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

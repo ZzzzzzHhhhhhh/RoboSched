@@ -58,6 +58,7 @@ def main():
     ap.add_argument("--service-wait", action="store_true")
     ap.add_argument("--cycle-wait-ms", type=float, default=0.0)
     ap.add_argument("--pi05", action="store_true")
+    ap.add_argument("--session", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
     t0 = time.monotonic()
     widths = Counter()
@@ -78,7 +79,7 @@ def main():
             canonical_b=args.canonical_b,
             canonical_l=args.canonical_l,
             base_seed=args.base_seed,
-            stats_path=str(args.stats_out),
+            stats_path="" if args.session else str(args.stats_out),
         )
     current = args.initial_checkpoint.resolve()
     policy.load(SimpleNamespace(checkpoint_path=current))
@@ -94,6 +95,23 @@ def main():
         batch = tuple(policy_input(x, pi05_seed=args.base_seed if args.pi05 else None) for x in rows)
         widths[len(batch)] += 1
         return [chunk.actions.tolist() for chunk in policy.act_batch(batch)]
+
+    def snapshot():
+        if args.pi05:
+            engine = pi05_summary(widths, args.canonical_b, args.canonical_l, boot_s)
+            if (engine["real_queries"], engine["calls"]) != (policy._total_items, policy._batch_calls):
+                raise RuntimeError("Disagreement with the pi05 model's service counters")
+            return engine
+        return dict(policy.summary(), boot_s=boot_s)
+
+    if args.session:
+        from session import serve_jobs
+
+        try:
+            serve_jobs(args, infer, snapshot)
+        finally:
+            policy.unload()
+        return
 
     server = MicroBatchPolicyServer(
         infer,
@@ -115,14 +133,8 @@ def main():
         stop.wait()
     finally:
         server.stop()
+        engine = snapshot()
         policy.unload()
-        if args.pi05:
-            engine = pi05_summary(widths, args.canonical_b, args.canonical_l, boot_s)
-            if (engine["real_queries"], engine["calls"]) != (policy._total_items, policy._batch_calls):
-                raise RuntimeError("Disagreement with the pi05 model's service counters")
-        else:
-            engine = json.loads(args.stats_out.read_text())
-            engine["boot_s"] = boot_s
         args.stats_out.write_text(
             json.dumps({"engine": engine, "server": server.stats(),
                         "cpus": sorted(os.sched_getaffinity(0))}, indent=2)

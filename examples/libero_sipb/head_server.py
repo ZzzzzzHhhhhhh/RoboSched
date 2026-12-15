@@ -395,6 +395,7 @@ def main() -> None:
     ap.add_argument("--adaptive-wait", action="store_true")
     ap.add_argument("--service-wait", action="store_true")
     ap.add_argument("--cycle-wait-ms", type=float, default=0.0)
+    ap.add_argument("--session", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     engine = GrootSIPBEngine(
@@ -406,6 +407,16 @@ def main() -> None:
         base_seed=args.base_seed,
         memory_fraction=args.memory_fraction,
     )
+    if args.session:
+        from session import serve_jobs
+
+        try:
+            if args.mode != "sipb":
+                raise ValueError("Session requires the canonical adapter")
+            serve_jobs(args, engine.act_batch, engine.summary)
+        finally:
+            engine.close()
+        return
     server = MicroBatchPolicyServer(
         engine.act_batch,
         socket_path=args.sock,

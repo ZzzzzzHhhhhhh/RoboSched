@@ -1,0 +1,96 @@
+"""The process really persists, while job-specific state and socket clients do not."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from robosched.serving.microbatch import MicroBatchPolicyClient
+
+HERE = Path(__file__).resolve().parents[1]
+EXAMPLES = HERE / "examples/libero_sipb"
+with patch.object(sys, "path", [str(EXAMPLES), *sys.path]):
+    from session import PolicyProcess, difference, split_command
+    from sequence import validate
+
+
+SCRIPT = """
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from session import serve_jobs
+if not hasattr(os,'sched_getaffinity'):
+    os.sched_getaffinity = lambda pid: {5}
+counter = 0
+def predict(batch):
+    global counter
+    counter += len(batch)
+    return [v["value"] for v in batch]
+def summary():
+    return dict(calls=counter,real_queries=counter,padded_slots=0,real_b_hist={"1":counter},
+                canonical_b=1,canonical_l=9,gpu_ms_total=counter*400.,boot_s=5.5)
+serve_jobs(SimpleNamespace(initial_checkpoint=Path("/tmp/demo"),canonical_b=1),predict,summary)
+"""
+
+
+class TestSession(unittest.TestCase):
+    def test_reject_unsafe_plans_and_repeated_jobs(self):
+        good = dict(name="a", episodes=1)
+        self.assertEqual(validate([good]), [good])
+        for plan in [[], [good, good], [dict(good, name="../x")], [dict(good, gpu=1)],
+                     [dict(good, wait_ms=float("nan"))], [dict(good, episode_start=50)],
+                     [dict(good, scheduler="--gpu")], [dict(good, episodes=True)]]:
+            with self.assertRaises(ValueError):
+                validate(plan)
+
+    def test_guard_crossed_counts(self):
+        counter = dict(calls=4, real_queries=8, real_b_hist={"2":4}, padded_slots=4, canonical_b=3)
+        self.assertEqual(difference(counter, {})["avg_real_b"], 2)
+        for bad in [dict(calls=6), dict(real_b_hist={"3":1}), dict(padded_slots=4)]:
+            with self.assertRaises(RuntimeError):
+                difference(counter, bad)
+
+    def test_real_pipe_new_socket_and_fresh_histogram(self):
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(EXAMPLES), str(HERE / "src"))))
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryFile() as log:
+            root = Path(td)
+            with PolicyProcess(log) as session:
+                for n in (1, 2):
+                    sock, out = root/f"s{n}", root/f"log{n}.json"
+                    cmd = [sys.executable, "-B", "-c", SCRIPT, "--sock", str(sock),
+                           "--wait-ms", str(n), "--stats-out", str(out), "--adaptive-wait"]
+                    if n == 2:
+                        cmd += ["--cycle-wait-ms", "40"]
+                    self.assertEqual(split_command(cmd)[1]["stats"], str(out))
+                    p = session.start(cmd, env)
+                    deadline = time.monotonic() + 8
+                    while not sock.exists() and p.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                    self.assertTrue(sock.exists())
+                    with self.assertRaises(RuntimeError):
+                        session.start(cmd, env)
+                    with MicroBatchPolicyClient(sock, timeout_s=4) as client:
+                        for i in range(n):
+                            self.assertEqual(client.act(dict(value=i))["action"], i)
+                        client.end_episode()
+                    session.drain()
+                    self.assertFalse(sock.exists())
+                    data = json.loads(out.read_text())
+                    self.assertEqual(data["session"]["index"], n-1)
+                    self.assertEqual(data["session"]["pid"], p.pid)
+                    self.assertEqual(data["engine"]["real_b_hist"], {"1": n})
+                    self.assertEqual(data["engine"]["boot_s"], 5.5 if n == 1 else 0.0)
+                    self.assertEqual(data["engine"]["gpu_ms_total"], 400*n)
+                    self.assertEqual(data["server"]["requests"], n)
+                    self.assertEqual(data["server"]["active_clients"], 0)
+                    self.assertEqual(len(data["server"]["batch_timing"]), n)
+                    with self.assertRaises(RuntimeError):
+                        session.start(cmd + ["--pi05"], env)
+                    with self.assertRaises(RuntimeError):
+                        session.start(cmd, dict(env, CUDA_VISIBLE_DEVICES="4"))
+            self.assertEqual(p.returncode, 0)

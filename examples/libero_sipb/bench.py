@@ -63,6 +63,7 @@ def protocol(args):
         HERE / "visibility.py",
         HERE / "render_batch.py",
         HERE / "preload.py",
+        HERE / "session.py",
         HERE / "sim_fast.py",
         service_script(args.adapter),
         HERE.parents[1] / "src/robosched/backends/libero_boot.py",
@@ -95,7 +96,7 @@ def protocol(args):
     }
 
 
-def main():
+def main(argv=None, *, session=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--adapter", choices=["native", "head", "pi05"], required=True)
     parser.add_argument("--policy-python", required=True)
@@ -168,7 +169,10 @@ def main():
         action="store_true",
         help="Load policy before workers, keep reset images, use fixed coalescing",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if session is not None and (args.replicas != 1 or len(args.checkpoints) != 1
+                                or args.pipeline != "shared" or args.reference_runtime):
+        parser.error("A session requires --pipeline shared, one replica and one checkpoint")
     if args.startup_timeout_s <= 0:
         parser.error("A positive service startup timeout is required")
     if args.length is None:
@@ -449,6 +453,11 @@ def main():
                     command.append("--service-wait")
                 if args.cycle_wait_ms:
                     command.extend(["--cycle-wait-ms", str(args.cycle_wait_ms)])
+                policy_env = dict(env, CUDA_VISIBLE_DEVICES=str(args.gpu),
+                                  ROBOSCHED_EXTERNAL_SHM="1" if shared else "0")
+                if session is not None:
+                    processes.append(session.start(pinned(policy_cpus, command), policy_env))
+                    continue
                 log = files.enter_context(
                     (out / ("server.log" if not lane else f"server_{lane}.log")).open(
                         "w"
@@ -457,11 +466,7 @@ def main():
                 processes.append(
                     subprocess.Popen(
                         pinned(policy_cpus, command),
-                        env=dict(
-                            env,
-                            CUDA_VISIBLE_DEVICES=str(args.gpu),
-                            ROBOSCHED_EXTERNAL_SHM="1" if shared else "0",
-                        ),
+                        env=policy_env,
                         stdout=log,
                         stderr=subprocess.STDOUT,
                     )
@@ -496,6 +501,9 @@ def main():
                 raise RuntimeError("Unexpected policy exit")
             if auxiliary is not None and auxiliary.poll() is not None:
                 raise RuntimeError("Unexpected simulation service exit")
+            if session is not None:
+                session.drain()
+                processes.clear()  # the parent owns the one drained policy
         finally:
             if auxiliary is not None:
                 processes.append(auxiliary)

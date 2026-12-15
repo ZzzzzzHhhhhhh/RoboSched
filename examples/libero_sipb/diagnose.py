@@ -1,4 +1,4 @@
-"""Explain a fresh, paired single-replica LIBERO run with a complete batch trace."""
+"""Explain paired LIBERO runs with a complete batch trace on one host."""
 from __future__ import annotations
 
 import argparse
@@ -7,7 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from compare import compare, read_run, require
-from robosched.core.chain_cost import ServiceTime, chain_slots, worker_budget
+from robosched.core.chain_cost import ReplicaTime, ServiceTime, chain_slots, worker_budget
 
 
 def service(path, run):
@@ -50,13 +50,46 @@ def workers(path, run):
     return worker_budget(rows, service(path, run), cfg["args"]["workers"])
 
 
+def replica_summary(path, run):
+    """Separate wall coverage from simultaneous replica work and GPU utilization."""
+    cfg, folder, _, row = run
+    measured = json.loads((path / "timing.json").read_text())
+    stats = json.loads((path / "stats.json").read_text())
+    lanes = stats.get("replicas", [stats])
+    clock = ReplicaTime.measure(
+        origin=measured["origin_s"], elapsed=measured["total_s"], outer=row["seconds"],
+        servers=[x["server"] for x in lanes], width=cfg["args"]["batch"],
+    )
+    rows = [json.loads(line)["result"] for line in (folder / "completed.jsonl").read_text().splitlines()]
+    route_changes = sum(x["metadata"]["robosched_routes_v1"]["changes"] for x in rows)
+    return dict(
+        worker_seconds=worker_budget(rows, clock, cfg["args"]["workers"]),
+        before_open_s=clock.before, after_last_s=clock.after,
+        active_replicas_s=clock.active, any_service_s=clock.covered,
+        summed_service_s=clock.busy, route_changes=route_changes,
+        replicas=[dict(device=lane["device"], queries=lane["server"]["requests"],
+                       calls=lane["server"]["batches"], service_s=part.busy if part else 0.,
+                       mean_s=part.mean if part else None, fill=part.fill if part else None)
+                  for lane, part in zip(lanes, clock.lanes)],
+    )
+
+
 def explain(a, b, *, include_simulation=False, include_wait=False, include_pipeline=False,
-            include_placement=False, include_workers=False):
+            include_placement=False, include_workers=False, include_devices=False, include_routing=False):
     # Require the same full manifests and trajectories BEFORE reporting effects.
     result = compare(a, b, include_simulation=include_simulation,
                      include_wait=include_wait, include_pipeline=include_pipeline,
-                     include_placement=include_placement, include_workers=include_workers)
+                     include_placement=include_placement, include_workers=include_workers,
+                     include_devices=include_devices, include_routing=include_routing)
     run_a, run_b = read_run(a), read_run(b)
+    if any(run[0]["args"]["replicas"] > 1 for run in (run_a, run_b)):
+        left, right = replica_summary(a, run_a), replica_summary(b, run_b)
+        result["reference"].update(left)
+        result["candidate"].update(right)
+        delta = {k: left[k] - right[k] for k in ("before_open_s", "any_service_s", "after_last_s")}
+        delta["no_service_s"] = left["active_replicas_s"][0] - right["active_replicas_s"][0]
+        result["seconds_saved"] = delta
+        return result
     result["reference"].update(describe(a, run_a))
     result["candidate"].update(describe(b, run_b))
     for key, p, run in (("reference", a, run_a), ("candidate", b, run_b)):
@@ -75,4 +108,6 @@ if __name__ == "__main__":
     parser.add_argument("--include-pipeline", action="store_true")
     parser.add_argument("--include-placement", action="store_true")
     parser.add_argument("--include-workers", action="store_true")
+    parser.add_argument("--include-devices", action="store_true")
+    parser.add_argument("--include-routing", action="store_true")
     print(json.dumps(explain(**vars(parser.parse_args())), indent=2, allow_nan=False))

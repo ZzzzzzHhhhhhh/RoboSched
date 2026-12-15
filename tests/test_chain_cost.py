@@ -5,7 +5,34 @@ import itertools
 import unittest
 from functools import lru_cache
 
-from robosched.core.chain_cost import ServiceTime, chain_slots, worker_budget
+from robosched.core.chain_cost import ReplicaTime, ServiceTime, chain_slots, worker_budget
+
+
+class ReplicaTimeTest(unittest.TestCase):
+    @staticmethod
+    def lane(*trace):
+        return dict(batches=len(trace), requests=sum(r[4] for r in trace), batch_timing=list(trace))
+
+    def test_callback_union_across_replicas(self):
+        a = self.lane([1, 2, 3, 6, 2], [8, 8, 8, 10, 1])
+        b = self.lane([3, 3, 4, 5, 1], [5, 5, 5, 7, 2])
+        c = self.lane([4, 4, 4, 6, 1])
+        clock = ReplicaTime.measure(origin=1, elapsed=10, outer=11, width=2,
+                                    servers=[a, b, c, self.lane()])
+        self.assertEqual(clock.queries, 7)
+        self.assertEqual(clock.active, (2, 4, 0, 2, 0))
+        self.assertEqual(clock.before + sum(clock.active) + clock.after, 11)
+        self.assertEqual(clock.covered, 6)
+        self.assertEqual(clock.busy, 10)
+        self.assertEqual(clock.empty_share, 2.5)
+        self.assertIsNone(clock.lanes[-1])
+
+    def test_validate_each_replica_before_merging(self):
+        a = self.lane([0, 1, 1, 4, 1])
+        b = self.lane([0, 1, 1, 4, 1], [2, 2, 3, 5, 1])
+        for servers in ([], [self.lane()], [a, b], [a, dict(a, batches=0)], [a, dict(a, requests=2)]):
+            with self.assertRaises(ValueError):
+                ReplicaTime.measure(origin=0, elapsed=8, outer=8, width=3, servers=servers)
 
 
 def exact(width, spacing):

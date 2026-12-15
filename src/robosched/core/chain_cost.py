@@ -109,10 +109,74 @@ class ServiceTime:
         }
 
 
-def worker_budget(rows, clock, workers):
+@dataclass(frozen=True)
+class ReplicaTime:
+    """Reconcile service spans on one host's monotonic clock.
+
+    The duration with j active callbacks is recorded in active[j]. Include
+    gaps from the first collection to the final reply. Simultaneous service
+    is one wall interval, even for replicas sharing a physical GPU.
+    """
+
+    outer: float
+    width: int
+    before: float
+    active: tuple[float, ...]
+    after: float
+    lanes: tuple[ServiceTime | None, ...]
+
+    @property
+    def queries(self):
+        return sum(x.queries for x in self.lanes if x)
+
+    @property
+    def busy(self):
+        """Sum of callback durations, in replica-seconds."""
+        return sum(x.busy for x in self.lanes if x)
+
+    @property
+    def empty_share(self):
+        return sum(x.empty_share for x in self.lanes if x)
+
+    @property
+    def covered(self):
+        """Union of all callbacks, in wall seconds."""
+        return sum(self.active[1:])
+
+    @classmethod
+    def measure(cls, *, origin, elapsed, outer, width, servers):
+        lanes = []
+        changes = []
+        first = float("inf")
+        for server in servers:
+            trace = server["batch_timing"]
+            n, q = server["batches"], server["requests"]
+            if type(n) is int and type(q) is int and n == q == 0 and trace == []:
+                lanes.append(None)
+                continue
+            lanes.append(ServiceTime.measure(origin=origin, elapsed=elapsed, outer=outer,
+                                             trace=trace, calls=n, queries=q, width=width))
+            first = min(first, trace[0][1])
+            for _, _, start, stop, _ in trace:
+                if stop > start:
+                    changes.extend(((start, 1), (stop, -1)))
+        if not changes:
+            raise ValueError("Expected a nonempty service trace")
+        active = [0.] * (1 + len(lanes))
+        last = first
+        count = 0
+        for when, delta in sorted(changes):
+            active[count] += when - last
+            count += delta
+            last = when
+        return cls(outer, width, first - origin, tuple(active), outer - (last - origin),
+                   tuple(lanes))
+
+
+def worker_budget(rows, clock: ServiceTime | ReplicaTime, workers):
     """Partition K times wall duration into worker-seconds, independently of CPU time.
 
-    All episodes are local and use one replica. A batch of b requests lasting s
+    All episodes are local and use one clock. A batch of b requests lasting s
     must occupy b*s worker-seconds. The server rounds both timestamps to 1 us.
     Include unreached capacity before launch and after drain as unleased time.
     """

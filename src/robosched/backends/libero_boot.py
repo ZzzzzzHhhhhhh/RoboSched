@@ -172,6 +172,31 @@ def capture_initial_model(enabled):
         MjSim.from_xml_string = descriptor
 
 
+def property_pass(inner):
+    """One BDDL _load_model pass, in declaration order, for pinned LIBERO.
+
+    Each load APPENDS stateless joint samplers to the same list. A fresh
+    constructor followed by one hard reset samples each property twice.
+    A cached environment with N prior resets must not inherit N passes.
+    """
+    props = getattr(inner, "object_property_initializers", ())
+    if not props:
+        return []
+    kinds = {"open": "OpenCloseSampler", "close": "OpenCloseSampler",
+             "turnon": "TurnOnOffSampler", "turnoff": "TurnOnOffSampler"}
+    states = [row[0] for row in inner.parsed_problem["initial_state"] if row[0] in kinds]
+    if not states or len(props) % len(states):
+        raise RuntimeError("Unexpected LIBERO property sampler count")
+    first = list(props[:len(states)])
+    for i, prop in enumerate(props):
+        k = i % len(states)
+        if (type(prop).__name__ != kinds[states[k]] or prop.state_type != states[k]
+                or prop.name != first[k].name
+                or tuple(prop.joint_ranges) != tuple(first[k].joint_ranges)):
+            raise RuntimeError("Unrecognized or stateful LIBERO property sampler")
+    return first
+
+
 def restore_solver(env, reset_fn=None, *args, **kwargs):
     """Recreate the two solves performed before a native hard reset.
 
@@ -185,8 +210,15 @@ def restore_solver(env, reset_fn=None, *args, **kwargs):
     if inner.hard_reset or "reset" in vars(sim):
         raise RuntimeError("Expected the stock MjSim soft reset")
     original = sim.reset
+    props = property_pass(inner)
+    previous = getattr(inner, "object_property_initializers", None)
+    passes = 1
 
     def reset():
+        nonlocal passes
+        if props:
+            passes += 1
+            inner.object_property_initializers = props * passes
         original()
         sim.forward()
         sim.forward()
@@ -195,6 +227,8 @@ def restore_solver(env, reset_fn=None, *args, **kwargs):
     try:
         return (env.reset if reset_fn is None else reset_fn)(*args, **kwargs)
     finally:
+        if props:
+            inner.object_property_initializers = previous
         del sim.reset
 
 

@@ -156,6 +156,8 @@ def read_run(path):
     rows = [entry["result"] for entry in entries]
     require(all(len(row["records"]) == 1 for row in rows), "Expected one record per lease")
     metrics = [row["records"][0]["metrics"] for row in rows]
+    if args.get("fresh_reset") and cfg["protocol"].get("reset_target") == "libero-fresh-instance-hard-reset-v2":
+        require(all(m["env_created"] == 1 for m in metrics), "Fresh instance reused across episodes")
     if args.get("cull_meshes"):
         require(all(0 <= m["skipped_faces"] <= m["bounded_faces"]
                     and 0 <= m["bounded_views"] <= m["camera_frames"] for m in metrics),

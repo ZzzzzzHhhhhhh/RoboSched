@@ -109,6 +109,37 @@ class ModelsTest(unittest.TestCase):
 
 
 class StepTest(unittest.TestCase):
+    def test_articulated_fixture_passes_match_a_fresh_environment_after_retries(self):
+        events = []
+        class Sim:
+            def reset(self):
+                pass
+            def forward(self):
+                pass
+
+        def sampler(kind, state):
+            p = type(kind, (), {})()
+            p.name, p.joint_ranges, p.state_type = state, (0, 1), state
+            return p
+
+        props = [sampler("OpenCloseSampler", "open"), sampler("TurnOnOffSampler", "turnon")] * 4
+        inner = Obj(hard_reset=False, sim=Sim(), object_property_initializers=props,
+                    parsed_problem={"initial_state": [["on"], ["open"], ["turnon"]]})
+        def retry():
+            for _ in range(2):
+                inner.sim.reset()
+                events.append([p.state_type for p in inner.object_property_initializers])
+        for _ in range(2):
+            FAST["restore_solver"](Obj(env=inner, reset=retry))
+            self.assertIs(inner.object_property_initializers, props)
+        self.assertEqual(events, [["open", "turnon"] * n for n in (2, 3, 2, 3)])
+        props.pop()
+        with self.assertRaisesRegex(RuntimeError, "sampler count"):
+            FAST["restore_solver"](Obj(env=inner, reset=retry))
+        props.append(sampler("Other", "turnon"))
+        with self.assertRaisesRegex(RuntimeError, "sampler"):
+            FAST["restore_solver"](Obj(env=inner, reset=retry))
+
     def test_snapshot_precedes_placement_and_preserves_factory_descriptor(self):
         class Sim:
             @classmethod

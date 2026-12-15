@@ -71,7 +71,7 @@ def protocol(args):
         "adapter": args.adapter,
         "B": args.batch,
         "L": args.length,
-        "reset_target": "robosuite-1.4-hard-reset",
+        "reset_target": "libero-fresh-instance-hard-reset-v2",
         "state_audit": "mjSTATE_INTEGRATION-v1",
         "chunk_camera": True,
         "data_revision": args.revision,

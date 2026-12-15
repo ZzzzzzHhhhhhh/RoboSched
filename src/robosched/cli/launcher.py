@@ -387,7 +387,7 @@ def run_distributed(
         # Never resume a hard-reset WAL into a run with different reset semantics.
         protocol.append("libero-soft-reset-v1")
     if libero_env.get("ROBOSCHED_LIBERO_CLEAN_SOFT_RESET") == "1":
-        protocol.append("libero-clean-preplacement-reset-v2")
+        protocol.append("libero-clean-preplacement-reset-v3")
     if libero_env.get("ROBOSCHED_LIBERO_AUDIT") == "1":
         protocol.append("libero-mjstate-integration-v1")
     coord_cmd += ["--protocol-id", hashlib.sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()]

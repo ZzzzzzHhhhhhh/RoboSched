@@ -329,6 +329,12 @@ def _get_slot(tid: int) -> tuple[_TaskSlot, bool]:
     layouts = _STATE["layouts"]
     key = layouts.keys[tid] if layouts else tid
     _STATE["rebound"] = False
+    if not _STATE["clean_soft_reset"]:
+        # Native reference: a new environment for every episode. A hard
+        # reset on the *same* Python object accumulates property samplers
+        # for drawers and switches, making results depend on worker order.
+        while lru:
+            lru.popitem(last=False)[1].close()
     if key in lru:
         lru.move_to_end(key)
         slot = lru[key]

@@ -17,26 +17,43 @@ def require(cond, reason):
         raise ValueError(reason)
 
 
+def selected_items(rows, limits, checkpoint):
+    """Rebuild a sparse evaluation independently of the producer's expansion."""
+    require(type(rows) is list and rows, "Missing explicit episodes")
+    expected = set()
+    for row in rows:
+        require(type(row) is list and len(row) == 3, "Invalid explicit episode")
+        suite, task, ep = row
+        require(type(suite) is str and suite in limits and type(task) is int and 0 <= task <= 9
+                and type(ep) is int and 0 <= ep <= 49, "Invalid explicit episode index")
+        expected.add((checkpoint, f"task-{task:04d}", ep, suite))
+    require(len(rows) == len(expected), "Duplicate explicit episode")
+    return expected
+
+
 def check_items(manifest, args, protocol):
-    """Two equally incomplete runs can agree. Recreate the requested product."""
+    """Two equally incomplete runs can agree. Recreate the requested work."""
     start = args.get("episode_start", 0)
-    tasks = parse_task_list(args["tasks"])
     checkpoints = manifest["checkpoints"]
     require(manifest["suite"] == protocol["suite"]
             and start == protocol.get("episode_start", 0)
             and args["seed"] == protocol["seed"]
-            and len(tasks) == len(set(tasks))
-            and 0 <= start < start + args["episodes"] <= 50
             and len(set(checkpoints)) == len(checkpoints)
             and [manifest["checkpoint_paths"][k] for k in checkpoints] == args["checkpoints"],
             "Inconsistent task, checkpoint, seed or episode range")
     mixed = protocol["suite"] == "libero_all"
     partition = args.get("partition")
-    suites = [None]
-    if mixed:
-        suites = [partition] if partition else list(protocol["max_steps"])
-    expected = {(ck, task, ep, suite) for ck in checkpoints for task in tasks
-                for ep in range(start, start + args["episodes"]) for suite in suites}
+    if "selection" in args:
+        require(mixed and len(checkpoints) == 1 and start == 0 and partition is None
+                and args["tasks"] is None and args["episodes"] is None, "Conflicting explicit workloads")
+        expected = selected_items(args["selection"], protocol["max_steps"], checkpoints[0])
+    else:
+        tasks = parse_task_list(args["tasks"])
+        require(len(tasks) == len(set(tasks)) and 0 <= start < start + args["episodes"] <= 50,
+                "Invalid task or episode range")
+        suites = ([partition] if partition else list(protocol["max_steps"])) if mixed else [None]
+        expected = {(ck, task, ep, suite) for ck in checkpoints for task in tasks
+                    for ep in range(start, start + args["episodes"]) for suite in suites}
     items = manifest["items"]
     require(len(items) == len(expected) == manifest["total_records"], "Incorrect manifest size")
     for item in items:
@@ -432,11 +449,14 @@ def read_run(path):
         expected_scenes = int(args["preload"] == "scene")
         if args["preload"] == "layouts":
             group = args.get("partition") or suite
-            expected_scenes = min(args["cache"], {"libero_all": 2, "libero_goal": 1,
-                                                   "libero_spatial": 1}.get(group, 0))
+            if "selection" in args:
+                catalogs = {s for s, _, _ in args["selection"]}
+            else:
+                catalogs = set(cfg["protocol"]["max_steps"]) if group == "libero_all" else {group}
+            expected_scenes = min(args["cache"], len(catalogs & {"libero_goal", "libero_spatial"}))
             ids = pool["catalog_indices"]
             require(len(ids) == len(set(ids)) == expected_scenes and
-                    all(type(i) is int and 0 <= i < (40 if group == "libero_all" else 10)
+                    all(type(i) is int and 0 <= i < 10 * len(catalogs)
                         for i in ids), "Unexpected dormant templates")
         require(pool["mode"] == args["preload"] and not pool["failed"]
                 and pool["children"] == args["workers"]
@@ -583,7 +603,7 @@ def read_run(path):
             "rule": rule,
             "pipeline": args.get("pipeline", "standard"),
             **({"input_stage": args["input_stage"], **{
-                "input_" + k: sum(l["server"].get("input_stages", {}).get(k, 0) for l in lanes)
+                "input_" + k: sum(lane["server"].get("input_stages", {}).get(k, 0) for lane in lanes)
                 for k in ("reserved", "overlap_s", "prep_s", "execute_s")
             }} if args.get("input_stage") == "ahead" else {}),
             "single_build": (args.get("single_build", False) or args.get("pipeline") == "shared")
@@ -607,7 +627,8 @@ def read_run(path):
 def compare_suites(references, candidate):
     """Compare serial, disjoint suite processes against one mixed process."""
     cfg, right, queries, combined = read_run(candidate)
-    require(cfg["protocol"]["suite"] == "libero_all" and cfg["args"].get("partition") is None,
+    require(cfg["protocol"]["suite"] == "libero_all" and cfg["args"].get("partition") is None
+            and "selection" not in cfg["args"],
             "Expected a complete cross-suite run")
     parts = []
     times = {}

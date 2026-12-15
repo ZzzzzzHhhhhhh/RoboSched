@@ -21,22 +21,27 @@ from session import PolicyGroup
 
 def validate(rows):
     """Restrict the per-job interface. Policy and device belong to the session."""
-    options = {"name", "suite", "partition", "episode_start", "episodes", "tasks",
+    options = {"name", "suite", "partition", "episode_start", "episodes", "tasks", "selection",
                "scheduler", "workers", "preload", "simulation", "wait_ms", "cycle_wait_ms",
                "sim_slots", "sim_order", "period_wait_ms", "routing", "mesh_passes", "lp_threads",
                "input_stage", "controller", "batch_order", "worker_nice"}
     require(type(rows) is list and rows, "Expected a nonempty list of jobs")
     names = set()
     for row in rows:
-        require(type(row) is dict and {"name", "episodes"} <= row.keys() <= options, "Bad job keys")
+        require(type(row) is dict and "name" in row and row.keys() <= options, "Bad job keys")
         name = row["name"]
         require(isinstance(name, str) and re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", name)
                 and name not in names, "Unsafe or repeated job name")
         names.add(name)
-        start = row.get("episode_start", 0)
-        count = row["episodes"]
-        require(type(start) is int and type(count) is int and 0 <= start < start + count <= 50,
-                "Bad episode range")
+        if "selection" in row:
+            require(not ({"suite", "partition", "tasks", "episodes", "episode_start"} & row.keys()),
+                    "An explicit selection defines all tasks, suites and initial states")
+            bench.selection_suites(row["selection"])
+        else:
+            start = row.get("episode_start", 0)
+            count = row.get("episodes")
+            require(type(start) is int and type(count) is int and 0 <= start < start + count <= 50,
+                    "Bad episode range")
         for key in ("tasks", "partition", "suite", "scheduler", "preload"):
             if key in row:
                 require(isinstance(row[key], str) and row[key] and not row[key].startswith("-"),
@@ -88,13 +93,13 @@ def run(out, plan, common, restart):
         for job in plan:
             name = job["name"]
             begin = time.monotonic()
-            extra = [f"--{k.replace('_', '-')}={v}" for k, v in job.items() if k != "name"]
+            extra = [f"--{k.replace('_', '-')}={v}" for k, v in job.items() if k not in ("name", "selection")]
             argv = [*common, "--out", str(out / name), *extra]
             if restart:
                 with launch() as owner:
-                    bench.main(argv, session=owner)
+                    bench.main(argv, session=owner, selection=job.get("selection"))
             else:
-                bench.main(argv, session=session)
+                bench.main(argv, session=session, selection=job.get("selection"))
             elapsed = time.monotonic() - begin
             # One job interval, not an additional independent cold-start sample.
             (out / (name + ".wall")).write_text(f"{elapsed:.9f}\n")

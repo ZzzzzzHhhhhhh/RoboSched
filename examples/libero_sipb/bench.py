@@ -81,6 +81,34 @@ def cpu_seconds():
     return time.process_time() + children.ru_utime + children.ru_stime
 
 
+def selection_suites(rows):
+    """Validate an explicit disjoint selection before loading any assets or model."""
+    if type(rows) is not list or not rows:
+        raise ValueError("Expected a nonempty list of [suite, task, initial state] triples")
+    seen = set()
+    for triple in rows:
+        if type(triple) is not list or len(triple) != 3:
+            raise ValueError("Each selection must give a suite, task and initial state")
+        suite, task, ep = triple
+        if (type(suite) is not str or suite not in HORIZONS or type(task) is not int
+                or type(ep) is not int or not 0 <= task < 10 or not 0 <= ep < 50):
+            raise ValueError(f"Invalid LIBERO episode {triple!r}")
+        if (suite, task, ep) in seen:
+            raise ValueError(f"Repeated LIBERO episode {triple!r}. Keep repetitions in separate runs")
+        seen.add((suite, task, ep))
+    return tuple(s for s in HORIZONS if any(row[0] == s for row in rows))
+
+
+def write_explicit(path, rows):
+    with path.open("x") as f:
+        for suite, task, ep in rows:
+            row = dict(task=task, episode=ep, seed=ep, item_id=f"{task}-ep-{ep:04d}")
+            if suite:
+                row.update(suite_id=suite, group_id=f"{suite}/{task}",
+                           item_id=f"{suite}/{row['item_id']}", max_steps=HORIZONS[suite])
+            f.write(json.dumps(row) + "\n")
+
+
 def write_items(path, tasks, start, count, *, suites=()):
     """Use explicit, stable IDs to separate evaluation from duration calibration."""
     from robosched.backends.command import parse_task_list
@@ -90,15 +118,8 @@ def write_items(path, tasks, start, count, *, suites=()):
         raise ValueError("Expected nonduplicated tasks and a positive episode range")
     if suites and not set(names) <= {f"task-{i:04d}" for i in range(10)}:
         raise ValueError("Combined evaluations require task ranges within 0-9")
-    with path.open("x") as f:
-        for suite in suites or (None,):
-            for ep in range(start, start + count):
-                for task in names:
-                    row = dict(task=task, episode=ep, seed=ep, item_id=f"{task}-ep-{ep:04d}")
-                    if suite:
-                        row.update(suite_id=suite, group_id=f"{suite}/{task}",
-                                   item_id=f"{suite}/{row['item_id']}", max_steps=HORIZONS[suite])
-                    f.write(json.dumps(row) + "\n")
+    write_explicit(path, ((s, task, ep) for s in suites or (None,)
+                          for ep in range(start, start + count) for task in names))
 
 
 def protocol(args):
@@ -170,7 +191,7 @@ def protocol(args):
     }
 
 
-def main(argv=None, *, session=None):
+def main(argv=None, *, session=None, selection=None):
     cpu_start = cpu_seconds()
     from robosched.core.affinity import AFFINITY_TAILS
 
@@ -186,11 +207,12 @@ def main(argv=None, *, session=None):
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--gpu", type=int, required=True)
     parser.add_argument("--workers", type=int, default=10)
-    parser.add_argument("--episodes", type=int, default=4)
+    parser.add_argument("--episodes", type=int, default=4 if selection is None else None)
     parser.add_argument("--episode-start", type=int, default=0,
                         help="First initial state index for each task. Useful for held-out tests")
-    parser.add_argument("--tasks", default="0-9")
-    parser.add_argument("--suite", choices=(*HORIZONS, "libero_all"), default="libero_goal")
+    parser.add_argument("--tasks", default="0-9" if selection is None else None)
+    parser.add_argument("--suite", choices=(*HORIZONS, "libero_all"),
+                        default="libero_goal" if selection is None else "libero_all")
     parser.add_argument("--partition", choices=tuple(HORIZONS),
                         help="Run just one disjoint part of the libero_all manifest")
     parser.add_argument("--replicas", type=int, help="Policy replicas on --gpu, default one")
@@ -319,16 +341,23 @@ def main(argv=None, *, session=None):
         parser.error("Choose one service, cycle or period wait policy with a cap of 0 to 5000 ms")
     if args.service_wait or args.cycle_wait_ms or args.period_wait_ms:
         args.adaptive_wait = True
-    if args.episode_start < 0 or args.episodes <= 0 or args.episode_start + args.episodes > 50:
-        parser.error("LIBERO needs a nonempty range of initial states within 0..49")
     combined = args.suite == "libero_all"
+    if selection is not None:
+        if (not combined or args.partition or args.episode_start or args.episodes is not None
+                or args.tasks is not None or len(args.checkpoints) != 1):
+            parser.error("Explicit selections require libero_all and one checkpoint, without range flags")
+        suites = selection_suites(selection)
+        args.selection = selection
+    else:
+        if args.episode_start < 0 or args.episodes <= 0 or args.episode_start + args.episodes > 50:
+            parser.error("LIBERO needs a nonempty range of initial states within 0..49")
+        suites = ((args.partition,) if args.partition else tuple(HORIZONS)) if combined else ()
     if args.partition and not combined:
         parser.error("--partition requires --suite libero_all")
     if combined and not shared:
         parser.error("Cross-suite evaluation requires --pipeline shared")
     if combined and args.preload == "scene":
         parser.error("For a mixed catalog, use --preload imports or --preload layouts")
-    suites = ((args.partition,) if args.partition else tuple(HORIZONS)) if combined else ()
     if args.reuse_layouts and args.suite not in ("libero_goal", "libero_spatial", "libero_all"):
         parser.error("Task rebinding requires the Goal or Spatial tabletop adapter")
     if args.suite != "libero_goal" and args.renderer != "osmesa":
@@ -498,7 +527,10 @@ def main(argv=None, *, session=None):
         work = ["--tasks", args.tasks]
         if args.episode_start or combined:
             path = out / "items.jsonl"
-            write_items(path, args.tasks, args.episode_start, args.episodes, suites=suites)
+            if selection is not None:
+                write_explicit(path, ((s, f"task-{tid:04d}", ep) for s, tid, ep in selection))
+            else:
+                write_items(path, args.tasks, args.episode_start, args.episodes, suites=suites)
             work = ["--items-jsonl", str(path)]
         cmd = [
             sys.executable,
@@ -512,7 +544,7 @@ def main(argv=None, *, session=None):
             worker,
             *work,
             "--episodes",
-            str(args.episodes),
+            str(args.episodes if selection is None else 1),  # ignored for explicit items
             "--suite",
             args.suite,
             "--benchmark",
@@ -631,7 +663,8 @@ def main(argv=None, *, session=None):
                 if args.batch_order != "fifo":
                     from robosched.backends.command import parse_task_list
 
-                    count = len(parse_task_list(args.tasks)) * args.episodes * max(1, len(suites))
+                    count = (len(selection) if selection is not None else
+                             len(parse_task_list(args.tasks)) * args.episodes * max(1, len(suites)))
                     command.extend(["--batch-order", args.batch_order, "--episode-count", str(count)])
                     if args.batch_order == "slots":
                         command.extend(["--order-workers", str(args.workers)])

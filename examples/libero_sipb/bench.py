@@ -285,6 +285,8 @@ def main(argv=None, *, session=None, selection=None, pool=None):
                         help="Select CPU image packing. Direct builds pack_pixels.c with cc and requires tensor hashes")
     parser.add_argument("--audit-model-inputs", action="store_true",
                         help="Hash canonical native GR00T model tensors and row seeds")
+    parser.add_argument("--tensor-readers", type=int, default=1,
+                        help="Concurrent per-row hashes before inference, within the policy CPU mask")
     parser.add_argument("--batch-order", choices=("fifo", "remaining", "drain", "caps", "slots"), default="fifo",
                         help="Choose FIFO, median lengths, or caps with optional queued work after reset")
     parser.add_argument("--cycle-wait-ms", type=float, default=0.0,
@@ -430,6 +432,10 @@ def main(argv=None, *, session=None, selection=None, pool=None):
         parser.error("CPU input layout and tensor hashes require the native GR00T adapter")
     if args.input_layout == "direct" and not args.audit_model_inputs:
         parser.error("Direct image packing requires --audit-model-inputs")
+    if not 1 <= args.tensor_readers <= min(32, len(policy_cpus), args.batch):
+        parser.error("Choose a positive --tensor-readers up to 32, the policy CPU count and the batch width")
+    if args.tensor_readers > 1 and not args.audit_model_inputs:
+        parser.error("Parallel tensor readers require --audit-model-inputs")
     if args.input_stage != "serial" and (args.adapter == "pi05" or len(args.checkpoints) != 1
                                          or args.sim_slots or args.reference_runtime):
         parser.error("Input overlap requires one GR00T checkpoint without a simulation window")
@@ -704,6 +710,8 @@ def main(argv=None, *, session=None, selection=None, pool=None):
                     command.extend(["--input-layout", args.input_layout])
                 if args.audit_model_inputs:
                     command.append("--audit-model-inputs")
+                    if args.tensor_readers > 1:
+                        command.extend(["--tensor-readers", str(args.tensor_readers)])
                 if args.batch_order != "fifo":
                     from robosched.backends.command import parse_task_list
 

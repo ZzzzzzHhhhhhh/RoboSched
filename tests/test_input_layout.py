@@ -12,7 +12,7 @@ from robosched.cli.pairs import validate_exchange
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples/libero_sipb"
 with patch.object(sys, "path", [str(EXAMPLES), *sys.path]):
     from compare import check_layout
-    from input_layout import PixelTable, image_order, model_inputs, arrange
+    from input_layout import PixelTable, TensorReaders, image_order, model_inputs, arrange
     from sequence import validate
     from session import difference, split_command
 
@@ -35,12 +35,23 @@ class LayoutCase(unittest.TestCase):
         self.assertEqual(a,b)
         self.assertEqual(job["input_layout"],"dense")
         self.assertIn("--audit-model-inputs",a)
+        c, extra = split_command([*base, "--tensor-readers", "4"])
+        self.assertEqual((a, extra["tensor_readers"]), (c, 4))
+        for n in (0, 33, True, "2"):
+            with self.assertRaises(ValueError):
+                validate([dict(jobs[0], tensor_readers=n)])
+            with self.assertRaises(ValueError):
+                TensorReaders().select(n)
 
     def test_hashed_and_packed_are_independent(self):
         engine = dict(model_rows=9,model_hash_s=.1,packed_batches=2,packed_images=18,interleaved_views=18)
         srv = dict(requests=9,batches=2)
         cfg = dict(adapter="native",input_layout="dense",audit_model_inputs=True)
         check_layout(cfg,engine,srv)
+        check_layout(dict(cfg, tensor_readers=3), dict(engine, model_readers=3), srv)
+        for n in (0, 1, 2, 5, True):
+            with self.assertRaises(ValueError):
+                check_layout(dict(cfg, tensor_readers=3), dict(engine, model_readers=n), srv)
         check_layout(cfg,dict(engine,interleaved_views=0),srv)
         for k in engine:
             with self.assertRaises(ValueError):
@@ -149,6 +160,22 @@ class TensorCases(unittest.TestCase):
                 model_inputs(({"x":x},first[1],first[2],2),4)
         with self.assertRaises(ValueError):
             model_inputs(first,8)
+
+    def test_concurrent_readers_and_restoring_serial_mode(self):
+        pool = TensorReaders()
+        self.addCleanup(pool.close)
+        seed = list(range(8))
+        clips = torch.arange(16*1241).reshape(16, 1241).to(torch.bfloat16)[:, ::2]
+        for n in (4, 3, 1, 2, 1):
+            pool.select(n)
+            self.assertEqual(pool.executor is None, n == 1)
+            for count in range(1, 9):
+                state = np.arange(count*8, dtype=np.float32).reshape(count,8)[:, ::-1]
+                val = ({"frames": clips, "nested": {"lang": torch.arange(8)}}, {"x": state}, seed, count)
+                self.assertEqual(model_inputs(val, 8), model_inputs(val, 8, executor=pool.executor))
+            bad = ({"x": clips[:, :0]}, {"x": state}, seed, count)
+            with self.assertRaises(ValueError):
+                model_inputs(bad, 8, executor=pool.executor)
 
 
 if __name__ == "__main__":

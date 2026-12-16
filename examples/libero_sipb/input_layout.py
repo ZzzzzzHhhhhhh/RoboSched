@@ -200,7 +200,32 @@ class Layout:
                     checked_pixel_shapes=len(self.direct.checked))
 
 
-def model_inputs(payload, width):
+class TensorReaders:
+    """One pool per policy. Reconfigure only after the previous job drains."""
+
+    def __init__(self):
+        self.executor = None
+        self.count = 1
+
+    def select(self, count):
+        from concurrent.futures import ThreadPoolExecutor
+
+        if type(count) is not int or not 1 <= count <= 32:
+            raise ValueError("Expected 1 to 32 tensor readers")
+        if count != self.count:
+            self.close()
+            if count > 1:
+                self.executor = ThreadPoolExecutor(max_workers=count, thread_name_prefix="tensor")
+                self.count = count
+
+    def close(self):
+        if self.executor is not None:
+            self.executor.shutdown(wait=True)
+            self.executor = None
+            self.count = 1
+
+
+def model_inputs(payload, width, *, executor=None):
     """Hash each real row after packing, padding and dtype conversion.
 
     Include all state values used for decoding and the per-query seed.
@@ -214,6 +239,7 @@ def model_inputs(payload, width):
     if not 0 < size <= width == len(seeds):
         raise ValueError("Invalid batch size for tensor audit")
     streams = [hashlib.sha256(f"rs-input-v1/{seeds[i]}/".encode()) for i in range(size)]
+    segments = [] if executor is not None and size > 1 else None
 
     def visit(node, key, n):
         if isinstance(node, Mapping):
@@ -239,10 +265,32 @@ def model_inputs(payload, width):
             raw = np.ascontiguousarray(node)
         data = memoryview(raw).cast("B")
         count = len(data)//n
+        if segments is not None:
+            # Retain even temporary contiguous arrays until all rows have been checked.
+            segments.append((header, data.toreadonly(), count))
+            return
         for i, stream in enumerate(streams):
             stream.update(header)
             stream.update(data[i*count:(i+1)*count])
 
     visit(batch, ["input"], width)
     visit(state, ["state"], size)
+    if segments is not None:
+        from concurrent.futures import wait
+
+        def hash_row(i):
+            for header, data, count in segments:
+                streams[i].update(header)
+                streams[i].update(data[i*count:(i+1)*count])
+
+        # No GPU work on this payload, buffer reuse or publication before the
+        # last read completes. Drain already submitted work even on failure.
+        pending = []
+        try:
+            for i in range(size):
+                pending.append(executor.submit(hash_row, i))
+        finally:
+            wait(pending)
+        for future in pending:
+            future.result()
     return [h.hexdigest() for h in streams]

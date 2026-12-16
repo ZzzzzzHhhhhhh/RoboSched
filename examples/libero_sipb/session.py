@@ -60,7 +60,7 @@ def difference(current, previous):
 
 
 def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolicyServer, stages=None,
-               select_layout=None):
+               select_layout=None, select_readers=None):
     """Child side. Only accept a new job after closing the previous socket."""
     stream = sys.stdin if stream is None else stream
     previous = {}
@@ -81,6 +81,11 @@ def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolic
             select_layout(layout)
         elif layout != "original":
             raise ValueError("This adapter cannot change its input layout")
+        readers = job.get("tensor_readers", 1)
+        if select_readers:
+            select_readers(readers)
+        elif readers != 1:
+            raise ValueError("This adapter cannot parallelize tensor audits")
 
         def immutable(path):
             if path != initial:
@@ -157,6 +162,10 @@ def split_command(command):
     if "--input-layout" in fixed:
         pos = fixed.index("--input-layout")
         job["input_layout"] = fixed[pos+1]
+        del fixed[pos:pos+2]
+    if "--tensor-readers" in fixed:
+        pos = fixed.index("--tensor-readers")
+        job["tensor_readers"] = int(fixed[pos+1])
         del fixed[pos:pos+2]
     return tuple(fixed), job
 

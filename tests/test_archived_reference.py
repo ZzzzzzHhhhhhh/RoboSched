@@ -85,7 +85,8 @@ class SavedReference(unittest.TestCase):
                 patch.object(evaluate, "read_run", return_value=(cfg, self.folder, q, dict(rule="split"))):
             self.assertEqual(evaluate.check_reference(self.path, 1, "f"), cfg)
             for field, value in dict(fresh_reset=False, input_layout="dense", partition="libero_goal",
-                                     selection=[], lp_threads=0, audit_model_inputs=False, episodes=2).items():
+                                     selection=[], lp_threads=0, audit_model_inputs=False, episodes=2,
+                                     tensor_readers=2).items():
                 with patch.dict(cfg["args"], {field: value}), self.assertRaises(ValueError):
                     evaluate.check_reference(self.path, 1, "f")
             q.pop()

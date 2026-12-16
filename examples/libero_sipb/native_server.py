@@ -9,6 +9,7 @@ import signal
 import threading
 import time
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -58,6 +59,7 @@ def main():
     ap.add_argument("--input-stage", choices=("serial", "ahead"), default="serial")
     ap.add_argument("--input-layout", choices=("original", "dense", "direct"), default="original")
     ap.add_argument("--audit-model-inputs", action="store_true")
+    ap.add_argument("--tensor-readers", type=int, default=1)
     ap.add_argument("--batch-order", choices=("fifo", "remaining", "drain", "caps", "slots"), default="fifo")
     ap.add_argument("--order-workers", type=int, default=0)
     ap.add_argument("--episode-count", type=int, default=0)
@@ -69,6 +71,21 @@ def main():
     ap.add_argument("--pi05", action="store_true")
     ap.add_argument("--session", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
+    from input_layout import TensorReaders
+
+    with closing(TensorReaders()) as readers:
+        serve(args, readers, ap)
+
+
+def serve(args, readers, ap):
+    def select_readers(count):
+        if not 1 <= count <= min(args.canonical_b, len(os.sched_getaffinity(0))):
+            raise ValueError("Tensor readers exceed batch width or policy CPU mask")
+        if count > 1 and not args.audit_model_inputs:
+            raise ValueError("Tensor readers require canonical model input hashes")
+        readers.select(count)
+
+    select_readers(args.tensor_readers)
     t0 = time.monotonic()
     widths = Counter()
     if args.pi05:
@@ -123,7 +140,8 @@ def main():
             if (engine["real_queries"], engine["calls"]) != (policy._total_items, policy._batch_calls):
                 raise RuntimeError("Disagreement with the pi05 model's service counters")
             return engine
-        return dict(policy.summary(), boot_s=boot_s, **layout.summary(), **audited)
+        return dict(policy.summary(), boot_s=boot_s, model_readers=readers.count,
+                    **layout.summary(), **audited)
 
     from robosched.serving.ahead import InputStages
 
@@ -132,7 +150,7 @@ def main():
         payload = policy.prepare_batch(observations)
         if args.audit_model_inputs:
             start = time.monotonic()
-            proofs = model_inputs(payload, args.canonical_b)
+            proofs = model_inputs(payload, args.canonical_b, executor=readers.executor)
             if len(proofs) != len(rows):
                 raise RuntimeError("Missing CPU tensor row")
             for row, proof in zip(rows, proofs):
@@ -149,7 +167,7 @@ def main():
         from session import serve_jobs
 
         try:
-            serve_jobs(args, infer, snapshot, stages=stages,
+            serve_jobs(args, infer, snapshot, stages=stages, select_readers=select_readers,
                        select_layout=None if layout is None else layout.select)
         finally:
             policy.unload()

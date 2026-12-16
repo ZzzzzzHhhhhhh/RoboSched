@@ -25,7 +25,8 @@ def validate(rows):
     options = {"name", "suite", "partition", "episode_start", "episodes", "tasks", "selection",
                "scheduler", "workers", "preload", "simulation", "wait_ms", "cycle_wait_ms",
                "sim_slots", "sim_order", "period_wait_ms", "routing", "mesh_passes", "lp_threads",
-               "input_stage", "input_layout", "controller", "batch_order", "worker_nice"}
+               "input_stage", "input_layout", "controller", "batch_order", "worker_nice",
+               "tensor_readers"}
     require(type(rows) is list and rows, "Expected a nonempty list of jobs")
     names = set()
     for row in rows:
@@ -66,6 +67,9 @@ def validate(rows):
             require(row["input_stage"] in ("serial", "ahead"), "Unknown input pipeline")
         if "input_layout" in row:
             require(row["input_layout"] in ("original", "dense", "direct"), "Unknown CPU input layout")
+        if "tensor_readers" in row:
+            require(type(row["tensor_readers"]) is int and 1 <= row["tensor_readers"] <= 32,
+                    "Invalid tensor reader count")
         if "controller" in row:
             require(row["controller"] in ("stock", "fused"), "Unknown controller mode")
         if "batch_order" in row:

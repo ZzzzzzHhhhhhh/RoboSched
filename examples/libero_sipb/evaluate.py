@@ -32,15 +32,18 @@ PROFILES = {
 }
 
 
-def primary(size, workers, profile, separate, threads, *, scheduler="capacity", worker_nice=None):
+def primary(size, workers, profile, separate, threads, *, scheduler="capacity", worker_nice=None,
+            tensor_readers=1):
     require(type(size) is int and 1 <= size <= 50 and type(separate) is bool
             and profile in PROFILES, "Invalid evaluation profile")
     require(scheduler in ("capacity", "split", "fifo", "openings", "occupancy"), "Invalid scheduling rule")
     require(worker_nice is None or type(worker_nice) is int and 0 <= worker_nice <= 19,
             "Expected a simulation nice increment in [0,19]")
+    require(type(tensor_readers) is int and 1 <= tensor_readers <= 8, "Expected 1 to 8 tensor readers")
     control, stage, layout = PROFILES[profile]
     return dict(name="primary", scheduler=scheduler, simulation="optimized", workers=workers,
                 **({"worker_nice": worker_nice} if worker_nice is not None else {}),
+                **({"tensor_readers": tensor_readers} if tensor_readers > 1 else {}),
                 suite="libero_all", tasks="0-9", episode_start=0, episodes=size, lp_threads=threads,
                 mesh_passes="separate" if separate else "combined", controller=control,
                 input_stage=stage, input_layout=layout)
@@ -88,6 +91,7 @@ def check_reference(path, size, expected):
                     mesh_passes="combined", lp_threads=2, render_batch=0, replicas=1,
                     record_actions=True, fingerprint_assets=True, audit_model_inputs=True)
     require(len(q) == len(GROUPS)*size and job["rule"] == "split" and "resident" not in cfg
+            and args.get("tensor_readers", 1) == 1
             and "selection" not in args and all(args.get(k) == v for k, v in settings.items()),
             "Require the full fresh reference for this grid")
     return cfg
@@ -182,7 +186,8 @@ def report(out):
     first = path / "primary"
     require(draw["primary"] == seal(first), "Primary results changed after selection")
     plan = [primary(size, workers, draw["profile"], draw["separate"], draw["threads"],
-                    scheduler=draw.get("scheduler", "capacity"), worker_nice=draw.get("worker_nice"))]
+                    scheduler=draw.get("scheduler", "capacity"), worker_nice=draw.get("worker_nice"),
+                    tensor_readers=draw.get("tensor_readers", 1))]
     archived = "archived_reference" in draw
     require(archived == (out/"archive").exists() and (not archived or quota == 0),
             "Archived and new checks cannot be combined")
@@ -290,6 +295,7 @@ def execute(args):
     quota = 0 if args.reference else (size if args.verify == "all" else int(args.verify))
     require(0 <= quota <= size, "Rerun quota must be between zero and episodes per task")
     options = dict(size=size, workers=args.workers, profile=args.profile, scheduler=args.scheduler,
+                   tensor_readers=args.tensor_readers,
                    worker_nice=args.worker_nice, separate=bool(args.pass_library), threads=args.lp_threads)
     first = primary(**options)
     sequence.validate([first])
@@ -340,6 +346,8 @@ def main():
     ap.add_argument("--workers", type=int, default=24)
     ap.add_argument("--asset-readers", type=int, default=1,
                     help="Concurrent file reads for SHA-256 before loading the checkpoint (1 to 32)")
+    ap.add_argument("--tensor-readers", type=int, default=1,
+                    help="Concurrent row checks before each model call (1 to 8)")
     ap.add_argument("--scheduler", choices=("capacity", "split", "fifo", "openings", "occupancy"),
                     default="capacity", help="Assignment for the primary grid only")
     ap.add_argument("--worker-nice", type=int, default=0,
@@ -356,6 +364,8 @@ def main():
     args = ap.parse_args()
     if not 1 <= args.asset_readers <= 32:
         ap.error("Use 1 to 32 --asset-readers")
+    if not 1 <= args.tensor_readers <= 8:
+        ap.error("Use 1 to 8 --tensor-readers")
     if args.inspect:
         if args.reference or args.out:
             ap.error("--inspect reads its own saved reference and requires no new output")

@@ -163,6 +163,11 @@ def check_layout(args, engine, srv):
     dense = layout != "original"
     direct = layout == "direct"
     hashed = args.get("audit_model_inputs", False)
+    readers = args.get("tensor_readers", 1)
+    measured = engine.get("model_readers", 1)
+    require(type(readers) is int and 1 <= readers <= min(args.get("batch", 32), 32)
+            and type(measured) is int and readers == measured
+            and (hashed or readers == 1), "Inconsistent tensor reader count")
     require(type(hashed) is bool and (not (dense or hashed) or args["adapter"] == "native"),
             "Invalid CPU input audit settings")
     n = srv["requests"]
@@ -654,6 +659,9 @@ def read_run(path):
         srv = lane["server"]
         if "policy_cpus" in args:
             require(lane["cpus"] == cfg["placement"]["policy"], "Policy CPU placement mismatch")
+            require(type(args.get("tensor_readers", 1)) is int
+                    and args.get("tensor_readers", 1) <= len(lane["cpus"]),
+                    "Tensor readers exceed the service CPU mask")
         check_batches(srv, args["batch"])
         check_batch_cpu(args, srv)
         check_layout(args, lane["engine"], srv)
@@ -788,7 +796,8 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
     if include_pipeline:
         # Only initialization, shutdown and input preparation may differ. Keep
         # workers, devices, evaluation protocol and service settings fixed.
-        changed = a["args"].get("input_layout", "original") != b["args"].get("input_layout", "original")
+        changed = any(a["args"].get(k, default) != b["args"].get(k, default) for k, default in
+                      (("input_layout", "original"), ("tensor_readers", 1)))
         require(not changed or all(z["args"].get("audit_model_inputs") for z in (a,b)),
                 "Changing CPU input layout requires --audit-model-inputs on both runs")
         for cfg in (a, b):
@@ -796,6 +805,7 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
             cfg["args"].pop("single_build", None)
             cfg["args"].pop("input_stage", None)
             cfg["args"].pop("input_layout", None)
+            cfg["args"].pop("tensor_readers", None)
     if include_wait:
         for cfg in (a, b):
             for flag in ("service_wait", "adaptive_wait", "wait_ms", "cycle_wait_ms", "period_wait_ms",

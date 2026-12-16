@@ -49,6 +49,12 @@ Use `--asset-readers 4` on a fast local disk to hash different files concurrentl
 
 The session checks for tree changes after hashing and again after each job. No hash is reused between separate invocations. Use immutable inputs throughout a run. `timing.json` reports the bound manifest's `asset_reader_limit`, `asset_unique_bytes` and the current job's `asset_check_s`. Only the first job in a session reads all bytes. Use an outer wall clock to include this work in deployment timings.
 
+## CPU cost of per-request evidence
+
+With spare CPU capacity, try `--tensor-readers 4` for the primary job. Each real request owns an independent SHA-256 stream over its seed, model inputs and decoding state. At most one thread updates a given stream. The service waits for every row before exposing the batch to inference. The order of the fields, the bytes and the request identifiers stay fixed. The reference returns to one reader. The default is one reader throughout.
+
+These threads share the policy's CPU mask. Allocating more to hashing can slow the simulator or delay launches. The `model_hash_s` and `model_readers` fields in `stats.json` describe wall time inside this check and its concurrency limit. With input overlap, part of this time may be hidden behind the previous call. Use `compare.py --include-pipeline` for audited pairs with different row concurrency.
+
 ## How to read the verification scope
 
 * `--verify all` is the default. Only `scope=all` and `trajectory_verified=true` indicate a full paired match. The checker compares each episode's two RGB views, observed robot signals, policy requests, CPU model inputs, full reply chunks, executed controls, state digests, rewards, terminal flags, lengths and outcome.

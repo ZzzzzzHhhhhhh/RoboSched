@@ -8,6 +8,7 @@ from itertools import permutations, product
 
 from robosched.agents import Changed, Clock, Job, Limits, Outcome, View, capacity, digest, fits, release_delay, run
 from robosched.agents.admission import lead_ns
+from robosched.agents import serve
 
 
 class CounterSession:
@@ -110,6 +111,77 @@ class TestLimits(unittest.TestCase):
 
 
 class TestSessions(unittest.IsolatedAsyncioTestCase):
+    async def test_stream_backpressure_eof_and_closed_manifest_equivalence(self):
+        release = asyncio.Event()
+        full = asyncio.Event()
+        submitted, returned = [], {}
+
+        class SlowStart(CounterSession):
+            async def wait_ready(self):
+                await release.wait()
+
+        def jobs():
+            return [replace(single(SlowStart()), kind="web" if i % 3 else "sim",
+                            key=str(i), reuse_key=str(i % 4)) for i in range(20)]
+
+        async def incoming():
+            for job in jobs():
+                submitted.append(job.key)
+                if len(submitted) == 5:
+                    full.set()
+                yield job
+
+        async def collect(result):
+            self.assertNotIn(result.key, returned)
+            returned[result.key] = result.trace
+
+        settings = Limits(2, 1, 1, "adaptive", locality=2)
+        stream = asyncio.create_task(serve(incoming(), collect, settings,
+                                           backlog=3, slots={"sim": 1}))
+        await asyncio.wait_for(full.wait(), 2)
+        await asyncio.sleep(0)
+        self.assertEqual(len(submitted), 5)
+        release.set()
+        summary = await asyncio.wait_for(stream, 3)
+        self.assertEqual((summary.submitted, summary.delivered, summary.peak_waiting), (20, 20, 3))
+        serial = await run(jobs(), Limits(1))
+        self.assertEqual(returned, {x.key: x.trace for x in serial.results})
+
+    async def test_stream_cancels_source_and_rejects_duplicates(self):
+        closed = asyncio.Event()
+        sent = asyncio.Event()
+        counter = CounterSession(stop=1)
+
+        async def source():
+            try:
+                yield single(counter)
+                sent.set()
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        async def lost(row):
+            await sent.wait()
+            raise OSError("consumer failed")
+
+        with self.assertRaisesRegex(OSError, "consumer failed"):
+            await asyncio.wait_for(serve(source(), lost, backlog=1), 2)
+        self.assertTrue(closed.is_set())
+        self.assertEqual(counter.writes, 1)
+
+        async def feed(n):
+            for _ in range(n):
+                yield single(CounterSession())
+
+        async def collect(row):
+            pass
+
+        with self.assertRaisesRegex(ValueError, "unique"):
+            await serve(feed(2), collect)
+        with self.assertRaises(ValueError):
+            await serve(feed(0), collect, backlog=0)
+        self.assertEqual((await serve(feed(0), collect)).delivered, 0)
+
     async def test_external_wait_does_not_block_an_unrelated_decision(self):
         ready = asyncio.Event()
 

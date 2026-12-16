@@ -332,13 +332,25 @@ class _Ready:
         self.queues = {}
         self.free = {}
         self.recent = {}
+        self.rank = {}
+        self.live = live
+        self.slots = slots
         self.locality = locality
-        for i, job in enumerate(jobs):
-            group = self.queues.setdefault(job.kind, deque())
-            group.append((i, len(group), job))
-            self.free[job.kind] = slots.get(job.kind, live)
-        self.heads = [(q[0][0], kind) for kind, q in self.queues.items()]
-        heapq.heapify(self.heads)
+        self.heads = []
+        self.arrivals = 0
+        for job in jobs:
+            self.add(job)
+
+    def add(self, job):
+        kind = job.kind
+        group = self.queues.setdefault(kind, deque())
+        self.free.setdefault(kind, self.slots.get(kind, self.live))
+        if not group and self.free[kind]:
+            heapq.heappush(self.heads, (self.arrivals, kind))
+        position = self.rank.get(kind, 0)
+        group.append((self.arrivals, position, job))
+        self.rank[kind] = position+1
+        self.arrivals += 1
 
     def take(self):
         if not self.heads:
@@ -373,6 +385,28 @@ class _Ready:
         self.free[kind] += 1
 
 
+def _options(limits, slots):
+    if not isinstance(limits, Limits):
+        raise TypeError("Expected Limits")
+    if slots is not None and not isinstance(slots, Mapping):
+        raise TypeError("Use a mapping from service class to a session cap")
+    slots = dict(slots or {})
+    for name, n in slots.items():
+        _name("service class", name)
+        _count("slots", n, 1)
+    return slots
+
+
+async def _together(tasks):
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 async def run(jobs: Iterable[Job], limits: Limits = Limits(), *,
               slots: Mapping[str, int] | None = None) -> Run:
     """Execute each job once. Fail the run on exceptions or ambiguous effects.
@@ -387,17 +421,10 @@ async def run(jobs: Iterable[Job], limits: Limits = Limits(), *,
     Return results in the original order.
     Await all cancelled siblings before returning control to the caller.
     """
-    if not isinstance(limits, Limits):
-        raise TypeError("Expected Limits")
+    slots = _options(limits, slots)
     jobs = list(jobs)
     if not jobs or not all(isinstance(j, Job) for j in jobs) or len({j.key for j in jobs}) != len(jobs):
         raise ValueError("Expected a nonempty list of uniquely keyed jobs")
-    if slots is not None and not isinstance(slots, Mapping):
-        raise TypeError("Use a mapping from service class to a session cap")
-    slots = dict(slots or {})
-    for name, n in slots.items():
-        _name("service class", name)
-        _count("slots", n, 1)
     runtime = _Runner(limits)
     queue = _Ready(jobs, slots, limits.live, limits.locality)
     completed = {}
@@ -411,14 +438,7 @@ async def run(jobs: Iterable[Job], limits: Limits = Limits(), *,
             finally:
                 queue.release(job)
 
-    workers = [asyncio.create_task(worker()) for _ in range(min(len(jobs), limits.live))]
-    try:
-        await asyncio.gather(*workers)
-    except BaseException:
-        for task in workers:
-            task.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
-        raise
+    await _together([asyncio.create_task(worker()) for _ in range(min(len(jobs), limits.live))])
     elapsed = runtime.now()
     return Run(limits, elapsed, runtime.gate.peak, tuple(completed[j.key] for j in jobs),
                runtime.clocks.peak, tuple(sorted(slots.items())))

@@ -1,7 +1,7 @@
-"""Schedule-Invariant Pipelined Micro-Batching (SIPB) primitives & Little's Law planner.
+"""Schedule-Invariant Pipelined Micro-Batching (SIPB) primitives and capacity planning.
 
-Guarantees bit-exact per-episode schedule invariance under batched VLA inference
-without modifying model weights, architecture, precision, or CUDA kernels:
+Control the shape and random stream of policy calls, then check the resulting
+trajectories on the actual adapter and device.
 
 1. Stateless per-(episode_id, step) cryptographic seeding (`query_seed`) +
    independent per-slot noise injection (`PerItemRandnContext`).
@@ -10,9 +10,8 @@ without modifying model weights, architecture, precision, or CUDA kernels:
 3. Post-collation tensor padding (`pad_collated_batch`) to canonical batch width `B*`
    so padded slots incur zero CPU image/text preprocessing cost while preserving
    bit-exact GPU tensor layouts (including concatenated vision-patch tensors).
-4. Analytical Little's Law pipeline optimizer (`plan_sipb_pipeline`) jointly choosing
-   canonical `(B*, g*, K*, async_prep)` under GPU VRAM and CPU worker budgets.
-5. Self-certification audit (`audit_schedule_invariance`) verifying order reversal,
+4. Discrete worker sizing for a declared width or a legacy fluid estimate.
+5. Adapter checks (`audit_schedule_invariance`) covering order reversal,
    circular slot shift, tail clone padding, and heterogeneous-neighbor invariance.
 """
 
@@ -23,6 +22,7 @@ import math
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any
 
 
@@ -180,7 +180,7 @@ class SIPBProfilePoint:
 
 @dataclass(frozen=True)
 class SIPBPlan:
-    """Recommended SIPB configuration solving the coupled GPU-CPU pipeline bottleneck."""
+    """A planning estimate. Check whole-program throughput before deploying."""
 
     canonical_b: int
     replicas: int
@@ -190,6 +190,19 @@ class SIPBPlan:
     predicted_steps_per_s: float
     estimated_vram_gib: float
     bottleneck: str
+    routing_model: str = "fluid"
+    saturation_workers: int | None = None
+    rate_upper_steps_per_s: float | None = None
+
+
+def _locked_population(point, replicas, workers, gap, async_prep, routing):
+    from robosched.core.population import size_pool
+
+    times = [Fraction(str(t)) for t in (point.prep_ms, point.gpu_ms, gap)]
+    scale = math.lcm(*(x.denominator for x in times))
+    ticks = [int(x * scale) for x in times]
+    plan = size_pool(workers, replicas, point.batch_size, *ticks, overlap=async_prep, routing=routing)
+    return plan, 1000 * scale
 
 
 def plan_sipb_pipeline(
@@ -204,26 +217,41 @@ def plan_sipb_pipeline(
     vram_headroom_gib: float = 2.0,
     allow_async_prep: bool = False,
     async_prep_min_gain: float = 0.08,
+    canonical_b: int | None = None,
+    routing: str | None = None,
 ) -> SIPBPlan:
-    """Select optimal `(B*, g*, K*, async_prep)` using Little's Law closed-loop analysis.
+    """Choose a configuration under worker and GPU memory limits.
 
     Models a closed-loop evaluation pool with `g` policy replicas, canonical batch width
     `B*`, and `K` simulator workers where each worker spends `sim_chunk_ms` between policy
-    queries and advances `action_horizon` simulator steps per query. By default
-    `allow_async_prep=False` because in Python/PyTorch servers threaded prep contends on
-    the GIL with fine-grained op dispatch while multiprocess queues incur tensor IPC copy
-    overhead; enable only when a zero-copy GIL-free preprocessor is available.
+    queries and advances `action_horizon` simulator steps per query. Set
+    `canonical_b` to lock the protocol and size indivisible calls. Default
+    routing for this mode is modulo assignment. Pooled estimates assume
+    flexible assignment to identical independent lanes. Unlocked legacy
+    calls retain the continuous-rate approximation across profile points.
+    Use measured times at the intended concurrency and recheck the result.
     """
     if not profile:
         raise ValueError("profile must contain at least one SIPBProfilePoint")
-    if sim_chunk_ms <= 0.0 or action_horizon <= 0:
-        raise ValueError("sim_chunk_ms and action_horizon must be positive")
-    usable_vram = max(0.0, float(gpu_vram_gib) - float(vram_headroom_gib))
+    if canonical_b is None and routing is not None:
+        raise ValueError("Select canonical_b before choosing a routing model")
+    locked = canonical_b is not None
+    if locked and (type(canonical_b) is not int or canonical_b < 1
+                   or routing not in (None, "fixed", "pooled")):
+        raise ValueError("Expected a positive canonical width and fixed or pooled routing")
+    if (any(type(n) is not int or n <= 0 for n in (action_horizon, max_workers, max_replicas))
+            or any(not math.isfinite(v) or v < 0 for v in
+                   (sim_chunk_ms, gpu_vram_gib, worker_vram_gib, vram_headroom_gib, async_prep_min_gain))
+            or sim_chunk_ms == 0 or gpu_vram_gib <= vram_headroom_gib):
+        raise ValueError("Invalid service times, concurrency, memory or preparation budget")
+    usable_vram = Fraction(str(gpu_vram_gib)) - Fraction(str(vram_headroom_gib))
 
     best: SIPBPlan | None = None
     for pt in profile:
-        b = int(pt.batch_size)
-        if b <= 0 or pt.gpu_ms <= 0.0 or pt.prep_ms < 0.0:
+        b = pt.batch_size
+        if (type(b) is not int or b < 1 or (locked and b != canonical_b)
+                or not all(math.isfinite(x) for x in (pt.gpu_ms, pt.prep_ms, pt.vram_gib))
+                or pt.gpu_ms <= 0.0 or pt.prep_ms < 0.0 or pt.vram_gib < 0):
             continue
         sync_ms = pt.prep_ms + pt.gpu_ms
         async_ms = max(pt.prep_ms, pt.gpu_ms)
@@ -232,29 +260,37 @@ def plan_sipb_pipeline(
         cycle_ms = async_ms if use_async else sync_ms
 
         for g in range(1, max(1, int(max_replicas)) + 1):
-            policy_vram = g * pt.vram_gib
+            policy_vram = g * Fraction(str(pt.vram_gib))
             if policy_vram > usable_vram:
                 continue
             max_k_vram = (
-                int((usable_vram - policy_vram) // worker_vram_gib)
+                (usable_vram - policy_vram) // Fraction(str(worker_vram_gib))
                 if worker_vram_gib > 0.0
                 else max_workers
             )
             k_cap = min(int(max_workers), max_k_vram)
             if k_cap < 1:
                 continue
-            # Little's Law saturation point: K* = ceil(g * B* * (1 + T_sim / L_cyc)).
-            k_star = math.ceil(g * b * (1.0 + sim_chunk_ms / cycle_ms))
-            k_eff = max(1, min(k_cap, k_star))
-
-            gpu_cap_sps = (g * b * action_horizon) / (cycle_ms / 1000.0)
-            sim_cap_sps = (k_eff * action_horizon) / ((sim_chunk_ms + cycle_ms) / 1000.0)
-            thr = min(gpu_cap_sps, sim_cap_sps)
-            est_vram = policy_vram + k_eff * worker_vram_gib
-            if thr == gpu_cap_sps:
-                bottleneck = "prep" if (use_async and pt.prep_ms > pt.gpu_ms) else "gpu"
+            estimates = {}
+            if locked:
+                model = routing or "fixed"
+                pool, ticks_s = _locked_population(pt, g, k_cap, sim_chunk_ms, use_async, model)
+                k_eff = pool.workers
+                thr = float(pool.lower * ticks_s * action_horizon)
+                estimates.update(routing_model=model, saturation_workers=pool.saturation,
+                                 rate_upper_steps_per_s=round(float(pool.upper * ticks_s * action_horizon), 3))
+                bottleneck = pool.bottleneck
             else:
-                bottleneck = "sim_workers"
+                k_star = math.ceil(g * b * (1.0 + sim_chunk_ms / cycle_ms))
+                k_eff = max(1, min(k_cap, k_star))
+                gpu_cap_sps = (g * b * action_horizon) / (cycle_ms / 1000.0)
+                sim_cap_sps = (k_eff * action_horizon) / ((sim_chunk_ms + cycle_ms) / 1000.0)
+                thr = min(gpu_cap_sps, sim_cap_sps)
+                if thr == gpu_cap_sps:
+                    bottleneck = "prep" if (use_async and pt.prep_ms > pt.gpu_ms) else "gpu"
+                else:
+                    bottleneck = "sim_workers"
+            est_vram = float(policy_vram) + k_eff * worker_vram_gib
 
             cand = SIPBPlan(
                 canonical_b=b,
@@ -265,6 +301,7 @@ def plan_sipb_pipeline(
                 predicted_steps_per_s=round(thr, 3),
                 estimated_vram_gib=round(est_vram, 3),
                 bottleneck=bottleneck,
+                **estimates,
             )
             if best is None or (
                 cand.predicted_steps_per_s > best.predicted_steps_per_s + 1e-6
@@ -276,7 +313,7 @@ def plan_sipb_pipeline(
                 best = cand
 
     if best is None:
-        raise ValueError("No feasible SIPB configuration fits within GPU VRAM budget")
+        raise ValueError("No valid profile fits the width, worker and GPU memory budgets")
     return best
 
 

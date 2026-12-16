@@ -21,6 +21,8 @@ Changing the width, prompt length or random stream can alter floating-point resu
 
 For deterministic times the exact saturated population is $B\lceil g(1+G/S)\rceil$ with flexible routing and $gB\lceil 1+G/S\rceil$ with fixed routing. For two replicas, width eight, a 10 ms service time and a 2 ms return delay, these three numbers are 20, 24 and 32. See the [proof and executable calculation](replica_schedule.md) and [the rate below saturation](replica_frontier.md). Contention, setup, variable returns and short jobs require measurements. Keep the canonical width fixed for paired comparisons.
 
+Pass `canonical_b=8` to the planner to restrict it to that width and use the discrete calculation with modulo routing. See [worker demand with overlapped CPU preparation](population.md) for the two-stage model, pooled option and API examples. Omitting the width keeps the legacy estimate.
+
 ### Adapter checks (`audit_schedule_invariance`)
 
 Before running a large sweep with a new VLA adapter, run `audit_schedule_invariance` to verify `0.000e+00` (`bit_exact=True`) across four perturbations:

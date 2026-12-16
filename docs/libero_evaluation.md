@@ -30,6 +30,8 @@ PYTHONPATH=src python examples/libero_sipb/evaluate.py --inspect results/full
 
 The default `portable` setting enables capacity-aware assignment, shared preparation, compatible layout reuse, controller-stage physics reuse and conservative visibility checks. It requires no additional compiled rendering module. Each optional profile keeps the policy, width, horizon, precision, image dimensions and audit fields fixed.
 
+Keep `--scheduler capacity` for the reference configuration. The experimental [family scheduling rules](family_setup.md) provide a matched control for starting long jobs earlier (`--scheduler priced`) and a joint decision about additional environment copies (`--scheduler family`). They affect job order and placement only. Validate each setting against a saved reference with the same protocol and input records.
+
 | `--profile` | Controller reads | CPU image preparation | Overlap a full batch |
 | --- | --- | --- | --- |
 | `portable` | stock | original processor | no |

@@ -193,6 +193,8 @@ def affinity_profile(run_dir: Path) -> list[str]:
         return []
     counts = Counter()
     live = active = samples = 0
+    projections = plans = opened = 0
+    lease_seconds = 0.0
     error_sum = bias = 0.0
     summary_path = Path(run_dir) / "summary.json"
     summary = load_run_summary(run_dir) if summary_path.is_file() else {}
@@ -215,7 +217,16 @@ def affinity_profile(run_dir: Path) -> list[str]:
             if row.get("type") != "affinity_decision":
                 continue
             counts[row["choice"]] += 1
+            if "family_plan" in row:
+                plans += 1
+                opened += sum(row["family_plan"]["counts"])
             if row["choice"] == "wait":
+                continue
+            # Horizon controllers predict one lease, not time to drain the
+            # node. Older horizon traces contain no live progress count.
+            if "live" not in row:
+                projections += 1
+                lease_seconds += row["predicted_s"]
                 continue
             live += row["live"]
             active += row["active"]
@@ -229,8 +240,13 @@ def affinity_profile(run_dir: Path) -> list[str]:
     lines = [
         (f"  Adaptive affinity  hits={counts['hit']}  cold={counts['cold']}  "
         f"splits={counts['split']}  wait_events={counts['wait']}"),
-        f"    Live progress samples at dispatch={live}/{active}",
     ]
+    if active or not projections:
+        lines.append(f"    Live progress samples at dispatch={live}/{active}")
+    if projections:
+        lines.append(f"    Lease forecasts={projections}  mean={lease_seconds / projections:.3f}s")
+    if plans:
+        lines.append(f"    Joint plans={plans}  new copies={opened}")
     if samples:
         lines.append(
             f"    Remaining wall time  forecasts={samples}  "

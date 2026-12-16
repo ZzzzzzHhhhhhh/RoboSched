@@ -13,6 +13,7 @@ from math import ceil, floor, sqrt
 from statistics import median
 
 from .adaptive import Controller
+from .family_dispatch import project_families
 from .occupancy import Occupancy
 from .window import make_window
 
@@ -62,9 +63,11 @@ def warm_capacity(deadline, duration, releases):
 class HorizonController(Controller):
     """Charge whole service calls, previous setup and replica contention in seconds."""
 
-    def __init__(self, *, capacity=False, occupancy=False, openings=False):
+    def __init__(self, *, capacity=False, occupancy=False, openings=False, priced=False, family=False):
         super().__init__(joint=True)
-        self.capacity = capacity or occupancy or openings
+        self.capacity = capacity or occupancy or openings or priced or family
+        self.priced = priced or family
+        self.family = family
         self.openings = openings
         self.populations = defaultdict(Occupancy) if occupancy else None
 
@@ -120,7 +123,7 @@ class HorizonController(Controller):
         # may find that group already warm, even on a different checkpoint.
         live = defaultdict(list)
         release = defaultdict(list)
-        grid = self.openings and lanes == 1 and curve is not None
+        grid = (self.openings or self.family) and lanes == 1 and curve is not None
         owners = defaultdict(list)
         load = Counter()
         for (host, w), iid in local.items():
@@ -179,7 +182,40 @@ class HorizonController(Controller):
                 work += len(queue.pending[k]) * seconds + setup
                 target = max(target, seconds + setup)
             target = max(target, work / max(1, sum(population.values())))
-            if grid:
+            if grid and self.family:
+                solution = project_families(
+                    curve, groups, owners, choices, heads, lambda k: len(queue.pending[k]),
+                    units, reset, build,
+                )
+                if solution is not None:
+                    launches, certificate = solution
+                    if not launches:
+                        # Unlike the adaptive rule, this is a joint decision
+                        # across the offered slots. Coalesce unchanged polls.
+                        signature = (tuple(sorted(local.items())), tuple(eligible), certificate)
+                        if emit is not None and self.last_wait.get(nid) != signature:
+                            emit(dict(worker_id=eligible[0][1], choice="wait", group_id=None,
+                                      batch_curve=curve.trace(), family_plan=certificate,
+                                      family_size=0, family_ticks=certificate["ticks"]))
+                        self.last_wait[nid] = signature
+                        return
+                    self.last_wait.pop(nid, None)
+                    for i, (slot, key, hit) in enumerate(launches):
+                        reason = "hit" if hit else ("split" if active[key] else "cold")
+                        duration = reset + cost(units[key], 0)
+                        setup = 0.0 if hit else build
+                        if emit is not None:
+                            emit(dict(worker_id=slot[1], choice=reason, group_id=key[2],
+                                      predicted_s=duration+setup, priority_s=duration-setup,
+                                      build_s=setup, projected_units=units[key], lane=0,
+                                      active=active[key], lane_work_s=load[0], batch_curve=curve.trace(),
+                                      family_ticks=certificate["ticks"], family_size=len(launches),
+                                      **({"family_plan": certificate} if i == 0 else {})))
+                        load[0] += duration + setup
+                        active[key] += 1
+                        bind(slot, key, reason)
+                    return
+            if grid and self.openings:
                 window = make_window(
                     curve, sum(population.values()), reset, build, groups, owners,
                     lambda k: len(queue.pending[k]), (h.get("expected_results", 1) for h in heads.values()),
@@ -187,6 +223,7 @@ class HorizonController(Controller):
                 )
                 if window:
                     target = window.ticks * window.tick
+        self.last_wait.pop(nid, None)
         while eligible and groups:
             slot = min(eligible, key=lambda s: (
                 len(choices[s] & groups) or len(groups) + 1, load[s[1] % lanes], s[1]
@@ -221,7 +258,12 @@ class HorizonController(Controller):
                 else:
                     spare = warm_capacity(target, duration, release[key]) if self.capacity else 0
                     tier = int(not hit and spare >= count)
-                rank = (tier, -score, not hit, active[key], -count, *ordered(key))
+                # A spare future slot alone should not indefinitely postpone
+                # the longest chain. Compare the cost in seconds first, then
+                # favor a needed opening over a redundant copy at equal cost.
+                rank = ((0, -score, tier) if self.priced else (tier, -score)) + (
+                    not hit, active[key], -count, *ordered(key)
+                )
                 options.append((rank, key, duration, setup, hit, spare, decision))
             if not options:
                 continue

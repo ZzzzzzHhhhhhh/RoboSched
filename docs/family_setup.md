@@ -33,3 +33,15 @@ assert plan_setups(groups, 2, 2, setup=1, budget=1, ticks=24) is None
 ```
 
 The result assumes identical return spacing and a common setup release. Runtime reset costs, uncertain success times, sharing of CPU resources and a service queue that does not follow longest remaining demand first can all change measured completion. Real evaluation must finish every required job regardless of prediction error.
+
+## Running the online version
+
+Use `--policy worker_affinity --affinity-tail family` in the core runtime or `--scheduler family` in the [LIBERO runner](libero_evaluation.md). Two separate controls help identify where any improvement comes from.
+
+* `capacity` gives priority to groups without enough projected capacity on existing owners. It remains the default in the evaluation wrapper.
+* `priced` puts the predicted duration minus any setup cost ahead of this capacity check. This can start several long episodes of the same task in the first wave. The capacity check still breaks equal scores. Both rules retain the guard against building a duplicate when an existing owner can become available sooner than the build.
+* `family` uses the same early ordering as `priced`. Once a single lane has measured service and enough slots for a dedicated allocation, the [projection](../src/robosched/core/family_dispatch.py) solves the joint model on each pull. The coordinator applies only the first job per available worker. An active worker can finish its existing lease and take more of its own jobs. An idle worker with several warm tasks gets one provisional task, preferring uncovered groups and then longer jobs. This initial matching is a heuristic.
+
+One tick is the measured service time. The spacing rounds the measured simulation gap up to ticks and adds one tick for service. Cold release rounds the sum of build and reset time up to ticks. Pending lengths come from duration estimates and the action chunk length. Observed progress or elapsed time estimates remaining requests on active leases. Warm reset delays and different phases of already running workers are approximated. The solver certifies the specified projection only. There is no optimality guarantee for the online schedule. An empty launch set waits for progress and never removes a job.
+
+The controller uses `priced` while dedicated placement is impossible, before measurements arrive, for multiple lanes, or for head or active leases with multiple results. The normal affinity fallback applies above 64 workers or 128 pending groups. Each positive joint decision logs a `family_plan` on the first lease, plus the launch count and horizon on each lease. Consecutive identical waits are coalesced. Replay a certificate by constructing `Family(owners, jobs, length)` from each `[key, owners, jobs, length]` and calling `fastest_setups` with the logged width, spacing, setup and budget. The returned `ticks` and `counts` must match. Analyze lease estimates separately from forecasts of the entire drain.

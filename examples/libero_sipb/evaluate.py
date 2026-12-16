@@ -36,7 +36,8 @@ def primary(size, workers, profile, separate, threads, *, scheduler="capacity", 
             tensor_readers=1):
     require(type(size) is int and 1 <= size <= 50 and type(separate) is bool
             and profile in PROFILES, "Invalid evaluation profile")
-    require(scheduler in ("capacity", "split", "fifo", "openings", "occupancy"), "Invalid scheduling rule")
+    require(scheduler in ("capacity", "split", "fifo", "openings", "occupancy", "priced", "family"),
+            "Invalid scheduling rule")
     require(worker_nice is None or type(worker_nice) is int and 0 <= worker_nice <= 19,
             "Expected a simulation nice increment in [0,19]")
     require(type(tensor_readers) is int and 1 <= tensor_readers <= 8, "Expected 1 to 8 tensor readers")
@@ -348,7 +349,7 @@ def main():
                     help="Concurrent file reads for SHA-256 before loading the checkpoint (1 to 32)")
     ap.add_argument("--tensor-readers", type=int, default=1,
                     help="Concurrent row checks before each model call (1 to 8)")
-    ap.add_argument("--scheduler", choices=("capacity", "split", "fifo", "openings", "occupancy"),
+    ap.add_argument("--scheduler", choices=("capacity", "split", "fifo", "openings", "occupancy", "priced", "family"),
                     default="capacity", help="Assignment for the primary grid only")
     ap.add_argument("--worker-nice", type=int, default=0,
                     help="Lower the relative CPU priority of simulator workers by this increment (0 to 19)")

@@ -31,6 +31,9 @@ START = """seed => {
         }
         return points;
     };
+    // Only the audit log receives this value. The agent sees a raster
+    // and the centers currently visible to it, never the initial layout.
+    return svg.outerHTML;
 }"""
 READ = """async () => {
     if (WOB_DONE_GLOBAL) return {score: WOB_RAW_REWARD_GLOBAL};
@@ -131,7 +134,7 @@ def moving_job(browser, html, seed, select, *, log=None, wait=True, max_refresh=
         async with local_page(browser, html, "moving-items") as page:
             data = log if log is not None else {}
             data.update(clicks=[], decisions=0, lost_ready=0, rejected=0, reward=None)
-            await page.evaluate(START, seed)
+            data["initial"] = digest(await page.evaluate(START, seed))
             yield Motion(page, select, data, wait)
 
     return Job(f"moving-items-{seed}", open_session, kind="moving",

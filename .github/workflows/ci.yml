@@ -38,6 +38,9 @@ jobs:
       - name: Run unit, statistical, IPC, and distributed E2E tests
         run: PYTHONPATH=src:examples python3 -m unittest discover -s tests -v
 
+      - name: Verify the stateful agent quickstart
+        run: python3 examples/agents/quickstart.py
+
       - name: Verify zero-GPU examples (SHM Micro-Batching & VecEnv Auto-Refill)
         run: |
           PYTHONPATH=src python3 examples/microbatch_shm_demo.py

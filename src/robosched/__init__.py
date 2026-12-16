@@ -1,4 +1,4 @@
-"""RoboSched: Bimodal-survival, batch-aware distributed evaluation scheduler for embodied AI."""
+"""RoboSched schedules stateful agent sessions and distributed simulation workers."""
 
 from __future__ import annotations
 

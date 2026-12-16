@@ -32,11 +32,15 @@ PROFILES = {
 }
 
 
-def primary(size, workers, profile, separate, threads):
+def primary(size, workers, profile, separate, threads, *, scheduler="capacity", worker_nice=None):
     require(type(size) is int and 1 <= size <= 50 and type(separate) is bool
             and profile in PROFILES, "Invalid evaluation profile")
+    require(scheduler in ("capacity", "split", "fifo", "openings", "occupancy"), "Invalid scheduling rule")
+    require(worker_nice is None or type(worker_nice) is int and 0 <= worker_nice <= 19,
+            "Expected a simulation nice increment in [0,19]")
     control, stage, layout = PROFILES[profile]
-    return dict(name="primary", scheduler="capacity", simulation="optimized", workers=workers,
+    return dict(name="primary", scheduler=scheduler, simulation="optimized", workers=workers,
+                **({"worker_nice": worker_nice} if worker_nice is not None else {}),
                 suite="libero_all", tasks="0-9", episode_start=0, episodes=size, lp_threads=threads,
                 mesh_passes="separate" if separate else "combined", controller=control,
                 input_stage=stage, input_layout=layout)
@@ -177,7 +181,8 @@ def report(out):
     size, quota, workers = draw["size"], draw["quota"], draw["workers"]
     first = path / "primary"
     require(draw["primary"] == seal(first), "Primary results changed after selection")
-    plan = [primary(size, workers, draw["profile"], draw["separate"], draw["threads"])]
+    plan = [primary(size, workers, draw["profile"], draw["separate"], draw["threads"],
+                    scheduler=draw.get("scheduler", "capacity"), worker_nice=draw.get("worker_nice"))]
     archived = "archived_reference" in draw
     require(archived == (out/"archive").exists() and (not archived or quota == 0),
             "Archived and new checks cannot be combined")
@@ -283,8 +288,8 @@ def execute(args):
     size = args.episodes
     quota = 0 if args.reference else (size if args.verify == "all" else int(args.verify))
     require(0 <= quota <= size, "Rerun quota must be between zero and episodes per task")
-    options = dict(size=size, workers=args.workers, profile=args.profile,
-                   separate=bool(args.pass_library), threads=args.lp_threads)
+    options = dict(size=size, workers=args.workers, profile=args.profile, scheduler=args.scheduler,
+                   worker_nice=args.worker_nice, separate=bool(args.pass_library), threads=args.lp_threads)
     first = primary(**options)
     sequence.validate([first])
     common = setup(args)
@@ -332,6 +337,10 @@ def main():
     ap.add_argument("--backbone", type=Path, default=os.environ.get("GR00T_QWEN3_BACKBONE_PATH"))
     ap.add_argument("--gpu", type=int)
     ap.add_argument("--workers", type=int, default=24)
+    ap.add_argument("--scheduler", choices=("capacity", "split", "fifo", "openings", "occupancy"),
+                    default="capacity", help="Assignment for the primary grid only")
+    ap.add_argument("--worker-nice", type=int, default=0,
+                    help="Lower the relative CPU priority of simulator workers by this increment (0 to 19)")
     ap.add_argument("--episodes", type=int, default=50, help="Initial states per task, starting at zero")
     ap.add_argument("--seed", type=int, default=97)
     checks = ap.add_mutually_exclusive_group()

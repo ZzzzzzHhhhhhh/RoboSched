@@ -66,6 +66,17 @@ class SpotCheck(unittest.TestCase):
             with self.assertRaises(ValueError):
                 evaluate.rerun(10, k, 24, [0]*39)
 
+    def test_resource_and_priority_switches_are_primary_only(self):
+        new = evaluate.primary(1, 24, "direct", False, 2, scheduler="split", worker_nice=6)
+        ref = evaluate.rerun(1, 1, 24, [])
+        sequence.validate([new, ref])
+        self.assertEqual((new["scheduler"], new["worker_nice"]), ("split", 6))
+        self.assertNotIn("worker_nice", ref)
+        self.assertEqual(ref["input_layout"], "original")
+        for kw in [dict(scheduler="auto"), *(dict(worker_nice=k) for k in (-1, True, 20, 1.25))]:
+            with self.assertRaises(ValueError):
+                evaluate.primary(1, 24, "portable", False, 2, **kw)
+
     def test_selection_never_becomes_a_full_audit(self):
         base = table(["a", "b", "c"])
         for chosen, ok in [(["c", "a"], True), (["b"], False), (["a", "b", "c"], False)]:

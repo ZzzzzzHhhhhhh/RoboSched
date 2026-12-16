@@ -41,6 +41,8 @@ The default `portable` setting enables capacity-aware assignment, shared prepara
 
 An optional `--pass-library /absolute/path/draw.so` enables separate direct and reflected visibility checks for the primary run. Use only a library produced by [the pinned build](../examples/libero_sipb/mesa/build.py) against the same local OSMesa and MuJoCo version. `--lp-threads 0` disables the llvmpipe thread pool for the primary run. The reference uses the original input layout, serial preparation, stock controller, two llvmpipe threads and a fresh hard-reset environment every episode. It retains the policy adapter and observation cadence. A separate [stock replay](stock_replay.md) checks the simulator without this wrapper.
 
+If the simulation and model compete for a small CPU allocation, try `--worker-nice 6` in a paired run. It lowers the priority of the primary simulator processes within the inherited CPU mask. It does not raise policy privileges, reserve cores, change the reference or guarantee a particular CPU share. Keep the default 0 when unsure. Check both call duration and batch occupancy. Use `--scheduler split` for simple task affinity or `--scheduler fifo` as a control against the default `capacity` assignment. `openings` and `occupancy` are experimental.
+
 ## How to read the verification scope
 
 * `--verify all` is the default. Only `scope=all` and `trajectory_verified=true` indicate a full paired match. The checker compares each episode's two RGB views, observed robot signals, policy requests, CPU model inputs, full reply chunks, executed controls, state digests, rewards, terminal flags, lengths and outcome.

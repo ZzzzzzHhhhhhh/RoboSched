@@ -43,6 +43,16 @@ Use the same host and immutable software and model versions for both runs. The c
 * To test the collection rule alone, compare with `--wait-ms 15` and omit `--adaptive-wait`. To measure a serial-start reference that also renders unused reset frames, add `--reference-runtime` to that fixed configuration. The reference is a controlled variant of this runner.
 * Each completed episode reports actual builds, worker times and SHA-256 digests for query observations, executed actions and simulator states with rewards and termination flags. Hash equality covers the recorded fields. A new device, render path, model, suite, precision or shape needs its own paired check. Reject a speed comparison if the two paths disagree.
 
+## CPU placement for a shared policy
+
+Start with the CPU mask granted by the machine. With no placement flags the policy and simulators can both use that full mask. On a busy host, test one change at a time.
+
+* `--worker-nice 6` lowers the relative CPU priority of simulator processes. A worker keeps its full CPU mask.
+* `--reserve-cpus 1` excludes the last logical CPU in the sorted mask from the simulators. The policy keeps the full mask, so more than one thread can prepare input and serve requests. Other users on the host can still use that CPU.
+* `--policy-cpus 2` partitions the mask. Only the last two CPUs serve the policy. The simulator processes use the rest. This mode cannot be combined with `--reserve-cpus`.
+
+The `sequence.py` runner can change `reserve_cpus` between drained jobs with a fresh simulation pool and a resident policy. A retained simulation pool requires constant placement. Use `compare.py --include-placement` for CPU subset changes within an identical host mask. Use `--include-threads` as well for a change in nice level. Both checks require each worker and the policy to report their actual CPU masks. Check elapsed time, service cost per call, preemptions and call count together. Fewer switches can coincide with fewer arrivals and more calls.
+
 ## Measure the whole pipeline and the scheduler separately
 
 The `shared` pipeline and the `joint` scheduler are independent switches.

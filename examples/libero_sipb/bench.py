@@ -55,11 +55,15 @@ def service_script(adapter):
     return HERE / ("head_server.py" if adapter == "head" else "native_server.py")
 
 
-def cpu_masks(cpus, policy_cpus):
-    """Give the policy a disjoint subset of the inherited logical CPUs."""
+def cpu_masks(cpus, policy_cpus, reserve_cpus=0):
+    """Restrict simulators and optionally pin the policy within the original CPU budget."""
     cpus = sorted(set(cpus))
-    if not 0 <= policy_cpus < len(cpus):
+    if any(type(n) is not int or not 0 <= n < len(cpus) for n in (policy_cpus, reserve_cpus)):
         raise ValueError("Reserve at least one logical CPU for simulation")
+    if reserve_cpus:
+        if policy_cpus:
+            raise ValueError("Use either --policy-cpus or --reserve-cpus")
+        return cpus[:-reserve_cpus], cpus
     if not policy_cpus:
         return cpus, cpus
     return cpus[:-policy_cpus], cpus[-policy_cpus:]
@@ -239,6 +243,8 @@ def main(argv=None, *, session=None, selection=None, pool=None):
                         help="LP_NUM_THREADS per OSMesa context. Zero runs llvmpipe without a thread pool")
     parser.add_argument("--policy-cpus", type=int, default=0,
                         help="Pin the service to the last N CPUs within taskset and simulation to the rest")
+    parser.add_argument("--reserve-cpus", type=int, default=0,
+                        help="Keep simulators off the last N CPUs. The service can still use the whole mask")
     parser.add_argument("--worker-nice", type=int, default=0,
                         help="Lower OSMesa worker CPU priority by N nice levels within the existing CPU mask")
     parser.add_argument("--sim-slots", type=int, default=0,
@@ -340,7 +346,7 @@ def main(argv=None, *, session=None, selection=None, pool=None):
             parser.error("The pi05 adapter requires fixed length 200 and deterministic noise")
     allowed = sorted(os.sched_getaffinity(0))
     try:
-        sim_cpus, policy_cpus = cpu_masks(allowed, args.policy_cpus)
+        sim_cpus, policy_cpus = cpu_masks(allowed, args.policy_cpus, args.reserve_cpus)
         args.base_nice = os.getpriority(os.PRIO_PROCESS, 0)
         background = background_workers(args.base_nice, args.worker_nice)
         if background and (sys.platform != "linux" or args.renderer != "osmesa" or args.render_batch):

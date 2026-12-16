@@ -50,6 +50,28 @@ class PreloadCase(unittest.TestCase):
             with self.assertRaises(ValueError):
                 split([1, 3], n)
 
+    def test_leave_one_cpu_free_for_service_without_restricting_its_threads(self):
+        split = runpy.run_path(str(ROOT / "bench.py"))["cpu_masks"]
+        check = runpy.run_path(str(ROOT / "compare.py"))["verify_placement"]
+        cpus = [1, 5, 7, 12]
+        for mode in (0, 1, 2):
+            for n in range(4):
+                limits = (n, 0) if mode == 1 else (0, n) if mode == 2 else (0, 0)
+                sim, service = split(cpus, *limits)
+                self.assertEqual(sim, cpus[:4-sum(limits)])
+                self.assertEqual(service, cpus[-limits[0]:])
+                cfg = dict(cpus=cpus, placement=dict(sim=sim, policy=service),
+                           args=dict(policy_cpus=limits[0], reserve_cpus=limits[1]))
+                check(cfg)
+                cfg["placement"]["sim"] = [*sim, 30]
+                with self.assertRaisesRegex(ValueError, "placement"):
+                    check(cfg)
+        for pair in ((1, 1), (0, 4), (2, True), (0, -1), (0, 1.0), (False, 0)):
+            with self.assertRaises(ValueError):
+                split(cpus, *pair)
+            with self.assertRaises(ValueError):
+                check(dict(cpus=cpus, args=dict(policy_cpus=pair[0], reserve_cpus=pair[1])))
+
     def test_preload_shared_layouts_only_and_bound_dormant_slots(self):
         ids = PRELOAD["representatives"]
         keys = list("AABBBCDEFF")
@@ -84,7 +106,8 @@ class PreloadCase(unittest.TestCase):
                 self.context = ctx
 
         sim = Sim()
-        option = lambda: Obj(geomgroup=[1, 1, 1])
+        def option():
+            return Obj(geomgroup=[1, 1, 1])
         with patch.dict(sys.modules, {"mujoco": Obj(MjvOption=option)}):
             deferred = PRELOAD["Deferred"](sim, -1)
         sim.context.vopt.geomgroup[0] = 0

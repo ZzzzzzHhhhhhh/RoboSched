@@ -438,6 +438,20 @@ def check_resident(cfg, pool, rows):
                 "Receipt does not match the episode worker")
 
 
+def verify_placement(cfg):
+    """Reconstruct each mask before checking the per-process receipts."""
+    args, cpus = cfg["args"], cfg["cpus"]
+    limit, leave = args["policy_cpus"], args.get("reserve_cpus", 0)
+    require(isinstance(cpus, list) and all(type(i) is int and i >= 0 for i in cpus)
+            and cpus == sorted(set(cpus))
+            and all(type(n) is int and 0 <= n < len(cpus) for n in (limit, leave))
+            and not (limit and leave), "Invalid CPU allocation")
+    cut = limit + leave
+    require(cfg["placement"] == dict(sim=cpus[:-cut] if cut else cpus,
+                                     policy=cpus[-limit:] if limit else cpus),
+            "Invalid CPU placement")
+
+
 def read_run(path):
     def load(name):
         return json.loads((path / name).read_text())
@@ -446,12 +460,10 @@ def read_run(path):
     timing = load("timing.json")
     stats = load("stats.json")
     args = cfg["args"]
+    if "reserve_cpus" in args:
+        require("policy_cpus" in args, "Incomplete CPU placement")
     if "policy_cpus" in args:
-        limit, cpus = args["policy_cpus"], cfg["cpus"]
-        require(cpus == sorted(set(cpus)) and 0 <= limit < len(cpus)
-                and cfg["placement"] == dict(sim=cpus[:-limit] if limit else cpus,
-                                              policy=cpus[-limit:] if limit else cpus),
-                "Invalid CPU placement")
+        verify_placement(cfg)
     rule = args.pop("scheduler")
     args.pop("out")
     cfg["startup_width"] = timing["startup_width"]
@@ -791,6 +803,7 @@ def compare(reference: Path, candidate: Path, *, include_pipeline=False, include
             result["routing"] = cfg["args"].pop("routing")
     if include_placement:
         for cfg in (a, b):
+            cfg["args"].pop("reserve_cpus", None)
             cfg["args"].pop("policy_cpus", None)
             cfg.pop("placement", None)
     if include_pipeline:

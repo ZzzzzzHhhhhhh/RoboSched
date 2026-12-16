@@ -28,6 +28,8 @@ jobs:
         run: |
           robosched --version
           robosched --help
+          robosched rua --help
+          robosched rua run --help
           robosched coordinator --help
           robosched agent --help
           robosched report --help

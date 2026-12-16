@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "robosched"
 version = "1.2.0"
-description = "Schedule stateful tool-use agents across isolated sessions, shared decision services and bounded execution resources."
+description = "Schedule and audit robot-use agent evaluations with isolated simulators and shared resources."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
@@ -28,6 +28,7 @@ Repository = "https://github.com/ZzzzzzHhhhhhh/RoboSched.git"
 Issues = "https://github.com/ZzzzzzHhhhhhh/RoboSched/issues"
 
 [project.optional-dependencies]
+rua = ["numpy>=1.23", "Pillow>=9"]
 yaml = ["PyYAML>=6.0"]
 openpi = ["websockets>=12.0", "msgpack>=1.0"]
 dev = ["pytest>=7.0"]

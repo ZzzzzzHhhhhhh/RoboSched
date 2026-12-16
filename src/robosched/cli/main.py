@@ -220,6 +220,11 @@ def _unique_checkpoint_labels(checkpoints: list[str]) -> list[str]:
 
 def main(argv: list[str] | None = None) -> None:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "rua":
+        from robosched.rua.cli import main as rua_main
+
+        rua_main(raw_argv[1:])
+        return
     if raw_argv and raw_argv[0] == "coordinator":
         coordinator_cli.main(raw_argv[1:])
         return
@@ -229,10 +234,12 @@ def main(argv: list[str] | None = None) -> None:
 
     parser = argparse.ArgumentParser(
         prog="robosched",
-        description="Bimodal-survival, batch-aware distributed evaluation scheduler for embodied AI.",
+        description="Schedule and audit robot-use agent evaluations and distributed rollouts.",
     )
     parser.add_argument("--version", action="version", version=f"robosched {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("rua", help="Plan, run and compare HexaShell robot-use agent evaluations")
 
     # 1. doctor
     p_doc = sub.add_parser("doctor", help="Run preflight GPU/disk/runtime/SSH health checks")

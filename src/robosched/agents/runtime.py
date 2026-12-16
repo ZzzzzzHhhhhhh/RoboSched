@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import heapq
 import json
 import math
+from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from time import monotonic_ns
 from typing import Any, AsyncContextManager, Callable, Iterable, Protocol
@@ -187,6 +190,7 @@ class Run:
     peak_pending: int
     results: tuple[Result, ...]
     peak_active_clocks: int = 0
+    slots: tuple[tuple[str, int], ...] = ()
 
     def differences(self, other: Run) -> tuple[str, ...]:
         def index(items):
@@ -303,11 +307,45 @@ class _Runner:
                       activated)
 
 
-async def run(jobs: Iterable[Job], limits: Limits = Limits()) -> Run:
+class _Ready:
+    """One heap entry per runnable service class. No waiter uses a live slot."""
+
+    def __init__(self, jobs, slots, live):
+        self.queues = {}
+        self.free = {}
+        for i, job in enumerate(jobs):
+            self.queues.setdefault(job.kind, deque()).append((i, job))
+            self.free[job.kind] = slots.get(job.kind, live)
+        self.heads = [(q[0][0], kind) for kind, q in self.queues.items()]
+        heapq.heapify(self.heads)
+
+    def take(self):
+        if not self.heads:
+            return None
+        _, kind = heapq.heappop(self.heads)
+        q = self.queues[kind]
+        _, job = q.popleft()
+        self.free[kind] -= 1
+        if self.free[kind] and q:
+            heapq.heappush(self.heads, (q[0][0], kind))
+        return job
+
+    def release(self, kind):
+        q = self.queues[kind]
+        if not self.free[kind] and q:
+            heapq.heappush(self.heads, (q[0][0], kind))
+        self.free[kind] += 1
+
+
+async def run(jobs: Iterable[Job], limits: Limits = Limits(), *,
+              slots: Mapping[str, int] | None = None) -> Run:
     """Execute each job once. Fail the run on exceptions or ambiguous effects.
 
     The live limit includes context construction and cleanup. Tools count
     simultaneous reads and applications. Decision slots are separate.
+    Optional per-kind session caps keep queued requests for a full backend
+    from occupying slots needed by a different backend. Select the earliest
+    runnable job in input order. Return results in the original order.
     Await all cancelled siblings before returning control to the caller.
     """
     if not isinstance(limits, Limits):
@@ -315,13 +353,24 @@ async def run(jobs: Iterable[Job], limits: Limits = Limits()) -> Run:
     jobs = list(jobs)
     if not jobs or not all(isinstance(j, Job) for j in jobs) or len({j.key for j in jobs}) != len(jobs):
         raise ValueError("Expected a nonempty list of uniquely keyed jobs")
+    if slots is not None and not isinstance(slots, Mapping):
+        raise TypeError("Use a mapping from service class to a session cap")
+    slots = dict(slots or {})
+    for name, n in slots.items():
+        _name("service class", name)
+        _count("slots", n, 1)
     runtime = _Runner(limits)
-    queue = iter(jobs)
+    queue = _Ready(jobs, slots, limits.live)
     completed = {}
 
     async def worker():
-        for job in queue:
-            completed[job.key] = await runtime.job(job)
+        # With a closed manifest, releasing a single session can enable at
+        # most one additional runnable job. Surplus workers may retire.
+        while (job := queue.take()) is not None:
+            try:
+                completed[job.key] = await runtime.job(job)
+            finally:
+                queue.release(job.kind)
 
     workers = [asyncio.create_task(worker()) for _ in range(min(len(jobs), limits.live))]
     try:
@@ -333,4 +382,4 @@ async def run(jobs: Iterable[Job], limits: Limits = Limits()) -> Run:
         raise
     elapsed = runtime.now()
     return Run(limits, elapsed, runtime.gate.peak, tuple(completed[j.key] for j in jobs),
-               runtime.clocks.peak)
+               runtime.clocks.peak, tuple(sorted(slots.items())))

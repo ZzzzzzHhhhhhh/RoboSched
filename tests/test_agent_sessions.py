@@ -322,3 +322,35 @@ class TestSessions(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(RuntimeError, "suppressed"):
             await run([Job("a", bad_context)])
+
+    async def test_saturated_backend_does_not_block_independent_sessions(self):
+        starts, active = [], Counter()
+        browser_ready = asyncio.Event()
+
+        @asynccontextmanager
+        async def open_job(kind, key):
+            starts.append(key)
+            active[kind] += 1
+            self.assertLessEqual(active[kind], 1 if kind == "sim" else 2)
+            try:
+                if key == "b":
+                    browser_ready.set()
+                await browser_ready.wait()
+                yield CounterSession()
+            finally:
+                active[kind] -= 1
+
+        jobs = [Job(k, lambda c=c, k=k: open_job(c, k), kind=c)
+                for k, c in (("a", "sim"), ("c", "sim"), ("d", "sim"),
+                             ("b", "web"), ("e", "web"))]
+        slots = {"sim": 1, "web": 2}
+        result = await asyncio.wait_for(run(jobs, Limits(2), slots=slots), 2)
+        self.assertEqual(starts[:2], ["a", "b"])
+        self.assertEqual(list(r.key for r in result.results), [j.key for j in jobs])
+        self.assertEqual([k for k in starts if k in "acd"], ["a", "c", "d"])
+        self.assertFalse(+active)
+        self.assertEqual(dict(result.slots), slots)
+        self.assertEqual(result.differences(await run(jobs, Limits(1))), ())
+        for bad in ({"sim": False}, {"": 2}, {"sim": 0}):
+            with self.assertRaises(ValueError):
+                await run(jobs, slots=bad)

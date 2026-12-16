@@ -122,7 +122,7 @@ def serve_jobs(args, infer, summary, *, stream=None, server_type=MicroBatchPolic
         data = dict(engine=engine, server=stats, cpus=sorted(os.sched_getaffinity(0)),
                     device=os.environ.get("CUDA_VISIBLE_DEVICES"), runtime=policy_runtime(),
                     session=dict(index=index, pid=os.getpid(), checkpoint=initial,
-                                 policy_cpu_s=now_cpu - policy_cpu))
+                                 policy_cpu_s=now_cpu - policy_cpu + engine.get("processor_child", {}).get("cpu_s", 0.)))
         policy_cpu = now_cpu
         temp = output.with_suffix(".pending")
         temp.write_text(json.dumps(data, allow_nan=False, indent=2))

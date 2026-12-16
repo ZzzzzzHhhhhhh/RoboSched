@@ -69,7 +69,7 @@ def validate(rows):
         if "input_stage" in row:
             require(row["input_stage"] in ("serial", "ahead"), "Unknown input pipeline")
         if "input_layout" in row:
-            require(row["input_layout"] in ("original", "dense", "direct"), "Unknown CPU input layout")
+            require(row["input_layout"] in ("original", "dense", "direct", "isolated"), "Unknown CPU input layout")
         if "tensor_readers" in row:
             require(type(row["tensor_readers"]) is int and 1 <= row["tensor_readers"] <= 32,
                     "Invalid tensor reader count")

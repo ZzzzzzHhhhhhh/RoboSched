@@ -9,7 +9,7 @@ import signal
 import threading
 import time
 from collections import Counter
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,7 +57,7 @@ def main():
     ap.add_argument("--wait-ms", type=float, default=15)
     ap.add_argument("--adaptive-wait", action="store_true")
     ap.add_argument("--input-stage", choices=("serial", "ahead"), default="serial")
-    ap.add_argument("--input-layout", choices=("original", "dense", "direct"), default="original")
+    ap.add_argument("--input-layout", choices=("original", "dense", "direct", "isolated"), default="original")
     ap.add_argument("--audit-model-inputs", action="store_true")
     ap.add_argument("--tensor-readers", type=int, default=1)
     ap.add_argument("--batch-order", choices=("fifo", "remaining", "drain", "caps", "slots"), default="fifo")
@@ -73,11 +73,11 @@ def main():
     args = ap.parse_args()
     from input_layout import TensorReaders
 
-    with closing(TensorReaders()) as readers:
-        serve(args, readers, ap)
+    with closing(TensorReaders()) as readers, ExitStack() as resources:
+        serve(args, readers, ap, resources)
 
 
-def serve(args, readers, ap):
+def serve(args, readers, ap, resources):
     def select_readers(count):
         if not 1 <= count <= min(args.canonical_b, len(os.sched_getaffinity(0))):
             raise ValueError("Tensor readers exceed batch width or policy CPU mask")
@@ -113,10 +113,12 @@ def serve(args, readers, ap):
         )
     current = args.initial_checkpoint.resolve()
     policy.load(SimpleNamespace(checkpoint_path=current))
-    from input_layout import Layout, model_inputs
+    from cpu_input import Preparation
+    from input_layout import model_inputs
 
-    layout = None if args.pi05 else Layout(policy.policy)
+    layout = None if args.pi05 else Preparation(policy, current, args.audit_model_inputs)
     if layout is not None:
+        resources.callback(layout.close)
         layout.select(args.input_layout)
     audited = Counter()
     boot_s = time.monotonic() - t0
@@ -147,7 +149,7 @@ def serve(args, readers, ap):
 
     def prepare(rows):
         observations = tuple(policy_input(x) for x in rows)
-        payload = policy.prepare_batch(observations)
+        payload = layout.prepare(observations)
         if args.audit_model_inputs:
             start = time.monotonic()
             proofs = model_inputs(payload, args.canonical_b, executor=readers.executor)

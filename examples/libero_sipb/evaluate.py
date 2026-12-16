@@ -29,6 +29,7 @@ PROFILES = {
     "overlap": ("fused", "ahead", "dense"),
     "direct": ("fused", "serial", "direct"),
     "direct-ahead": ("fused", "ahead", "direct"),
+    "isolated": ("fused", "ahead", "isolated"),
 }
 
 

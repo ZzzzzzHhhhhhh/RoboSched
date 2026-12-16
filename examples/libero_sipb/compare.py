@@ -159,9 +159,9 @@ def check_returns(proto, rows):
 
 def check_layout(args, engine, srv):
     layout = args.get("input_layout", "original")
-    require(layout in ("original", "dense", "direct"), "Unrecognized CPU input layout")
+    require(layout in ("original", "dense", "direct", "isolated"), "Unrecognized CPU input layout")
     dense = layout != "original"
-    direct = layout == "direct"
+    direct = layout in ("direct", "isolated")
     hashed = args.get("audit_model_inputs", False)
     readers = args.get("tensor_readers", 1)
     measured = engine.get("model_readers", 1)
@@ -171,6 +171,15 @@ def check_layout(args, engine, srv):
     require(type(hashed) is bool and (not (dense or hashed) or args["adapter"] == "native"),
             "Invalid CPU input audit settings")
     n = srv["requests"]
+    if layout == "isolated":
+        helper = engine.get("processor_child", {})
+        require(helper.get("calls") == srv["batches"] and
+                helper.get("widths") == sorted(map(int, srv["batch_histogram"])) and
+                all(type(helper.get(k)) is int and helper[k] > 0 for k in ("sent", "received")) and
+                all(type(helper.get(k)) in (float, int) and math.isfinite(helper[k]) and helper[k] > 0
+                    for k in ("cpu_s", "elapsed_s")), "Incomplete isolated processor evidence")
+    else:
+        require("processor_child" not in engine, "Unexpected CPU input process")
     require(engine.get("direct_images", 0) == (2*n if direct else 0),
             "Incorrect direct packing counts")
     if direct:

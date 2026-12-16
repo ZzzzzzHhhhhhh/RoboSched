@@ -159,6 +159,7 @@ def protocol(args):
     if args.adapter == "native":
         files.append(HERE.parent / "groot_libero_sipb_policy.py")
         files.append(HERE / "input_layout.py")
+        files.append(HERE / "cpu_input.py")
         files.append(HERE / "pack_pixels.c")
     elif args.adapter == "pi05":
         files.append(HERE.parent / "pi05_libero_batched_policy.py")
@@ -287,8 +288,8 @@ def main(argv=None, *, session=None, selection=None, pool=None):
     parser.add_argument("--adaptive-wait", action="store_true")
     parser.add_argument("--input-stage", choices=("serial", "ahead"), default="serial",
                         help="Prepare only the next full batch while executing a frozen policy")
-    parser.add_argument("--input-layout", choices=("original", "dense", "direct"), default="original",
-                        help="Select CPU image packing. Direct builds pack_pixels.c with cc and requires tensor hashes")
+    parser.add_argument("--input-layout", choices=("original", "dense", "direct", "isolated"), default="original",
+                        help="Direct and isolated require tensor audits. Isolated starts a CPU input child")
     parser.add_argument("--audit-model-inputs", action="store_true",
                         help="Hash canonical native GR00T model tensors and row seeds")
     parser.add_argument("--tensor-readers", type=int, default=1,
@@ -436,7 +437,7 @@ def main(argv=None, *, session=None, selection=None, pool=None):
         parser.error("The selected adapter serves one immutable checkpoint")
     if (args.input_layout != "original" or args.audit_model_inputs) and args.adapter != "native":
         parser.error("CPU input layout and tensor hashes require the native GR00T adapter")
-    if args.input_layout == "direct" and not args.audit_model_inputs:
+    if args.input_layout in ("direct", "isolated") and not args.audit_model_inputs:
         parser.error("Direct image packing requires --audit-model-inputs")
     if not 1 <= args.tensor_readers <= min(32, len(policy_cpus), args.batch):
         parser.error("Choose a positive --tensor-readers up to 32, the policy CPU count and the batch width")

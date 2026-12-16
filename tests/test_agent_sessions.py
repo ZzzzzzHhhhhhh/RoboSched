@@ -41,7 +41,7 @@ def single(session, **kwargs):
 
 class TestLimits(unittest.TestCase):
     def test_invalid(self):
-        for k in ["live", "tools", "decisions", "margin_ns", "ahead"]:
+        for k in ["live", "tools", "decisions", "margin_ns", "ahead", "locality"]:
             for v in [True, -1, 1.0]:
                 with self.assertRaises(ValueError):
                     Limits(**{k: v})
@@ -84,6 +84,8 @@ class TestLimits(unittest.TestCase):
             Clock(0)
         with self.assertRaises(TypeError):
             single(CounterSession(), clock=5)
+        with self.assertRaises(ValueError):
+            single(CounterSession(), reuse_key="")
 
     def test_release_minimizes_empirical_cost(self):
         for lag in (1, 2, 4, 16):
@@ -108,6 +110,26 @@ class TestLimits(unittest.TestCase):
 
 
 class TestSessions(unittest.IsolatedAsyncioTestCase):
+    async def test_locality_bound_uses_original_rank(self):
+        order = []
+
+        @asynccontextmanager
+        async def start(i):
+            order.append(i)
+            yield CounterSession(stop=1)
+
+        jobs = [Job(str(i), lambda i=i: start(i), reuse_key=k)
+                for i, k in enumerate("abaaaaaaaaacbbcc")]
+        ref = await run(jobs, Limits(1))
+        self.assertEqual(order, list(range(len(jobs))))
+        for budget in (1, 2, 4):
+            order.clear()
+            new = await run(jobs, Limits(1, locality=budget))
+            self.assertEqual(ref.differences(new), ())
+            self.assertEqual(order.index(1), budget+1)
+            for i in range(len(jobs)):
+                self.assertLessEqual(sum(x > i for x in order[:order.index(i)]), budget)
+
     async def test_preparation_does_not_spend_admission(self):
         for prepared in (False, True):
             async def pause():

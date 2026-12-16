@@ -111,7 +111,14 @@ def main():
                 retained = None
                 obs, _ = env.reset(seed=seed)
                 steps, active, ended = 0, True, False
-                reply = dict(kind=kind, seed=seed, hit=hit, version=version(env, obs, steps))
+                starting = version(env, obs, steps)
+                if req.get("prepare") and not hit:
+                    # Optional Gymnasium 1.2.2 hook. Allocate the offscreen
+                    # context without sampling a frame ahead of the gate.
+                    env.unwrapped.mujoco_renderer._get_viewer("rgb_array")
+                    if starting != version(env, obs, steps):
+                        raise RuntimeError("Renderer allocation changed the simulation")
+                reply = dict(kind=kind, seed=seed, hit=hit, version=starting)
             elif op == "close" and active:
                 if req["retain"] is True:
                     retained = (kind, side)

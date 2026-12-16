@@ -25,6 +25,11 @@ VARIANTS = {
     "affinity": ("eager", True, True, True),
     "bounded": ("window", True, True, True),
     "planned": ("adaptive", True, True, True),
+    "prepare": ("adaptive", True, False, False),
+    "reuse": ("adaptive", True, True, True),
+    "local": ("adaptive", True, True, True),
+    "open": ("eager", True, True, True),
+    "fixed": ("window", True, True, True),
 }
 
 
@@ -52,7 +57,9 @@ async def trial(browser, client, args, seeds, arm, tag):
     mode, cap, retain, affinity = VARIANTS[arm]
     live = 1 if arm == "serial" else args.live
     workers = 1 if arm == "serial" else args.workers
-    limits = Limits(live, args.tools, 1, mode)
+    prepare = arm in ("prepare", "reuse", "local", "open", "fixed")
+    reorder = arm in ("local", "open", "fixed")
+    limits = Limits(live, args.tools, 1, mode, locality=args.locality if reorder else 0)
     slots = {"fetch": workers} if cap else None
     if browser.contexts:
         raise RuntimeError("Expected a clean browser")
@@ -65,7 +72,7 @@ async def trial(browser, client, args, seeds, arm, tag):
             key = f"{name}-{seed}"
             if name in TOOLS:
                 logs[key] = {}
-                job = fetch_job(pool, name, seed, client.select, log=logs[key])
+                job = fetch_job(pool, name, seed, client.select, log=logs[key], prepare=prepare)
             else:
                 logs[key] = []
                 job = browser_job(browser, args.html, name, seed, policy=client.web,
@@ -116,6 +123,7 @@ async def main():
     parser.add_argument("--live", type=int, default=8)
     parser.add_argument("--tools", type=int, default=4)
     parser.add_argument("--workers", type=int, default=3)
+    parser.add_argument("--locality", type=int, default=3)
     args = parser.parse_args()
     if (min(args.cases, args.blocks, args.workers, args.live, args.tools, args.seed) < 1
             or args.seed+args.cases*args.blocks > 2**32 or len(set(args.arms)) != len(args.arms)):

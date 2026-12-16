@@ -58,6 +58,7 @@ class Limits:
     ahead: int = 1
     margin_ns: int = 0
     late_cost: int = 4
+    locality: int = 0
 
     def __post_init__(self):
         for name in ("live", "tools", "decisions"):
@@ -65,6 +66,7 @@ class Limits:
         _count("ahead", self.ahead, 0)
         _count("margin_ns", self.margin_ns, 0)
         _count("late_cost", self.late_cost, 1)
+        _count("locality", self.locality, 0)
         if self.mode not in ("eager", "window", "paced", "adaptive"):
             raise ValueError("Use eager, window, paced or adaptive")
 
@@ -129,10 +131,13 @@ class Job:
     max_refresh: int = 0
     max_age_ns: int | None = None
     clock: Clock | None = None
+    reuse_key: str | None = None
 
     def __post_init__(self):
         _name("job key", self.key)
         _name("service class", self.kind)
+        if self.reuse_key is not None:
+            _name("reusable resource", self.reuse_key)
         if not callable(self.open):
             raise TypeError("Supply an async context manager factory")
         _count("max_steps", self.max_steps, 1)
@@ -310,11 +315,14 @@ class _Runner:
 class _Ready:
     """One heap entry per runnable service class. No waiter uses a live slot."""
 
-    def __init__(self, jobs, slots, live):
+    def __init__(self, jobs, slots, live, locality):
         self.queues = {}
         self.free = {}
+        self.recent = {}
+        self.locality = locality
         for i, job in enumerate(jobs):
-            self.queues.setdefault(job.kind, deque()).append((i, job))
+            group = self.queues.setdefault(job.kind, deque())
+            group.append((i, len(group), job))
             self.free[job.kind] = slots.get(job.kind, live)
         self.heads = [(q[0][0], kind) for kind, q in self.queues.items()]
         heapq.heapify(self.heads)
@@ -324,13 +332,28 @@ class _Ready:
             return None
         _, kind = heapq.heappop(self.heads)
         q = self.queues[kind]
-        _, job = q.popleft()
+        target = self.recent.pop(kind, None)
+        # Use original ranks within the class. Repeatedly searching a
+        # sliding window of pending entries could starve the oldest job.
+        index = 0
+        if self.locality and target is not None:
+            stop = q[0][1] + self.locality
+            for i, (_, rank, candidate) in enumerate(q):
+                if rank > stop:
+                    break
+                if candidate.reuse_key == target:
+                    index = i
+                    break
+        _, _, job = q[index]
+        del q[index]
         self.free[kind] -= 1
         if self.free[kind] and q:
             heapq.heappush(self.heads, (q[0][0], kind))
         return job
 
-    def release(self, kind):
+    def release(self, job):
+        kind = job.kind
+        self.recent[kind] = job.reuse_key
         q = self.queues[kind]
         if not self.free[kind] and q:
             heapq.heappush(self.heads, (q[0][0], kind))
@@ -345,7 +368,10 @@ async def run(jobs: Iterable[Job], limits: Limits = Limits(), *,
     simultaneous reads and applications. Decision slots are separate.
     Optional per-kind session caps keep queued requests for a full backend
     from occupying slots needed by a different backend. Select the earliest
-    runnable job in input order. Return results in the original order.
+    runnable class in input order. Optional locality permits at most that
+    many later jobs within a class to pass an older one to reuse a released
+    resource. The adapter checks compatibility and owns isolation and reset.
+    Return results in the original order.
     Await all cancelled siblings before returning control to the caller.
     """
     if not isinstance(limits, Limits):
@@ -360,7 +386,7 @@ async def run(jobs: Iterable[Job], limits: Limits = Limits(), *,
         _name("service class", name)
         _count("slots", n, 1)
     runtime = _Runner(limits)
-    queue = _Ready(jobs, slots, limits.live)
+    queue = _Ready(jobs, slots, limits.live, limits.locality)
     completed = {}
 
     async def worker():
@@ -370,7 +396,7 @@ async def run(jobs: Iterable[Job], limits: Limits = Limits(), *,
             try:
                 completed[job.key] = await runtime.job(job)
             finally:
-                queue.release(job.kind)
+                queue.release(job)
 
     workers = [asyncio.create_task(worker()) for _ in range(min(len(jobs), limits.live))]
     try:

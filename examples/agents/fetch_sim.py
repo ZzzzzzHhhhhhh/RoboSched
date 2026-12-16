@@ -107,7 +107,8 @@ class FetchSession:
         return Outcome(digest(reply), score)
 
 
-def fetch_job(pool, name, seed, select, *, side=224, log=None, max_age_ns=None, max_refresh=0):
+def fetch_job(pool, name, seed, select, *, side=224, log=None, max_age_ns=None, max_refresh=0,
+              prepare=False):
     """Schedule a 50-step episode. The model receives no reward, seed or hidden state."""
     if (name not in TOOLS or type(seed) is not int or not 0 <= seed < 2**32
             or type(side) is not int or not 64 <= side <= 384):
@@ -118,7 +119,7 @@ def fetch_job(pool, name, seed, select, *, side=224, log=None, max_age_ns=None, 
         ready = monotonic_ns()
         async with pool.lease((name, side)) as peer:
             acquired = monotonic_ns()
-            info = await peer.call("open", kind=name, seed=seed, side=side)
+            info = await peer.call("open", kind=name, seed=seed, side=side, prepare=prepare)
             if (info["kind"], info["seed"]) != (name, seed):
                 raise ValueError("Unexpected simulation")
             data = log if log is not None else {}
@@ -130,4 +131,6 @@ def fetch_job(pool, name, seed, select, *, side=224, log=None, max_age_ns=None, 
                 if not peer.failed and await peer.call("close", retain=pool.retain) != {"closed": True}:
                     raise RuntimeError("Missing close receipt")
 
-    return Job(f"{name}-{seed}", open_session, "fetch", HORIZON//STEPS, max_refresh, max_age_ns)
+    identity = f"{name}/{side}" if pool.affinity else None
+    return Job(f"{name}-{seed}", open_session, "fetch", HORIZON//STEPS, max_refresh, max_age_ns,
+               reuse_key=identity)

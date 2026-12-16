@@ -14,7 +14,7 @@ from pathlib import Path
 from time import monotonic_ns
 from urllib.parse import unquote, urlsplit
 
-from robosched.agents import Changed, Job, Outcome, View, digest
+from robosched.agents import Changed, Clock, Job, Outcome, View, digest
 
 PAGES = ("click-test", "click-test-2", "click-button", "click-link",
          "click-button-sequence", "click-option", "click-checkboxes")
@@ -80,13 +80,17 @@ def rules(state, history):
 
 
 class MiniSession:
-    def __init__(self, page, policy, images, log):
+    def __init__(self, page, policy, images, log, pending_seed=None):
         self.page, self.policy, self.images, self.log = page, policy, images, log
         self.history = []
         self.before = None
         self.read_ns = 0
+        self.pending_seed = pending_seed
 
     async def observe(self):
+        if self.pending_seed is not None:
+            await self.page.evaluate(START, self.pending_seed)
+            self.pending_seed = None
         self.read_ns = monotonic_ns()
         self.before = await self.page.evaluate(READ)
         state = self.before["state"]
@@ -131,10 +135,12 @@ class MiniSession:
 
 
 def browser_job(browser, html: Path, name: str, seed: int, *, policy=None, images=True,
-                log=None, max_steps=9, max_refresh=0, max_age_ns=None):
+                log=None, max_steps=9, max_refresh=0, max_age_ns=None, activation="open"):
     """html is the miniwob/html folder of a trusted MiniWoB++ checkout."""
     if name not in PAGES or type(seed) is not int or not 0 <= seed < 2**32:
         raise ValueError("Unsupported page or seed")
+    if activation not in ("open", "read", "budget"):
+        raise ValueError("Choose open, read or budget for clock activation")
     base = html.resolve(strict=True)
     path = (base / "miniwob" / f"{name}.html").resolve(strict=True)
     path.relative_to(base)
@@ -154,10 +160,15 @@ def browser_job(browser, html: Path, name: str, seed: int, *, policy=None, image
             await ctx.route("**/*", local_only)
             page = await ctx.new_page()
             await page.goto(path.as_uri(), wait_until="load")
-            await page.evaluate(START, seed)
-            yield MiniSession(page, policy, images, log if log is not None else [])
+            if await page.evaluate("core.EPISODE_MAX_TIME") != 10000:
+                raise ValueError("This example expects MiniWoB's standard ten-second budget")
+            if activation == "open":
+                await page.evaluate(START, seed)
+            yield MiniSession(page, policy, images, log if log is not None else [],
+                              None if activation == "open" else seed)
         finally:
             await ctx.close()
 
     return Job(f"{name}-{seed}", open_session, kind="browser", max_steps=max_steps,
-               max_refresh=max_refresh, max_age_ns=max_age_ns)
+               max_refresh=max_refresh, max_age_ns=max_age_ns,
+               clock=Clock(10_000_000_000, prepared=True) if activation == "budget" else None)

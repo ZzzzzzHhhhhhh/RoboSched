@@ -14,6 +14,7 @@ from time import monotonic_ns
 from typing import Any, AsyncContextManager, Callable, Iterable, Protocol
 
 from .admission import Gate
+from .clocks import Clock, Starts
 
 
 def _count(name, n, minimum):
@@ -124,6 +125,7 @@ class Job:
     max_steps: int = 64
     max_refresh: int = 0
     max_age_ns: int | None = None
+    clock: Clock | None = None
 
     def __post_init__(self):
         _name("job key", self.key)
@@ -134,6 +136,8 @@ class Job:
         _count("max_refresh", self.max_refresh, 0)
         if self.max_age_ns is not None:
             _count("max_age_ns", self.max_age_ns, 1)
+        if self.clock is not None and not isinstance(self.clock, Clock):
+            raise TypeError("Use Clock for the session's external time budget")
 
 
 @dataclass(frozen=True)
@@ -167,6 +171,7 @@ class Result:
     opened: int
     closed: int
     attempts: tuple[Attempt, ...]
+    activated: int | None = None
 
     @property
     def trace(self):
@@ -181,6 +186,7 @@ class Run:
     elapsed_ns: int
     peak_pending: int
     results: tuple[Result, ...]
+    peak_active_clocks: int = 0
 
     def differences(self, other: Run) -> tuple[str, ...]:
         def index(items):
@@ -196,6 +202,7 @@ class Run:
 class _Runner:
     def __init__(self, limits):
         self.gate = Gate(limits)
+        self.clocks = Starts()
         self.tools = asyncio.Semaphore(limits.tools)
         self.decisions = asyncio.Semaphore(limits.decisions)
         self.origin = monotonic_ns()
@@ -255,15 +262,28 @@ class _Runner:
             return record(outcome)
 
     async def job(self, job):
+        try:
+            return await self._job(job)
+        finally:
+            self.clocks.leave(job.key)
+
+    async def _job(self, job):
+        activated = None
+        if job.clock and not job.clock.prepared:
+            activated = await self.clocks.enter(job) - self.origin
         opened = self.now()
         attempts = []
         steps = refreshed = 0
         status = "step_limit"
         exited = False
         async with job.open() as session:
+            if job.clock and job.clock.prepared:
+                activated = await self.clocks.enter(job) - self.origin
             while steps < job.max_steps:
                 event = await self.turn(job, session)
                 attempts.append(event)
+                if job.clock:
+                    self.clocks.progress(job, event)
                 if event.status in ("changed", "expired"):
                     if refreshed >= job.max_refresh:
                         status = event.status
@@ -275,9 +295,12 @@ class _Runner:
                     status = "complete"
                     break
             exited = True
+            # Cleanup does not hold the external clock of a finished job.
+            self.clocks.leave(job.key)
         if not exited:
             raise RuntimeError("Session suppressed an error")
-        return Result(job.key, job.kind, status, attempts[-1].score, opened, self.now(), tuple(attempts))
+        return Result(job.key, job.kind, status, attempts[-1].score, opened, self.now(), tuple(attempts),
+                      activated)
 
 
 async def run(jobs: Iterable[Job], limits: Limits = Limits()) -> Run:
@@ -309,4 +332,5 @@ async def run(jobs: Iterable[Job], limits: Limits = Limits()) -> Run:
         await asyncio.gather(*workers, return_exceptions=True)
         raise
     elapsed = runtime.now()
-    return Run(limits, elapsed, runtime.gate.peak, tuple(completed[j.key] for j in jobs))
+    return Run(limits, elapsed, runtime.gate.peak, tuple(completed[j.key] for j in jobs),
+               runtime.clocks.peak)

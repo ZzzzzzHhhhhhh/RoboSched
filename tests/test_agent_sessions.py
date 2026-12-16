@@ -4,9 +4,9 @@ import unittest
 from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from itertools import product
+from itertools import permutations, product
 
-from robosched.agents import Changed, Job, Limits, Outcome, View, capacity, digest, release_delay, run
+from robosched.agents import Changed, Clock, Job, Limits, Outcome, View, capacity, digest, fits, release_delay, run
 from robosched.agents.admission import lead_ns
 
 
@@ -69,6 +69,22 @@ class TestLimits(unittest.TestCase):
                                      read_ns=3, margin_ns=2), delay)
         self.assertEqual(lead_ns(111, width=1, pending=1, finishing=[100], read_ns=10, margin_ns=0), 0)
 
+    def test_clock_reservations_for_arbitrary_serial_order(self):
+        for d in product(range(1, 8), repeat=3):
+            work = list(zip((1, 2, 2), d))
+            ok = True
+            for seq in permutations(work):
+                now = 0
+                for cost, deadline in seq:
+                    now += cost
+                    ok &= now <= deadline
+            self.assertEqual(fits(work[:2], work_ns=2, budget_ns=d[-1]), ok)
+        self.assertFalse(fits([(1, -1)], work_ns=1, budget_ns=10))
+        with self.assertRaises(ValueError):
+            Clock(0)
+        with self.assertRaises(TypeError):
+            single(CounterSession(), clock=5)
+
     def test_release_minimizes_empirical_cost(self):
         for lag in (1, 2, 4, 16):
             for r in product((1, 3, 8), repeat=2):
@@ -92,6 +108,42 @@ class TestLimits(unittest.TestCase):
 
 
 class TestSessions(unittest.IsolatedAsyncioTestCase):
+    async def test_preparation_does_not_spend_admission(self):
+        for prepared in (False, True):
+            async def pause():
+                await asyncio.sleep(0)
+
+            class State(CounterSession):
+                async def decide(self, view):
+                    await pause()
+                    return await super().decide(view)
+
+            @asynccontextmanager
+            async def session():
+                yield State()
+
+            jobs = [Job(str(i), session, clock=Clock(1, prepared=prepared)) for i in range(6)]
+            result = await asyncio.wait_for(run(jobs, Limits(mode="adaptive")), 4)
+            self.assertEqual(result.peak_active_clocks, 1)
+            self.assertTrue(all(r.status == "complete" for r in result.results))
+            for r in result.results:
+                self.assertLessEqual(r.activated, r.attempts[0].read)
+                if prepared:
+                    self.assertLessEqual(r.opened, r.activated)
+                else:
+                    self.assertGreaterEqual(r.opened, r.activated)
+            for a, b in zip(result.results, result.results[1:]):
+                self.assertLessEqual(a.attempts[-1].finished, b.activated)
+
+    async def test_enter_while_room_remains(self):
+        @asynccontextmanager
+        async def session():
+            yield CounterSession(stop=5)
+        jobs = [Job(str(i), session, clock=Clock(10**15)) for i in range(4)]
+        report = await run(jobs, Limits(mode="adaptive"))
+        self.assertGreater(report.peak_active_clocks, 1)
+        self.assertEqual(len(report.results), len(jobs))
+
     async def test_capacity_fairness_and_trace_identity(self):
         used = Counter()
         peaks = Counter()

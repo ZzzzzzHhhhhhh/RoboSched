@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import sys
@@ -9,7 +10,7 @@ from unittest.mock import patch
 
 EXAMPLES = Path(__file__).resolve().parents[1]/"examples/libero_sipb"
 with patch.object(sys, "path", [str(EXAMPLES), *sys.path]):
-    from mesh_replay import CAMERAS, PairedViews, check_frame, summary
+    from mesh_replay import CAMERAS, PairedViews, check_frame, configure_child, summary
 
 
 def views():
@@ -25,6 +26,13 @@ def views():
 
 
 class MeshReplay(unittest.TestCase):
+    def test_standalone_child_does_not_need_an_agent(self):
+        with patch.dict(os.environ, {"EXP_PASS_LIBRARY": "trusted"}, clear=True):
+            configure_child("libero_object")
+            self.assertEqual(os.environ["ROBOSCHED_WORKER_ID"], "0")
+            self.assertEqual(os.environ["EXP_PASS_LIBRARY"], "trusted")
+            self.assertEqual(os.environ["EXP_SUITE"], "libero_object")
+
     def test_compare_every_view_and_reject_unverified_timings(self):
         jobs, rows = views()
         result = summary(jobs, rows)

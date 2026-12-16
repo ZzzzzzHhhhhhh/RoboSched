@@ -112,16 +112,22 @@ class PairedViews:
         return dict(key=self.job["key"], observed=actual, frames=self.frames, counters=stats)
 
 
+def configure_child(suite):
+    # _setup constructs a policy socket name even in a simulation-only replay.
+    # No socket is opened. Do not rely on the launching agent's environment.
+    os.environ.update(EXP_SUITE=suite, EXP_ENV_CACHE_SIZE="1", EXP_FAST_PHYSICS="1",
+                      EXP_CONTROLLER="fused", EXP_CULL_MESHES="1", EXP_SAMPLE_CULL="1",
+                      EXP_SINGLE_BUILD="1", EXP_CLEAN_SOFT_RESET="1", EXP_CHUNK_CAMERA="1",
+                      EXP_SOCK_DIR="/tmp", ROBOSCHED_WORKER_ID="0")
+
+
 def replay_task(group):
     """Use one task per fresh process and one clean simulation over its initial states."""
     import worker_libero as worker
 
     suite, task = group[0]["suite"], group[0]["task"]
     require(all((j["suite"], j["task"]) == (suite, task) for j in group), "Different tasks in one replay")
-    os.environ.update(EXP_SUITE=suite, EXP_ENV_CACHE_SIZE="1", EXP_FAST_PHYSICS="1",
-                      EXP_CONTROLLER="fused", EXP_CULL_MESHES="1", EXP_SAMPLE_CULL="1",
-                      EXP_SINGLE_BUILD="1", EXP_CLEAN_SOFT_RESET="1", EXP_CHUNK_CAMERA="1",
-                      EXP_SOCK_DIR="/tmp")
+    configure_child(suite)
     worker._setup()
     try:
         slot, _ = worker._get_slot(task)

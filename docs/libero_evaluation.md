@@ -34,7 +34,11 @@ Keep `--scheduler capacity` for the reference configuration. The experimental [f
 
 | `--profile` | Controller reads | CPU image preparation | Overlap a full batch |
 | --- | --- | --- | --- |
+| `cached` | stock | original processor | no |
 | `portable` | stock | original processor | no |
+| `fused` | shared | original processor | no |
+| `ahead` | shared | original processor | yes |
+| `dense` | shared | dense layout | no |
 | `overlap` | shared | dense layout | yes |
 | `direct` | shared | byte lookup and direct packing | no |
 | `direct-ahead` | shared | byte lookup and direct packing | yes |
@@ -44,7 +48,7 @@ Keep `--scheduler capacity` for the reference configuration. The experimental [f
 
 The parent restores its own processor's field order. For the first actual batch of each observed width in each job, it compares the entire prepared payload with the local original path, including padded rows. Every real query still gets the usual tensor fingerprint. This does not guarantee equivalence for new checkpoints or software. Use a fresh rerun. The extra process pays its own import, processor setup, transfer and copy costs. It can lose time on short jobs and under CPU pressure. Compare `--profile direct-ahead` with `--profile isolated` on the target workload. At the lower level, `bench.py --input-layout isolated` can also be tested without overlap. The session CPU measurement includes the extra process through its last completed input. Count process shutdown with the outer clock.
 
-**Start with the default on a new installation.** The other profiles check the supported processor and controller source revisions. Direct packing requires a C11 compiler named `cc` on the policy host and an executable temporary directory. It compiles [a small CPU function](../examples/libero_sipb/pack_pixels.c) for the life of this process. The [wrapper](../examples/libero_sipb/input_layout.py) evaluates the pinned channel transform at all 256 byte values, preserves the original resize, and checks the first batch of each shape against the reference packing in each job. The per-request audit additionally records the resulting model inputs on the CPU. A faster isolated input conversion can lose time to CPU contention during closed-loop evaluation. Compare whole jobs on the intended machine.
+**Start with the default on a new installation.** The accelerated processor and controller paths check supported source revisions. Direct packing requires a C11 compiler named `cc` on the policy host and an executable temporary directory. It compiles [a small CPU function](../examples/libero_sipb/pack_pixels.c) for the life of this process. The [wrapper](../examples/libero_sipb/input_layout.py) evaluates the pinned channel transform at all 256 byte values, preserves the original resize, and checks the first batch of each shape against the reference packing in each job. The per-request audit additionally records the resulting model inputs on the CPU. A faster isolated input conversion can lose time to CPU contention during closed-loop evaluation. Compare whole jobs on the intended machine.
 
 An optional `--pass-library /absolute/path/draw.so` enables separate direct and reflected visibility checks for the primary run. Use only a library produced by [the pinned build](../examples/libero_sipb/mesa/build.py) against the same local OSMesa and MuJoCo version. `--lp-threads 0` disables the llvmpipe thread pool for the primary run. The reference uses the original input layout, serial preparation, stock controller, two llvmpipe threads and a fresh hard-reset environment every episode. It retains the policy adapter and observation cadence. A separate [stock replay](stock_replay.md) checks the simulator without this wrapper.
 
@@ -61,6 +65,26 @@ The session checks for tree changes after hashing and again after each job. No h
 With spare CPU capacity, try `--tensor-readers 4` for the primary job. Each real request owns an independent SHA-256 stream over its seed, model inputs and decoding state. At most one thread updates a given stream. The service waits for every row before exposing the batch to inference. The order of the fields, the bytes and the request identifiers stay fixed. The reference returns to one reader. The default is one reader throughout.
 
 These threads share the policy's CPU mask. Allocating more to hashing can slow the simulator or delay launches. The `model_hash_s` and `model_readers` fields in `stats.json` describe wall time inside this check and its concurrency limit. With input overlap, part of this time may be hidden behind the previous call. Use `compare.py --include-pipeline` for audited pairs with different row concurrency.
+
+## Compare two user-facing runs
+
+Use `--profile cached --scheduler split` to measure the earlier path with cleaned environment reuse. This control uses the standard controller and simulation stages. Omit `--pass-library` for this control. To isolate the effect of assignment, repeat the candidate profile and change only `--scheduler capacity` to `--scheduler fifo`. This changes the order in which workers get episodes. Policy requests use FIFO in both cases.
+
+After `results/full` has passed its full rerun, two further commands can use the stored reference. Each starts its own policy and executes every primary episode.
+
+```bash
+run_trial() {
+  taskset -c "$CPU_SET" "$SIM_PY" examples/libero_sipb/evaluate.py \
+    --policy-python "$POLICY_PY" --checkpoint "$CHECKPOINT" --gpu "$GPU" \
+    --reference results/full "$@"
+}
+run_trial --profile cached --scheduler split --out results/cached
+run_trial --profile ahead --scheduler capacity --out results/ahead
+PYTHONPATH=src python examples/libero_sipb/evaluate.py \
+  --inspect results/ahead --versus results/cached --explain
+```
+
+The comparison rechecks both full verifications, asset and installed-source identities, and the primary trajectories against one another. It refuses sampled or unchecked runs. The ratio uses first submissions, including the corresponding policy initialization. It excludes fresh reruns, inspection, saving references and final program teardown. Measure the whole command separately to compare user wait times. The output records changes in worker count, render threads and worker priority. Keep these fixed when testing a scheduling change. Independent replications and a balanced order are still needed to assess timing variability.
 
 ## What would adding workers buy?
 

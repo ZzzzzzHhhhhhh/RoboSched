@@ -782,11 +782,27 @@ def compare_suites(references, candidate):
                 time_saved_pct=round(100*(1-combined["seconds"]/total), 2))
 
 
+def bind_software(path, cfg, source):
+    """Use the actual source index content to identify a per-run metadata file."""
+    require(type(source) is bytes and json.loads(source).get("format") == "libero-sources-v1",
+            "Missing declared software")
+    expected = {".": [len(source), hashlib.sha256(source).hexdigest()]}
+    assets = json.loads((path/"assets.json").read_bytes())["files"]
+    require(assets.get("software") == expected, "Different software fingerprint")
+    paths = cfg["args"]["asset"]
+    indices = [i for i, item in enumerate(paths) if item.startswith("software=")]
+    require(len(indices) == 1, "Expected a single software index")
+    paths[indices[0]] = "software=sha256:" + expected["."][1]
+
+
 def compare(reference: Path, candidate: Path, *, include_pipeline=False, include_simulation=False,
             include_wait=False, include_placement=False, include_workers=False, include_threads=False,
-            include_devices=False, include_routing=False):
+            include_devices=False, include_routing=False, software_index=None):
     a, left, q1, ref = read_run(reference)
     b, right, q2, new = read_run(candidate)
+    if software_index is not None:
+        bind_software(reference, a, software_index)
+        bind_software(candidate, b, software_index)
     if include_workers:
         for cfg, result in ((a, ref), (b, new)):
             result["workers"] = cfg["args"].pop("workers")

@@ -18,14 +18,18 @@ from pathlib import Path
 
 import bench
 import sequence
-from compare import read_run, require
+from compare import compare, read_run, require
 from robosched.cli.pairs import audit_pairs, audit_selection
 from robosched.core.assets import encode
 from robosched.core.spotcheck import decode_rank, sample_ranks, zero_upper
 
 GROUPS = tuple((s, i) for s in bench.HORIZONS for i in range(10))
 PROFILES = {
+    "cached": ("stock", "serial", "original"),
     "portable": ("stock", "serial", "original"),
+    "fused": ("fused", "serial", "original"),
+    "ahead": ("fused", "ahead", "original"),
+    "dense": ("fused", "serial", "dense"),
     "overlap": ("fused", "ahead", "dense"),
     "direct": ("fused", "serial", "direct"),
     "direct-ahead": ("fused", "ahead", "direct"),
@@ -43,7 +47,9 @@ def primary(size, workers, profile, separate, threads, *, scheduler="capacity", 
             "Expected a simulation nice increment in [0,19]")
     require(type(tensor_readers) is int and 1 <= tensor_readers <= 8, "Expected 1 to 8 tensor readers")
     control, stage, layout = PROFILES[profile]
-    return dict(name="primary", scheduler=scheduler, simulation="optimized", workers=workers,
+    require(profile != "cached" or not separate, "Omit --pass-library for the cached control")
+    return dict(name="primary", scheduler=scheduler, simulation="cached" if profile == "cached" else "optimized",
+                workers=workers,
                 **({"worker_nice": worker_nice} if worker_nice is not None else {}),
                 **({"tensor_readers": tensor_readers} if tensor_readers > 1 else {}),
                 suite="libero_all", tasks="0-9", episode_start=0, episodes=size, lp_threads=threads,
@@ -337,9 +343,37 @@ def execute(args):
     return data
 
 
+def inspect_saved(folder, *, versus=None):
+    data = report(folder)
+    require(encode(data) == (folder / "result.json").read_bytes(), "Saved report changed")
+    if versus:
+        data["comparison"] = _compare(versus, folder, data)
+    return data
+
+
+def _compare(reference, candidate, b):
+    """Compare only fully verified primary jobs on the same declared hardware."""
+    require(reference.resolve() != candidate.resolve(), "Choose two independent results")
+    a = inspect_saved(reference)
+    for data in (a, b):
+        proof = data["checks"]
+        require(proof.get("scope") == "all" and proof.get("trajectory_verified") is True
+                and proof["trajectory_pairs"] == data["episodes"], "Full independent trajectory checks required")
+    require(a["primary_digest"] != b["primary_digest"], "Identical primary evidence")
+    source = (reference/"sources.json").read_bytes()
+    require(source == (candidate/"sources.json").read_bytes(), "Different installed sources")
+    result = compare(reference/"run"/"primary", candidate/"run"/"primary", software_index=source,
+                     include_simulation=True, include_pipeline=True, include_threads=True, include_workers=True)
+    require(result["matched"] == a["episodes"] == b["episodes"] and
+            result["reference"]["seconds"] == a["primary_seconds"] and
+            result["candidate"]["seconds"] == b["primary_seconds"], "Primary job changed")
+    return dict(scope="cold_primary_submissions", **result)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--inspect", type=Path, help="Check an existing output directory, offline")
+    ap.add_argument("--versus", type=Path, help="With --inspect, compare primary timings to another full result")
     ap.add_argument("--explain", action="store_true",
                     help="Also print the primary time budget and worker scenario without changing the saved report")
     ap.add_argument("--out", type=Path)
@@ -370,11 +404,12 @@ def main():
         ap.error("Use 1 to 32 --asset-readers")
     if not 1 <= args.tensor_readers <= 8:
         ap.error("Use 1 to 8 --tensor-readers")
+    if args.versus and not args.inspect:
+        ap.error("--versus requires --inspect")
     if args.inspect:
         if args.reference or args.out:
             ap.error("--inspect reads its own saved reference and requires no new output")
-        data = report(args.inspect)
-        require(encode(data) == (args.inspect / "result.json").read_bytes(), "Saved report changed")
+        data = inspect_saved(args.inspect, versus=args.versus)
     else:
         data = execute(args)
     if args.explain:

@@ -6,58 +6,11 @@ second job after an acknowledged close. The default opens a fresh simulator.
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from robosched.agents import Changed, Job, Outcome, View, digest
-
-
-class _Peer:
-    def __init__(self, python, env):
-        self.python, self.env = python, env
-        self.proc = None
-        self.failed = False
-
-    async def call(self, op, **kwargs):
-        if self.failed:
-            raise RuntimeError("Unconfirmed response from simulator")
-        if self.proc is None:
-            self.proc = await asyncio.create_subprocess_exec(
-                self.python, "-B", "-u", str(Path(__file__).with_name("hex_server.py")),
-                env=self.env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                limit=16*1024*1024)
-        try:
-            line = json.dumps(dict(op=op, **kwargs), allow_nan=False)
-            self.proc.stdin.write(line.encode()+b"\n")
-            await self.proc.stdin.drain()
-            raw = await asyncio.wait_for(self.proc.stdout.readline(), timeout=180)
-            if not raw:
-                raise RuntimeError(f"Simulator exited during {op}")
-            return json.loads(raw)
-        except BaseException:
-            self.failed = True
-            raise
-
-    async def shutdown(self):
-        proc, self.proc = self.proc, None
-        if proc is None:
-            return
-        proc.stdin.close()
-        try:
-            # Drain any in-flight observation. A cancelled reader can leave
-            # the stdout pipe full and prevent the child from exiting.
-            await asyncio.wait_for(proc.communicate(), timeout=4)
-        except asyncio.TimeoutError:
-            if proc.returncode is None:
-                proc.kill()
-            await proc.communicate()
-        except BaseException:
-            if proc.returncode is None:
-                proc.kill()
-            await proc.wait()
-            raise
+from sim_process import Peer
 
 
 @asynccontextmanager
@@ -65,7 +18,7 @@ async def simulators(python, env, count):
     if type(count) is not int or count < 1:
         raise ValueError("Expected a positive process count")
     queue = asyncio.Queue()
-    peers = [_Peer(os.fspath(python), dict(env)) for _ in range(count)]
+    peers = [Peer(os.fspath(python), dict(env), "hex_server.py") for _ in range(count)]
     for peer in peers:
         queue.put_nowait(peer)
     try:

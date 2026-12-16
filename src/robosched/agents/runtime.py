@@ -53,14 +53,16 @@ class Limits:
     mode: str = "paced"
     ahead: int = 1
     margin_ns: int = 0
+    late_cost: int = 4
 
     def __post_init__(self):
         for name in ("live", "tools", "decisions"):
             _count(name, getattr(self, name), 1)
         _count("ahead", self.ahead, 0)
         _count("margin_ns", self.margin_ns, 0)
-        if self.mode not in ("eager", "window", "paced"):
-            raise ValueError("Use eager, window or paced")
+        _count("late_cost", self.late_cost, 1)
+        if self.mode not in ("eager", "window", "paced", "adaptive"):
+            raise ValueError("Use eager, window, paced or adaptive")
 
 
 @dataclass(frozen=True)
@@ -248,6 +250,8 @@ class _Runner:
                 return record(Changed("expired"))
             applying = self.now()
             outcome = await session.apply(view, action, deadline)
+            if isinstance(outcome, Outcome):
+                gate.applied(job.kind, self.now() - applying)
             return record(outcome)
 
     async def job(self, job):

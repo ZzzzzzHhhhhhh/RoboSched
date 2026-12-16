@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from itertools import product
 
-from robosched.agents import Changed, Job, Limits, Outcome, View, digest, run
+from robosched.agents import Changed, Job, Limits, Outcome, View, capacity, digest, release_delay, run
 from robosched.agents.admission import lead_ns
 
 
@@ -69,6 +69,27 @@ class TestLimits(unittest.TestCase):
                                      read_ns=3, margin_ns=2), delay)
         self.assertEqual(lead_ns(111, width=1, pending=1, finishing=[100], read_ns=10, margin_ns=0), 0)
 
+    def test_release_minimizes_empirical_cost(self):
+        for lag in (1, 2, 4, 16):
+            for r in product((1, 3, 8), repeat=2):
+                for d in product((0, 2, 5, 9), repeat=3):
+                    def loss(t):
+                        return sum(max(0, y-x-t) + lag*max(0, t+x-y) for x in r for y in d)
+                    self.assertEqual(release_delay(r, d, lag), min(range(10), key=loss))
+        with self.assertRaises(ValueError):
+            release_delay((1,), ())
+
+    def test_window_is_necessary_for_work_bound(self):
+        for r, d, w in product(range(1, 5), repeat=3):
+            for tools, slots, live in product((1, 2, 4), repeat=3):
+                p = capacity(r, d, w, tools=tools, decisions=slots, live=live)
+                self.assertGreaterEqual(p.spacing * tools, r+w)
+                self.assertEqual(p.spacing * slots == d, p.decision_limited)
+                self.assertGreaterEqual(p.spacing * live, r+d+w)
+                self.assertLessEqual(p.window, live)
+                self.assertGreaterEqual(p.spacing * p.window, r+d)
+                self.assertLess(p.spacing * (p.window-1), r+d)
+
 
 class TestSessions(unittest.IsolatedAsyncioTestCase):
     async def test_capacity_fairness_and_trace_identity(self):
@@ -105,14 +126,14 @@ class TestSessions(unittest.IsolatedAsyncioTestCase):
 
         jobs = [Job(str(i), open_one, kind=str(i % 2)) for i in range(13)]
         initial = None
-        for mode, ahead in product(["eager", "window", "paced"], [0, 1, 3]):
+        for mode, ahead in product(["eager", "window", "paced", "adaptive"], [0, 1, 3]):
             peaks.clear()
             report = await asyncio.wait_for(run(jobs, Limits(6, 2, 3, mode, ahead)), 5)
             self.assertFalse(+used)
             for name, ceiling in zip(["live", "tools", "model"], [6, 2, 3]):
                 self.assertLessEqual(peaks[name], ceiling)
             self.assertEqual(peaks["live"], 6)
-            if mode != "eager":
+            if mode in ("window", "paced"):
                 self.assertLessEqual(report.peak_pending, 3+ahead)
             self.assertEqual([r.key for r in report.results], [j.key for j in jobs])
             for r in report.results:

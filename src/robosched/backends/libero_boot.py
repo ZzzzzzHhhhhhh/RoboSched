@@ -198,6 +198,21 @@ def property_pass(inner):
     return first
 
 
+def reset_properties(inner):
+    """Keep only the constructor's pass before a reused hard reset.
+
+    A hard reset loads a new model but LIBERO keeps the sampler *list*.
+    Normalize once per caller reset. Placement retries inside that call
+    must still append a pass each, just as they would on a fresh instance.
+    Soft resets have a separate implementation in restore_solver().
+    """
+    if not getattr(inner, "hard_reset", False):
+        return
+    first = property_pass(inner)
+    if first:
+        inner.object_property_initializers = first
+
+
 def restore_solver(env, reset_fn=None, *args, **kwargs):
     """Recreate the two solves performed before a native hard reset.
 
@@ -326,7 +341,7 @@ def install_clean_soft_reset(worker, args=None):
 
 
 def reset_like_fresh(worker):
-    """Replay Kit's task-construction seed before each native episode reset.
+    """Restore property sampler multiplicity and Kit's construction seed.
 
     LIBERO seeds the simulator at construction. Even a hard reset can sample
     different visual properties on the second visit. Do not alter the selected
@@ -340,6 +355,7 @@ def reset_like_fresh(worker):
         reset = env.reset
 
         def seeded_reset(*a, **kw):
+            reset_properties(getattr(env, "env", None))
             env.seed(seed)
             return reset(*a, **kw)
 

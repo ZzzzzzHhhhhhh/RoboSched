@@ -378,7 +378,7 @@ def run_distributed(
     if backend == "roboscope" and benchmark == "libero" and (
         policy == "worker_affinity" or libero_env.get("ROBOSCHED_LIBERO_RESEED") == "1"
     ):
-        protocol.append("libero-fresh-reset-seed-v1")
+        protocol.append("libero-fresh-reset-seed-properties-v2")
     if libero_env.get("ROBOSCHED_LIBERO_MJCF_CACHE") == "1":
         if eval_mode != "fast" or libero_env.get("ROBOSCHED_LIBERO_REUSE_MODEL") == "1":
             raise ValueError("LIBERO MJCF cache requires fast mode and hard resets")

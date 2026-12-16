@@ -58,7 +58,7 @@ This optimization uses the tested Kit pool launch hook and a process adapter wit
 
 ## Reset and policy randomness
 
-A native LIBERO worker can draw different visual properties on a later hard reset. Affinity automatically reapplies the seed supplied to Kit's task constructor before every reset. It preserves the episode's initial-state index and the settling loop. Set `ROBOSCHED_LIBERO_RESEED=1` for FIFO too. This protocol can differ from an existing experiment that relies on successive random draws. Resume only from a matching manifest.
+A native LIBERO worker can draw different properties on a later hard reset. Each BDDL model load can append joint samplers for open, close and power states. Even with a fixed seed, those extra draws change the reset. Affinity restores one constructor pass of the recognized samplers and reapplies Kit's task seed before each episode reset. It preserves any retries within a reset, the episode's initial-state index and the settling loop. Set `ROBOSCHED_LIBERO_RESEED=1` for FIFO too. This protocol can differ from an existing experiment that relies on successive random draws. Start a new run when moving from the seed-only protocol to `libero-fresh-reset-seed-properties-v2`.
 
 Task order can affect model noise, batch membership and low-level numerics. Pair by episode ID and step when drawing policy noise. Validate both success and step counts, then compare actual policy inputs, actions and simulator states if exact reproducibility matters. A coverage check alone establishes that every intended item returned. It says nothing about trajectory equality. Keep soft resets off for this comparison.
 

@@ -137,6 +137,38 @@ class TestAffinity(unittest.TestCase):
         self.assertEqual(log, [13, "reset", 13, "reset"])
         self.assertEqual(rt.initial_states, ["first", "second"])
 
+    def test_reused_hard_reset_has_exactly_one_constructor_pass(self):
+        class OpenCloseSampler:
+            name, joint_ranges, state_type = "drawer", (0, 1), "open"
+
+        inner = SimpleNamespace(
+            parsed_problem={"initial_state": [["open", "drawer"]]},
+            object_property_initializers=[OpenCloseSampler()],
+            hard_reset=True,
+        )
+        seen = []
+
+        def reset(retries=0):
+            for _ in range(1 + retries):
+                inner.object_property_initializers.append(OpenCloseSampler())
+                seen.append(len(inner.object_property_initializers))
+            return len(seen)
+
+        env = SimpleNamespace(env=inner, seed=lambda _: None, reset=reset)
+        w = SimpleNamespace(create_task_runtime=lambda *a: SimpleNamespace(env=env))
+        reset_like_fresh(w)
+        rt = w.create_task_runtime(None, 0, 3)
+        self.assertEqual(rt.env.reset(retries=1), 2)
+        self.assertEqual(rt.env.reset(), 3)
+        self.assertEqual(seen, [2, 3, 2])
+        inner.object_property_initializers[-1].name = "wrong"
+        with self.assertRaisesRegex(RuntimeError, "sampler"):
+            rt.env.reset()
+        self.assertEqual(len(inner.object_property_initializers), 2)
+        inner.hard_reset = False
+        self.assertEqual(rt.env.reset(), 4)
+        self.assertEqual(seen[-1], 3)
+
     @unittest.skipUnless(find_spec("roboscope_kit"), "requires RoboScope Kit")
     def test_native_queues_isolate_claims_and_drain(self):
         from roboscope_kit.runtime.benchmark.queue import (

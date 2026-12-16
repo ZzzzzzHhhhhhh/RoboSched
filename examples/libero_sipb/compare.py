@@ -742,8 +742,8 @@ def read_run(path):
             "builds": sum(m["env_created"] for m in metrics) + pool.get("scenes", 0)
                       + (len(rows) if args.get("fresh_reset") else 0),
             "parent_prepare_s": pool.get("prepare_s", 0.0),
-            "context_worker_s": round(sum(m.get("context_setup_s", 0) for m in metrics), 4),
-            "build_worker_s": round(sum(m["build_s"] for m in metrics), 4),
+            "context_worker_s": round(math.fsum(m.get("context_setup_s", 0) for m in metrics), 4),
+            "build_worker_s": round(math.fsum(m["build_s"] for m in metrics), 4),
             "queries": valid,
             "padded_slots": eng["padded_slots"],
             "calls": eng["calls"],

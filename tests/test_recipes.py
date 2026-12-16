@@ -20,6 +20,13 @@ def times(first, rest):
 
 
 class TestRecipes(unittest.TestCase):
+    def test_timing_total_does_not_depend_on_addition_order(self):
+        blocks = [times(100.0, [100.0]), times(0.1, [0.2]), times(0.2, [0.1])]
+        for rows in (blocks, blocks[::-1]):
+            report = rank(choices(2), rows)
+            self.assertEqual([r["seconds"] for r in report["candidates"]], [100.3, 100.3])
+            self.assertEqual(report["selected"], "arm1")
+
     def test_strict_reference_and_supported_options(self):
         ref, candidate = choices(2)
         self.assertEqual(normalize([ref, candidate])[1]["batch_order"], "fifo")

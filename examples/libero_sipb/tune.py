@@ -59,14 +59,15 @@ def rank(blocks, tolerance_pct=0.0):
             require(all(math.isfinite(row[f]) and row[f] > 0 for f in
                         ("seconds", "cpu_s", "queries", "calls", "batch"))
                     and row["queries"] <= row["calls"] * row["batch"], "Invalid measurement")
-    baseline = sum(b[anchors[0]]["seconds"] for b in blocks)
+    baseline = math.fsum(b[anchors[0]]["seconds"] for b in blocks)
     results = []
     for key in sorted(keys):
         profile, rule, k = key
         times = [b[key]["seconds"] for b in blocks]
+        total = math.fsum(times)
         results.append(dict(
-            simulation=profile, scheduler=rule, workers=k, seconds=sum(times), block_seconds=times,
-            cpu_s=sum(b[key]["cpu_s"] for b in blocks), speedup_over_fresh=baseline/sum(times),
+            simulation=profile, scheduler=rule, workers=k, seconds=total, block_seconds=times,
+            cpu_s=math.fsum(b[key]["cpu_s"] for b in blocks), speedup_over_fresh=baseline/total,
             fill=sum(b[key]["queries"] for b in blocks) /
                  sum(b[key]["calls"] * b[key]["batch"] for b in blocks),
             worst_ratio_to_block_best=max(b[key]["seconds"]/min(r["seconds"] for r in b.values())

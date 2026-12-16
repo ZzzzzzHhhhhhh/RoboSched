@@ -9,6 +9,7 @@ import json
 import math
 import re
 from collections import defaultdict
+from math import fsum
 from pathlib import Path
 
 import bench
@@ -95,14 +96,17 @@ def rank(recipes, blocks, tolerance_pct=0.0):
             require(all(math.isfinite(item[k]) and item[k] > 0 for k in ("seconds", "cpu_s"))
                     and type(item["exact"]) is bool, "Malformed or missing measurements")
         require(b[names[0]]["exact"], "Reference does not verify")
-    baseline = sum(b[names[0]]["seconds"] for b in blocks)
+    # Built-in sum changed its float algorithm between Python 3.10 and 3.12.
+    # Rechecking a sealed calibration must produce the same ranking and totals.
+    baseline = fsum(b[names[0]]["seconds"] for b in blocks)
     rows = []
     for i, name in enumerate(names):
         times = [b[name]["seconds"] for b in blocks]
         failed = [j for j, b in enumerate(blocks) if not b[name]["exact"]]
-        rows.append(dict(name=name, index=i, seconds=sum(times), block_seconds=times,
-                         cpu_s=sum(b[name]["cpu_s"] for b in blocks), failed_blocks=failed,
-                         speedup=None if failed else baseline / sum(times),
+        total = fsum(times)
+        rows.append(dict(name=name, index=i, seconds=total, block_seconds=times,
+                         cpu_s=fsum(b[name]["cpu_s"] for b in blocks), failed_blocks=failed,
+                         speedup=None if failed else baseline / total,
                          wins=None if failed else sum(b[name]["seconds"] < b[names[0]]["seconds"] for b in blocks)))
     accepted = [r for r in rows if not r["failed_blocks"]]
     fastest = min(r["seconds"] for r in accepted)

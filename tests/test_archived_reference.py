@@ -115,4 +115,3 @@ class SavedReference(unittest.TestCase):
         evaluate.verify_software(self.out, self.path, False)
         with self.assertRaises(ValueError):
             evaluate.verify_software(self.out, self.path, True)
-

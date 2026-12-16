@@ -66,4 +66,3 @@ class SizingTest(unittest.TestCase):
         for frac in (None, 1.0, Fraction(0), Fraction(2)):
             with self.assertRaises(ValueError):
                 size_pool(3, 1, 2, 3, 1, 1, target=frac)
-

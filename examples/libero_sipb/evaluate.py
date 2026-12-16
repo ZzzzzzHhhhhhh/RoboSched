@@ -339,6 +339,8 @@ def execute(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--inspect", type=Path, help="Check an existing output directory, offline")
+    ap.add_argument("--explain", action="store_true",
+                    help="Also print the primary time budget and worker scenario without changing the saved report")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--policy-python", type=Path)
     ap.add_argument("--checkpoint", type=Path)
@@ -374,6 +376,9 @@ def main():
         require(encode(data) == (args.inspect / "result.json").read_bytes(), "Saved report changed")
     else:
         data = execute(args)
+    if args.explain:
+        from capacity_report import analyze
+        data = dict(data, performance=analyze((args.inspect or args.out) / "run" / "primary"))
     print(json.dumps(data, indent=2, allow_nan=False))
     if data["checks"]["scope"] != "none" and not data["checks"]["selection_verified"]:
         raise SystemExit(1)

@@ -57,6 +57,16 @@ With spare CPU capacity, try `--tensor-readers 4` for the primary job. Each real
 
 These threads share the policy's CPU mask. Allocating more to hashing can slow the simulator or delay launches. The `model_hash_s` and `model_readers` fields in `stats.json` describe wall time inside this check and its concurrency limit. With input overlap, part of this time may be hidden behind the previous call. Use `compare.py --include-pipeline` for audited pairs with different row concurrency.
 
+## What would adding workers buy?
+
+Run `PYTHONPATH=src python examples/libero_sipb/evaluate.py --inspect results/full --explain` on a saved evaluation. This verifies the saved report first and prints an additional `performance` section. It leaves the sealed result unchanged. Use `examples/libero_sipb/capacity_report.py JOB` on a single bench job with a complete trace for timing analysis only. Both paths work offline.
+
+First read `elapsed_parts`. These five parts add to the primary elapsed time. The separate asset timer, worker CPU, and overlapped preparation may already be included in those parts. A large CPU fraction means the job used much of its permitted CPU time. Other applications can still interfere. A batch-thread switch is a scheduling observation, with no specific cause implied.
+
+The three `calls` limits progressively impose episode dependencies, worker count, and recorded assignment. The count with the same workers also uses an [indivisible-job load bound](slots.md). If the observed count is already close to that limit, estimate the remaining arithmetic opportunity with `unchanged_mean_and_edges`. This calculation removes all unserved gaps and collection time and charges the lowest allowed count at the same mean cost. It holds startup and outside time fixed. A target of twice the speed requires the mean to fall to at most `mean_ms_needed_for_2x_at_count_bound`, or is impossible at those fixed edges when the field is null. The calculation makes no claim that the bound is reachable or that the mean stays constant after changing the schedule.
+
+The separate `fixed_assignment_scenario` uses the [call frontier](call_frontier.md) for the observed sum of episode lengths per worker, with common median durations and the measured CPU budget. It reports a steady worker count and a finite-job tradeoff. The CPU estimate includes job overhead while the lane estimate ends at the final reply. The maximum is an optimistic calculation inside that scenario. The section is null if no within-episode return was observed or timings are too small. Do not change a deployment based on this estimate alone. Recheck timing and trajectories at the candidate setting.
+
 ## How to read the verification scope
 
 * `--verify all` is the default. Only `scope=all` and `trajectory_verified=true` indicate a full paired match. The checker compares each episode's two RGB views, observed robot signals, policy requests, CPU model inputs, full reply chunks, executed controls, state digests, rewards, terminal flags, lengths and outcome.

@@ -23,6 +23,21 @@ done
 
 The last line reads saved evidence without a simulator. For a program of several jobs, provide one individual job directory at a time. The same setting can be passed to `sequence.py` after `--`. Recording is off by default. Each executed action costs 28 bytes before base64 encoding. Check access rules before sharing recorded actions.
 
+## Check two rendering paths during a single replay
+
+Use `mesh_replay.py` on a fixed-action recording before trying a new renderer in a live evaluation. It requires a locally compiled and trusted [OSMesa adapter](../examples/libero_sipb/mesa/build.py) and the pinned Panda and LIBERO installation. The library path is supplied by the caller, never read from the recording.
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD/examples:$LIBERO_ROOT"
+"$SIM_PYTHON" examples/libero_sipb/mesh_replay.py results/job \
+    --out results/draw-check --pass-library "$PWD/draw.so" --workers 4 --lp-threads 2
+python examples/libero_sipb/mesh_replay.py results/job --out results/draw-check --inspect
+```
+
+At each camera sample consumed by the policy, the tool renders the same scene through `separate` and `sampled` inside the same sensor callback. Camera, step and initial state determine which path goes first. This avoids confusing the observation time with a later simulator state. It compares exact RGB bytes, checks the reference path against the original run and records the first differing pixel of each mismatched view. The saved evidence contains counts, timings and hashes. It omits the images and does not invoke the model.
+
+Any differing view or trajectory suppresses timing ratios for the entire comparison and gives an unsuccessful exit status. The tool times paired draws only. A single replay shares initialization, simulation and read-only mesh tables and does not measure a complete rollout speedup. The stock replay above separately checks fresh environments. Neither check replaces a live closed-loop test under the intended scheduling and rendering configuration.
+
 ## Scope and limits
 
 * Replay rejects incomplete manifests, nonfinite commands, digest failures, missing declared assets and mismatched local simulator versions. It uses the locally configured assets and checks their contents against the recording. The installed simulator, data and environment must be trusted. This checks consistency, without signing the results or identifying arbitrary source edits to a LIBERO checkout.

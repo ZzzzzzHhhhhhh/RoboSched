@@ -223,10 +223,10 @@ def inspect(path, out):
     return dict(**result, source=digest(encode(meta)), evidence=digest(rows))
 
 
-def run(path, out, workers, threads):
+def prepare(jobs, meta, workers, threads):
+    """Validate and configure a CPU-only replay before starting simulator children."""
     require(1 <= workers <= len(os.sched_getaffinity(0)) and threads >= 0
             and sys.byteorder == "little", "Invalid stock replay resources")
-    jobs, meta = plan(path)
     os.environ.update(MUJOCO_GL="osmesa", PYOPENGL_PLATFORM="osmesa", CUDA_VISIBLE_DEVICES="",
                       LP_NUM_THREADS=str(threads), OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
                       OMP_NUM_THREADS="1")
@@ -241,6 +241,12 @@ def run(path, out, workers, threads):
         require(current == version, f"Simulator environment mismatch for {pkg}")
     guard = AssetGuard(simulation_assets({j["suite"] for j in jobs.values()}))
     require(guard.sha256 == meta["assets"], "Installed LIBERO data differ from recording")
+    return guard
+
+
+def run(path, out, workers, threads):
+    jobs, meta = plan(path)
+    guard = prepare(jobs, meta, workers, threads)
     out.mkdir(parents=True, exist_ok=False)
     (out / "source.json").write_bytes(encode(meta))
     # Longest known trajectories first. The policy has already run.

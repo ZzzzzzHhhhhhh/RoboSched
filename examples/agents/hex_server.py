@@ -84,10 +84,15 @@ def main():
                 break
             if op == "open" and not active:
                 server.warm = bool(req["warm"])
+                if not server.warm and server.sim is not None:
+                    server.op_close()
+                previous = server.sim
                 info = server.open(req["task"], req["seed"], size=req["size"])
                 active, revision, cached = True, 0, None
                 reply = dict(task=info["facts"]["task"], seed=info["facts"]["seed"],
-                             instruction=info["facts"]["instruction"], state=state(server))
+                             instruction=info["facts"]["instruction"], state=state(server),
+                             reused=server.sim is previous)
+                del previous
             elif op == "close" and active:
                 server.op_close()
                 active, cached = False, None

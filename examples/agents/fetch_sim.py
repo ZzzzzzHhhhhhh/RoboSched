@@ -9,46 +9,13 @@ from time import monotonic_ns
 
 from fetch_server import HORIZON, STEPS, TOOLS
 from robosched.agents import Changed, Job, Outcome, View, digest
-from sim_process import Peer
+from sim_process import Peer, Pool
 
 GOAL = {
     "FetchReach-v4": "Move the robot hand to the target position.",
     "FetchPush-v4": "Push the block to the target on the table. Align behind it before pushing.",
     "FetchPickAndPlace-v4": "Pick up the block and place it at the target using the gripper.",
 }
-
-
-class Pool:
-    """At most one retained simulator per worker, always reset before use."""
-    def __init__(self, peers, retain, affinity):
-        self.idle = {p: None for p in peers}
-        self.retain = retain
-        self.affinity = affinity
-        self.wake = asyncio.Condition()
-        self.failed = False
-
-    @asynccontextmanager
-    async def lease(self, identity):
-        async with self.wake:
-            await self.wake.wait_for(lambda: bool(self.idle) or self.failed)
-            if self.failed:
-                raise RuntimeError("Discard the simulator pool after a failed exchange")
-            peer = next(iter(self.idle))
-            if self.affinity:
-                # Break ties in least-recently-used order.
-                peer = min(self.idle, key=lambda p: (self.idle[p] != identity, self.idle[p] is not None))
-            del self.idle[peer]
-        ok = False
-        try:
-            yield peer
-            ok = True
-        finally:
-            async with self.wake:
-                if ok and not peer.failed:
-                    self.idle[peer] = identity if self.retain else None
-                else:
-                    self.failed = True
-                self.wake.notify_all()
 
 
 @asynccontextmanager

@@ -10,19 +10,16 @@ import os
 from contextlib import asynccontextmanager
 
 from robosched.agents import Changed, Job, Outcome, View, digest
-from sim_process import Peer
+from sim_process import Peer, Pool
 
 
 @asynccontextmanager
 async def simulators(python, env, count):
     if type(count) is not int or count < 1:
         raise ValueError("Expected a positive process count")
-    queue = asyncio.Queue()
     peers = [Peer(os.fspath(python), dict(env), "hex_server.py") for _ in range(count)]
-    for peer in peers:
-        queue.put_nowait(peer)
     try:
-        yield queue
+        yield Pool(peers, retain=True, affinity=True)
     finally:
         await asyncio.gather(*(peer.shutdown() for peer in peers))
 
@@ -68,16 +65,18 @@ def robot_job(pool, key, task, seed, policy, *, log=None, warm=False, cache=Fals
         raise ValueError("Invalid task or seed")
     if type(size) is not int or not 32 <= size <= 512:
         raise ValueError("Expected a side length from 32 to 512")
+    if type(warm) is not bool or type(cache) is not bool or type(images) is not bool:
+        raise ValueError("Warm, cache and images must be boolean flags")
+    identity = (task, size) if warm else None
 
     @asynccontextmanager
     async def open_session():
-        peer = await pool.get()
-        try:
+        async with pool.lease(identity) as peer:
             info = await peer.call("open", task=task, seed=seed, size=size, warm=warm)
             if (info["task"], info["seed"]) != (task, seed):
                 raise ValueError("Simulator opened an unexpected episode")
             data = log if log is not None else {}
-            data.update(start=info["state"], moves=[], hits=0)
+            data.update(start=info["state"], moves=[], hits=0, reused=info.pop("reused"))
             try:
                 yield RobotSession(peer, info, policy, cache, images, data)
             finally:
@@ -85,8 +84,6 @@ def robot_job(pool, key, task, seed, policy, *, log=None, warm=False, cache=Fals
                     result = await peer.call("close")
                     if result != {"closed": True}:
                         raise RuntimeError("Did not receive a close receipt")
-        finally:
-            if not peer.failed:
-                pool.put_nowait(peer)
 
-    return Job(key, open_session, "sim", max_steps, max_refresh, max_age_ns)
+    return Job(key, open_session, "sim", max_steps, max_refresh, max_age_ns,
+               reuse_key=digest(list(identity)) if warm else None)

@@ -20,7 +20,7 @@ import socket
 import threading
 import time
 import urllib.error
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable
 from robosched.core.affinity import HORIZON_TAILS
@@ -125,6 +125,19 @@ def _post_completions(
         if not ack.get("ok"):
             raise RuntimeError(f"coordinator rejected node results: {ack}")
     return ack, calls
+
+
+@contextmanager
+def _execution_pool(backend: EvalBackend, concurrency: int):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        try:
+            yield pool
+        except BaseException:
+            # ThreadPoolExecutor otherwise joins blocked workers before the
+            # outer teardown can tell their private processes to exit.
+            if isinstance(backend, PersistentCommandBackend):
+                backend.abort_pending()
+            raise
 
 
 def run_python_agent(
@@ -298,7 +311,7 @@ def run_python_agent(
                 coord_complete.set()
 
         execute = profiling.bind("python.execute", backend.execute_item)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        with _execution_pool(backend, concurrency) as pool:
             while not coord_complete.is_set():
                 # Keep submission order within each group of already completed jobs.
                 collect([f for f in inflight if f.done()])

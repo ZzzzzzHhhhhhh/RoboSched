@@ -71,6 +71,7 @@ class _PersistentWorkerSlot:
         self.set_cuda_visible_devices = set_cuda_visible_devices
         self.max_restarts = max(0, int(max_restarts))
         self._lock = threading.Lock()
+        self._aborting = threading.Event()
         self._proc: subprocess.Popen[bytes] | None = None
         self._io: WorkerIO | None = None
         self._active_checkpoint: str | None = None
@@ -78,6 +79,8 @@ class _PersistentWorkerSlot:
         self.restarts = 0
 
     def start(self) -> None:
+        if self._aborting.is_set():
+            raise RuntimeError("Persistent worker is shutting down")
         if self._proc is not None and self._proc.poll() is None:
             return
         self.stop(force=True)
@@ -109,8 +112,24 @@ class _PersistentWorkerSlot:
             start_new_session=True,
         )
         self._io = WorkerIO(self._proc, self.worker_id)
+        # Abort may have arrived during Popen, before the child was visible.
+        if self._aborting.is_set():
+            self.stop(force=True)
+            raise RuntimeError("Persistent worker is shutting down")
         self._active_checkpoint = None
         self._active_checkpoint_path = None
+
+    def request_abort(self) -> None:
+        # The I/O owner can be blocked with the slot lock held and no
+        # deadline. Wake it via EOF. Only that owner closes its selector,
+        # reaps the process and clears the slot.
+        self._aborting.set()
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
     def _deadline(self):
         return None if self.timeout_s is None else time.monotonic() + self.timeout_s
@@ -253,7 +272,7 @@ class _PersistentWorkerSlot:
                     crashed = (isinstance(exc, (WorkerClosed, BrokenPipeError))
                                or self._proc is None or self._proc.poll() is not None)
                     self.stop(force=True)
-                    if not crashed or attempt >= self.max_restarts:
+                    if self._aborting.is_set() or not crashed or attempt >= self.max_restarts:
                         raise
                     self.restarts += 1
 
@@ -405,6 +424,11 @@ class PersistentCommandBackend(EvalBackend):
             self._checkpoint_paths[checkpoint_id] = checkpoint_path
         # Sequential loads take the sum of their actual wall times.
         return max(max_reload, time.monotonic() - started)
+
+    def abort_pending(self) -> None:
+        """Stop private worker process groups before joining execution threads."""
+        for slot in self._slots.values():
+            slot.request_abort()
 
     def teardown_node(self) -> None:
         slots = list(self._slots.values())

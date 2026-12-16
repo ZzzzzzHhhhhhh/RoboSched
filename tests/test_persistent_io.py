@@ -7,8 +7,9 @@ import time
 from pathlib import Path
 from unittest import TestCase
 
-from robosched.backends.persistent_cmd import _PersistentWorkerSlot
+from robosched.backends.persistent_cmd import PersistentCommandBackend, _PersistentWorkerSlot
 from robosched.core.types import WorkItemSpec
+from robosched.runtime.agent import _execution_pool
 
 
 FIXTURE = r"""
@@ -21,6 +22,10 @@ for line in sys.stdin:
     msg=json.loads(line)
     if msg["cmd"]=="shutdown":
         break
+    if mode=="stall":
+        with open("received","a") as f:
+            f.write("once\n")
+        time.sleep(1.6)
     if mode=="noisy":
         sys.stderr.write("x"*1048576)
         sys.stderr.flush()
@@ -81,6 +86,39 @@ def run_case(root, mode):
 
 
 class TestWorkerPipes(TestCase):
+    def test_shutdown_unblocks_before_join_without_replaying_item(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worker = root / "command.py"
+            worker.write_text(FIXTURE)
+            item = WorkItemSpec(0, "item", "group", {})
+            backend = PersistentCommandBackend(
+                cmd_template=shlex.join([sys.executable, "-u", str(worker), "stall"]),
+                items=[item], cwd=root, timeout_s=None)
+            backend.setup_node(gpu_device="cpu", concurrency=1, scratch_dir=root)
+            slot = backend._slots[0]
+            proc = slot._proc
+            try:
+                with self.assertRaises(SystemExit):
+                    with _execution_pool(backend, 1) as pool:
+                        future = pool.submit(slot.run_item, item)
+                        end = time.monotonic() + 1
+                        while not (root / "received").exists() and time.monotonic() < end:
+                            time.sleep(0.005)
+                        self.assertTrue((root / "received").exists())
+                        start = time.monotonic()
+                        raise SystemExit(143)
+                self.assertLess(time.monotonic() - start, 1.2)
+                self.assertTrue(future.done())
+                self.assertIsNotNone(future.exception())
+                self.assertIsNotNone(proc.poll())
+                self.assertEqual(slot.restarts, 0)
+                with self.assertRaisesRegex(RuntimeError, "shutting down"):
+                    slot.run_item(item)
+                self.assertEqual((root / "received").read_text().splitlines(), ["once"])
+            finally:
+                backend.teardown_node()
+
     def test_bounded_io(self):
         for mode in ("noisy", "partial", "switch", "progress", "blocked", "wrong"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:

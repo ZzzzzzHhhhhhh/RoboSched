@@ -1,0 +1,251 @@
+"""Exercise agent protocols without a browser, model or simulator."""
+import asyncio
+import unittest
+from collections import Counter
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from itertools import product
+
+from robosched.agents import Changed, Job, Limits, Outcome, View, digest, run
+from robosched.agents.admission import lead_ns
+
+
+class CounterSession:
+    def __init__(self, value=0, stop=3):
+        self.value = value
+        self.stop = stop
+        self.writes = 0
+
+    async def observe(self):
+        await asyncio.sleep(0)
+        return View(str(self.value), self.value)
+
+    async def decide(self, view):
+        await asyncio.sleep(0)
+        return {"next": view.data + 1}
+
+    async def apply(self, view, action, deadline_ns):
+        if view.data != self.value:
+            return Changed()
+        self.writes += 1
+        self.value = action["next"]
+        return Outcome(str(self.value), 1 if self.value >= self.stop else None)
+
+
+def single(session, **kwargs):
+    @asynccontextmanager
+    async def open_one():
+        yield session
+    return Job("counter", open_one, **kwargs)
+
+
+class TestLimits(unittest.TestCase):
+    def test_invalid(self):
+        for k in ["live", "tools", "decisions", "margin_ns", "ahead"]:
+            for v in [True, -1, 1.0]:
+                with self.assertRaises(ValueError):
+                    Limits(**{k: v})
+        for k in ["live", "tools", "decisions"]:
+            with self.assertRaises(ValueError):
+                Limits(**{k: 0})
+        for invalid in ({"mode": "fast"}, {"mode": None}):
+            with self.assertRaises(ValueError):
+                Limits(**invalid)
+        for invalid in ({"max_steps": 0}, {"max_age_ns": 0}, {"max_refresh": -1}):
+            with self.assertRaises(ValueError):
+                single(CounterSession(), **invalid)
+        with self.assertRaises(ValueError):
+            Changed("maybe")
+        with self.assertRaises(ValueError):
+            Outcome("done", float("nan"))
+        self.assertEqual(digest({"a": 1, "b": 2}), digest({"b": 2, "a": 1}))
+        for bad in (float("inf"), [object()], {1: True}, {"x": (1, 2)}):
+            with self.assertRaises((ValueError, TypeError)):
+                digest(bad)
+
+    def test_departures(self):
+        for pending, delay in enumerate([0, 0, 6, 25, None]):
+            self.assertEqual(lead_ns(100, width=2, pending=pending, finishing=[130, 111],
+                                     read_ns=3, margin_ns=2), delay)
+        self.assertEqual(lead_ns(111, width=1, pending=1, finishing=[100], read_ns=10, margin_ns=0), 0)
+
+
+class TestSessions(unittest.IsolatedAsyncioTestCase):
+    async def test_capacity_fairness_and_trace_identity(self):
+        used = Counter()
+        peaks = Counter()
+
+        @asynccontextmanager
+        async def count(name):
+            used[name] += 1
+            peaks[name] = max(peaks[name], used[name])
+            try:
+                await asyncio.sleep(0)
+                yield
+            finally:
+                used[name] -= 1
+
+        class Capped(CounterSession):
+            async def observe(self):
+                async with count("tools"):
+                    return await super().observe()
+
+            async def decide(self, view):
+                async with count("model"):
+                    return await super().decide(view)
+
+            async def apply(self, *args):
+                async with count("tools"):
+                    return await super().apply(*args)
+
+        @asynccontextmanager
+        async def open_one():
+            async with count("live"):
+                yield Capped(stop=3)
+
+        jobs = [Job(str(i), open_one, kind=str(i % 2)) for i in range(13)]
+        initial = None
+        for mode, ahead in product(["eager", "window", "paced"], [0, 1, 3]):
+            peaks.clear()
+            report = await asyncio.wait_for(run(jobs, Limits(6, 2, 3, mode, ahead)), 5)
+            self.assertFalse(+used)
+            for name, ceiling in zip(["live", "tools", "model"], [6, 2, 3]):
+                self.assertLessEqual(peaks[name], ceiling)
+            self.assertEqual(peaks["live"], 6)
+            if mode != "eager":
+                self.assertLessEqual(report.peak_pending, 3+ahead)
+            self.assertEqual([r.key for r in report.results], [j.key for j in jobs])
+            for r in report.results:
+                self.assertEqual((r.status, r.score, len(r.attempts)), ("complete", 1, 3))
+                last = r.opened
+                for a in r.attempts:
+                    stamps = [last, a.ready, a.admitted, a.read, a.observed, a.deciding, a.decided,
+                              a.applying, a.finished, r.closed, report.elapsed_ns]
+                    self.assertEqual(stamps, sorted(stamps))
+                    self.assertGreaterEqual(a.age_ns, 0)
+                    last = a.finished
+            initial = initial or report
+            self.assertEqual(initial.differences(report), ())
+
+    async def test_changed_requires_a_new_decision(self):
+        class Churn(CounterSession):
+            async def decide(self, view):
+                if self.value == 0:
+                    self.value = 2
+                return await super().decide(view)
+
+        for budget in [0, 1]:
+            state = Churn()
+            result, = (await run([single(state, max_refresh=budget)])).results
+            self.assertEqual(state.writes, budget)
+            self.assertEqual(result.status, "complete" if budget else "changed")
+            self.assertEqual(result.attempts[0].status, "changed")
+            if budget:
+                self.assertNotEqual(result.attempts[0].action_hash, result.attempts[1].action_hash)
+
+    async def test_deadline_expires_before_model_and_after_model(self):
+        s = CounterSession()
+        result, = (await run([single(s, max_age_ns=1, max_refresh=2)])).results
+        self.assertEqual((result.status, len(result.attempts), s.writes), ("expired", 3, 0))
+        self.assertIsNone(result.attempts[0].decided)
+
+        class Delayed(CounterSession):
+            async def decide(self, view):
+                clock[0] += 1_000_000_000
+                return await super().decide(view)
+
+        from unittest.mock import patch
+        clock = [1000]
+        s = Delayed()
+        with patch("robosched.agents.runtime.monotonic_ns", side_effect=lambda: clock[0]):
+            result, = (await run([single(s, max_age_ns=1_000_000_000)])).results
+        self.assertIsNotNone(result.attempts[0].decided)
+        self.assertEqual((result.status, s.writes), ("expired", 0))
+
+    async def test_lost_reply_is_never_retried_and_siblings_close(self):
+        active = set()
+        both = asyncio.Event()
+
+        class Lost(CounterSession):
+            async def apply(self, view, action, deadline):
+                await both.wait()
+                self.writes += 1
+                raise TimeoutError("unknown side effect")
+
+        class Waiting(CounterSession):
+            async def observe(self):
+                await asyncio.Event().wait()
+
+        first, second = Lost(), Waiting()
+
+        @asynccontextmanager
+        async def open_job(obj):
+            active.add(obj)
+            try:
+                if len(active) == 2:
+                    both.set()
+                yield obj
+            finally:
+                active.remove(obj)
+
+        jobs = [Job("a", lambda: open_job(first), max_refresh=4), Job("b", lambda: open_job(second))]
+        with self.assertRaisesRegex(TimeoutError, "unknown"):
+            await asyncio.wait_for(run(jobs), 3)
+        self.assertEqual(first.writes, 1)
+        self.assertFalse(active)
+
+    async def test_nonterminating_record_and_cancellation(self):
+        class Infinite(CounterSession):
+            async def observe(self):
+                await asyncio.Event().wait()
+
+        exited = asyncio.Event()
+        live = asyncio.Event()
+
+        @asynccontextmanager
+        async def open_job():
+            live.set()
+            try:
+                yield Infinite()
+            finally:
+                exited.set()
+
+        task = asyncio.create_task(run([Job("1", open_job)]))
+        await live.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(exited.is_set())
+
+    async def test_terminal_observations_and_mismatch(self):
+        class TimedOut(CounterSession):
+            async def observe(self):
+                return Outcome("timeout", 0.0)
+
+        ref = await run([single(TimedOut())])
+        other = await run([single(CounterSession(), max_steps=1)])
+        self.assertEqual(other.results[0].status, "step_limit")
+        self.assertEqual(ref.results[0].score, 0)
+        self.assertIsNone(ref.results[0].attempts[0].action_hash)
+        self.assertEqual(ref.differences(other), ("counter",))
+        self.assertEqual(ref.differences(replace(ref, results=())), ("counter",))
+        for jobs in ([], [single(TimedOut()), single(TimedOut())]):
+            with self.assertRaises(ValueError):
+                await run(jobs)
+
+    async def test_suppressed_error_is_invalid(self):
+        class Ambiguous(CounterSession):
+            async def apply(self, *args):
+                if self.writes:
+                    raise OSError("unable to confirm")
+                return await super().apply(*args)
+
+        @asynccontextmanager
+        async def bad_context():
+            try:
+                yield Ambiguous()
+            except OSError:
+                pass
+
+        with self.assertRaisesRegex(RuntimeError, "suppressed"):
+            await run([Job("a", bad_context)])

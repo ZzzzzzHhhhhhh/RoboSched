@@ -1,0 +1,308 @@
+"""Asynchronous scheduling for independent, stateful tool-use sessions.
+
+The runner owns resources and ordering. The adapter owns the state guard
+and any external effects. No actions or observations are written to disk.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import math
+from dataclasses import dataclass
+from time import monotonic_ns
+from typing import Any, AsyncContextManager, Callable, Iterable, Protocol
+
+from .admission import Gate
+
+
+def _count(name, n, minimum):
+    if type(n) is not int or n < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+
+
+def _name(name, value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Expected a non-empty {name}")
+
+
+def digest(value) -> str:
+    """Stable digest for JSON values, without coerced keys or non-finite numbers."""
+    def check(x):
+        if type(x) is dict:
+            for key, child in x.items():
+                if type(key) is not str:
+                    raise TypeError("Action keys must be strings")
+                check(child)
+        elif type(x) is list:
+            for child in x:
+                check(child)
+        elif x is not None and type(x) not in (str, int, float, bool):
+            raise TypeError("Supply a JSON action or state receipt")
+
+    check(value)
+    raw = json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Limits:
+    live: int = 8
+    tools: int = 4
+    decisions: int = 1
+    mode: str = "paced"
+    ahead: int = 1
+    margin_ns: int = 0
+
+    def __post_init__(self):
+        for name in ("live", "tools", "decisions"):
+            _count(name, getattr(self, name), 1)
+        _count("ahead", self.ahead, 0)
+        _count("margin_ns", self.margin_ns, 0)
+        if self.mode not in ("eager", "window", "paced"):
+            raise ValueError("Use eager, window or paced")
+
+
+@dataclass(frozen=True)
+class View:
+    """An observation and a receipt binding the input to the guarded state."""
+    token: str
+    data: Any
+
+    def __post_init__(self):
+        _name("observation token", self.token)
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """The adapter's receipt. A numerical score including zero is terminal."""
+    token: str
+    score: float | None = None
+
+    def __post_init__(self):
+        _name("result token", self.token)
+        if self.score is not None and (
+                type(self.score) not in (int, float) or not math.isfinite(self.score)):
+            raise ValueError("Expected a finite numeric score or None")
+
+
+@dataclass(frozen=True)
+class Changed:
+    """The adapter guarantees that this attempt had NO effect."""
+    reason: str = "changed"
+
+    def __post_init__(self):
+        if self.reason not in ("changed", "expired"):
+            raise ValueError("Only confirmed uncommitted attempts may be refreshed")
+
+
+class Session(Protocol):
+    async def observe(self) -> View | Outcome:
+        """Read a snapshot, or report an already terminal session."""
+        ...
+
+    async def decide(self, observation: View) -> Any:
+        """Return a JSON action. Never perform the effect in this method."""
+        ...
+
+    async def apply(self, observation: View, action: Any, deadline_ns: int | None) -> Outcome | Changed:
+        """Validate state and deadline at the effect boundary, or return Changed.
+
+        Raise on an uncertain commit. A timeout or lost reply does not prove
+        that retrying is safe. Local deadlines use time.monotonic_ns().
+        """
+        ...
+
+
+@dataclass(frozen=True)
+class Job:
+    key: str
+    open: Callable[[], AsyncContextManager[Session]]
+    kind: str = "default"
+    max_steps: int = 64
+    max_refresh: int = 0
+    max_age_ns: int | None = None
+
+    def __post_init__(self):
+        _name("job key", self.key)
+        _name("service class", self.kind)
+        if not callable(self.open):
+            raise TypeError("Supply an async context manager factory")
+        _count("max_steps", self.max_steps, 1)
+        _count("max_refresh", self.max_refresh, 0)
+        if self.max_age_ns is not None:
+            _count("max_age_ns", self.max_age_ns, 1)
+
+
+@dataclass(frozen=True)
+class Attempt:
+    status: str
+    input_hash: str
+    action_hash: str | None
+    output_hash: str | None
+    score: float | None
+    # All clocks are nanoseconds relative to the start of this run.
+    ready: int
+    admitted: int
+    read: int
+    observed: int
+    deciding: int | None
+    decided: int | None
+    applying: int | None
+    finished: int
+
+    @property
+    def age_ns(self):
+        return None if self.applying is None else self.applying - self.read
+
+
+@dataclass(frozen=True)
+class Result:
+    key: str
+    kind: str
+    status: str
+    score: float | None
+    opened: int
+    closed: int
+    attempts: tuple[Attempt, ...]
+
+    @property
+    def trace(self):
+        """Compare receipts and every attempted decision, excluding timing."""
+        return digest([self.key, self.kind, self.status, self.score, [
+            [a.status, a.input_hash, a.action_hash, a.output_hash, a.score] for a in self.attempts]])
+
+
+@dataclass(frozen=True)
+class Run:
+    limits: Limits
+    elapsed_ns: int
+    peak_pending: int
+    results: tuple[Result, ...]
+
+    def differences(self, other: Run) -> tuple[str, ...]:
+        def index(items):
+            cases = {x.key: x.trace for x in items}
+            if len(cases) != len(items):
+                raise ValueError("Duplicate case")
+            return cases
+
+        a, b = index(self.results), index(other.results)
+        return tuple(sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k)))
+
+
+class _Runner:
+    def __init__(self, limits):
+        self.gate = Gate(limits)
+        self.tools = asyncio.Semaphore(limits.tools)
+        self.decisions = asyncio.Semaphore(limits.decisions)
+        self.origin = monotonic_ns()
+
+    def now(self):
+        return monotonic_ns() - self.origin
+
+    async def turn(self, job, session):
+        ready = self.now()
+        gate = self.gate
+        await gate.reserve(job.kind)
+        admitted = self.now()
+        deciding = decided = applying = signature = None
+
+        def record(receipt, *, terminal_read=False):
+            if isinstance(receipt, Changed):
+                status, token, score = receipt.reason, None, None
+            elif isinstance(receipt, Outcome):
+                status = "terminal" if terminal_read else "applied"
+                token, score = digest(receipt.token), receipt.score
+            else:
+                raise TypeError("Expected an Outcome or an explicit Changed receipt")
+            return Attempt(status, digest(view.token), signature, token, score, ready, admitted,
+                           read, observed, deciding, decided, applying, self.now())
+
+        try:
+            async with self.tools:
+                read = self.now()
+                view = await session.observe()
+                observed = self.now()
+            if isinstance(view, Outcome) and view.score is not None:
+                return record(view, terminal_read=True)
+            if not isinstance(view, View):
+                raise TypeError("Expected a View or a terminal Outcome")
+            gate.read(job.kind, observed - read)
+            deadline = self.origin + read + job.max_age_ns if job.max_age_ns is not None else None
+            async with self.decisions:
+                if deadline is not None and monotonic_ns() >= deadline:
+                    return record(Changed("expired"))
+                deciding = self.now()
+                gate.start(job.key, job.kind, self.origin + deciding)
+                try:
+                    action = await session.decide(view)
+                    decided = self.now()
+                    signature = digest(action)
+                finally:
+                    gate.finish(job.key, job.kind, self.now() - deciding)
+        finally:
+            gate.release()
+        async with self.tools:
+            if deadline is not None and monotonic_ns() >= deadline:
+                return record(Changed("expired"))
+            applying = self.now()
+            outcome = await session.apply(view, action, deadline)
+            return record(outcome)
+
+    async def job(self, job):
+        opened = self.now()
+        attempts = []
+        steps = refreshed = 0
+        status = "step_limit"
+        exited = False
+        async with job.open() as session:
+            while steps < job.max_steps:
+                event = await self.turn(job, session)
+                attempts.append(event)
+                if event.status in ("changed", "expired"):
+                    if refreshed >= job.max_refresh:
+                        status = event.status
+                        break
+                    refreshed += 1
+                    continue
+                steps += int(event.status == "applied")
+                if event.score is not None:
+                    status = "complete"
+                    break
+            exited = True
+        if not exited:
+            raise RuntimeError("Session suppressed an error")
+        return Result(job.key, job.kind, status, attempts[-1].score, opened, self.now(), tuple(attempts))
+
+
+async def run(jobs: Iterable[Job], limits: Limits = Limits()) -> Run:
+    """Execute each job once. Fail the run on exceptions or ambiguous effects.
+
+    The live limit includes context construction and cleanup. Tools count
+    simultaneous reads and applications. Decision slots are separate.
+    Await all cancelled siblings before returning control to the caller.
+    """
+    if not isinstance(limits, Limits):
+        raise TypeError("Expected Limits")
+    jobs = list(jobs)
+    if not jobs or not all(isinstance(j, Job) for j in jobs) or len({j.key for j in jobs}) != len(jobs):
+        raise ValueError("Expected a nonempty list of uniquely keyed jobs")
+    runtime = _Runner(limits)
+    queue = iter(jobs)
+    completed = {}
+
+    async def worker():
+        for job in queue:
+            completed[job.key] = await runtime.job(job)
+
+    workers = [asyncio.create_task(worker()) for _ in range(min(len(jobs), limits.live))]
+    try:
+        await asyncio.gather(*workers)
+    except BaseException:
+        for task in workers:
+            task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        raise
+    elapsed = runtime.now()
+    return Run(limits, elapsed, runtime.gate.peak, tuple(completed[j.key] for j in jobs))

@@ -274,7 +274,8 @@ def setup(args):
               "--policy-python", str(args.policy_python.absolute()), "--gpu", str(args.gpu),
               "--batch", "8", "--length", "160", "--seed", str(args.seed), "--revision", "local-content-v1",
               "--wait-ms", "70", "--adaptive-wait", "--startup-timeout-s", "900",
-              "--record-actions", "--audit-model-inputs", "--fingerprint-assets"]
+              "--record-actions", "--audit-model-inputs", "--fingerprint-assets",
+              "--asset-readers", str(args.asset_readers)]
     for key, item in sorted(assets.items()):
         common.extend(["--asset", f"{key}={item.absolute()}"])
     if args.pass_library:
@@ -337,6 +338,8 @@ def main():
     ap.add_argument("--backbone", type=Path, default=os.environ.get("GR00T_QWEN3_BACKBONE_PATH"))
     ap.add_argument("--gpu", type=int)
     ap.add_argument("--workers", type=int, default=24)
+    ap.add_argument("--asset-readers", type=int, default=1,
+                    help="Concurrent file reads for SHA-256 before loading the checkpoint (1 to 32)")
     ap.add_argument("--scheduler", choices=("capacity", "split", "fifo", "openings", "occupancy"),
                     default="capacity", help="Assignment for the primary grid only")
     ap.add_argument("--worker-nice", type=int, default=0,
@@ -351,6 +354,8 @@ def main():
     ap.add_argument("--lp-threads", type=int, default=2)
     ap.add_argument("--pass-library", type=Path, help="Optional trusted draw.so from mesa/build.py")
     args = ap.parse_args()
+    if not 1 <= args.asset_readers <= 32:
+        ap.error("Use 1 to 32 --asset-readers")
     if args.inspect:
         if args.reference or args.out:
             ap.error("--inspect reads its own saved reference and requires no new output")

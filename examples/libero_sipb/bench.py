@@ -206,6 +206,8 @@ def main(argv=None, *, session=None, selection=None, pool=None):
     parser.add_argument("--checkpoints", type=Path, nargs="+", required=True)
     parser.add_argument("--fingerprint-assets", action="store_true",
                         help="Hash checkpoint files and all named --asset inputs before loading")
+    parser.add_argument("--asset-readers", type=int, default=1,
+                        help="Read up to this many distinct files at once when hashing, within the CPU mask")
     parser.add_argument("--record-actions", action="store_true",
                         help="Store executed controls for offline replay on stock LIBERO")
     parser.add_argument("--asset", action="append", default=[], metavar="NAME=PATH",
@@ -445,16 +447,19 @@ def main(argv=None, *, session=None, selection=None, pool=None):
     args.checkpoints = checkpoints
     if args.asset and not args.fingerprint_assets:
         parser.error("--asset requires --fingerprint-assets")
+    if not 1 <= args.asset_readers <= 32 or (args.asset_readers != 1 and not args.fingerprint_assets):
+        parser.error("Use 1 to 32 --asset-readers with --fingerprint-assets")
     out = args.out.absolute()
     out.mkdir(parents=True, exist_ok=False)
     from robosched.core.assets import AssetGuard, roots
 
     asset_start = time.monotonic()
     paths = roots(checkpoints, args.asset) if args.fingerprint_assets else None
+    readers = min(args.asset_readers, len(allowed))
     if session is None:
-        guard = AssetGuard(paths) if paths else None
+        guard = AssetGuard(paths, readers=readers) if paths else None
     else:
-        guard = session.bind_assets(paths)
+        guard = session.bind_assets(paths, readers=readers)
     proto = protocol(args)
     if guard:
         (out / "assets.json").write_bytes(guard.raw)
@@ -822,6 +827,8 @@ def main(argv=None, *, session=None, selection=None, pool=None):
         "origin_s": t0,
         "total_s": round(elapsed, 4),
         "asset_check_s": asset_s if guard else 0,
+        "asset_reader_limit": guard.readers if guard else 0,
+        "asset_unique_bytes": guard.unique_bytes if guard else 0,
         "job_cpu_s": cpu_seconds() - cpu_start + retained_cpu + simulator_cpu,
         "sweep_process_s": round(sweep_end - sweep_start, 4),
         "before_sweep_s": round(sweep_start - t0, 4),

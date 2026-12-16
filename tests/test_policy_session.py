@@ -57,6 +57,20 @@ class TestSession(unittest.TestCase):
             with self.assertRaises(ValueError):
                 later.bind_assets(inputs)
 
+    def test_reader_pool_ends_before_session_and_does_not_rehash(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for name in ("part1", "part2"):
+                (root/name).write_bytes(name.encode())
+            session = PolicyProcess(None)
+            paths = {"model": root}
+            first = session.bind_assets(paths, readers=4)
+            self.assertEqual((first.readers, first.unique_bytes), (2, 10))
+            self.assertIs(first, session.bind_assets(paths, readers=1))
+            (root/"part2").write_bytes(b"changed")
+            with self.assertRaises(RuntimeError):
+                session.bind_assets(paths, readers=4)
+
     def test_reject_unsafe_plans_and_repeated_jobs(self):
         good = dict(name="a", episodes=1)
         self.assertEqual(validate([good]), [good])

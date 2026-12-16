@@ -43,6 +43,12 @@ An optional `--pass-library /absolute/path/draw.so` enables separate direct and 
 
 If the simulation and model compete for a small CPU allocation, try `--worker-nice 6` in a paired run. It lowers the priority of the primary simulator processes within the inherited CPU mask. It does not raise policy privileges, reserve cores, change the reference or guarantee a particular CPU share. Keep the default 0 when unsure. Check both call duration and batch occupancy. Use `--scheduler split` for simple task affinity or `--scheduler fifo` as a control against the default `capacity` assignment. `openings` and `occupancy` are experimental.
 
+## Short jobs with large checkpoints
+
+Use `--asset-readers 4` on a fast local disk to hash different files concurrently before model loading. The default is one reader. The limit is also capped at the number of CPUs in the inherited affinity mask. All reads finish before loading begins. Each file keeps its original SHA-256 stream, aliases share one read and the sorted content manifest is independent of completion order. A single large file still takes one reader. A shared filesystem may be faster with fewer readers.
+
+The session checks for tree changes after hashing and again after each job. No hash is reused between separate invocations. Use immutable inputs throughout a run. `timing.json` reports the bound manifest's `asset_reader_limit`, `asset_unique_bytes` and the current job's `asset_check_s`. Only the first job in a session reads all bytes. Use an outer wall clock to include this work in deployment timings.
+
 ## How to read the verification scope
 
 * `--verify all` is the default. Only `scope=all` and `trajectory_verified=true` indicate a full paired match. The checker compares each episode's two RGB views, observed robot signals, policy requests, CPU model inputs, full reply chunks, executed controls, state digests, rewards, terminal flags, lengths and outcome.

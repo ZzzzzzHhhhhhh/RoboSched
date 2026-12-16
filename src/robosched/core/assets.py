@@ -11,6 +11,8 @@ import json
 import os
 import re
 import stat
+from concurrent.futures import ThreadPoolExecutor
+from heapq import heapify, heapreplace
 from pathlib import Path
 
 
@@ -67,6 +69,27 @@ def _hash(path, expected):
     return h.hexdigest()
 
 
+def _hash_files(files, readers):
+    """Read each inode once. Balance independent files without splitting any SHA-256 stream."""
+    if readers == 1:
+        return {stamp: _hash(path, stamp) for stamp, path in files.items()}
+    # One task per lane bounds the executor's queue even for a large asset tree.
+    lanes = [[] for _ in range(readers)]
+    loads = [(0, i) for i in range(readers)]
+    heapify(loads)
+    for stamp in sorted(files, key=lambda x: x[2], reverse=True):
+        size, i = loads[0]
+        lanes[i].append(stamp)
+        heapreplace(loads, (size + max(1, stamp[2]), i))
+
+    def process(lane):
+        return [(stamp, _hash(files[stamp], stamp)) for stamp in lane]
+
+    # All file handles and threads close before model or simulator startup.
+    with ThreadPoolExecutor(max_workers=readers, thread_name_prefix="asset") as pool:
+        return {stamp: digest for batch in pool.map(process, lanes) for stamp, digest in batch}
+
+
 def encode(data):
     return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
 
@@ -94,16 +117,20 @@ def check_manifest(raw, expected, names):
 class AssetGuard:
     """Bind a single content manifest to the lifetime of a resident model."""
 
-    def __init__(self, paths):
+    def __init__(self, paths, *, readers=1):
+        if type(readers) is not int or not 1 <= readers <= 32:
+            raise ValueError("Expected 1 to 32 asset readers")
         self.paths = dict(paths)
-        self.stamps = _scan(paths)
-        known, groups = {}, {}
+        self.stamps = _scan(self.paths)
+        files = {}
         for group, entries in self.stamps.items():
-            groups[group] = {}
             for rel, stamp in entries.items():
-                if stamp not in known:
-                    known[stamp] = _hash(self.paths[group] / rel, stamp)
-                groups[group][rel] = [stamp[2], known[stamp]]
+                files.setdefault(stamp, self.paths[group] / rel)
+        self.readers = min(readers, max(1, len(files)))
+        self.unique_bytes = sum(stamp[2] for stamp in files)
+        known = _hash_files(files, self.readers)
+        groups = {group: {rel: [stamp[2], known[stamp]] for rel, stamp in entries.items()}
+                  for group, entries in self.stamps.items()}
         self.raw = encode(dict(format="sha256-v1", files=groups))
         self.sha256 = hashlib.sha256(self.raw).hexdigest()
         self.confirm()

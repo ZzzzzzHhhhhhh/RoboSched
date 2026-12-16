@@ -172,7 +172,7 @@ class PolicyProcess:
         self.output = None
         self.assets = None
 
-    def bind_assets(self, paths):
+    def bind_assets(self, paths, *, readers=1):
         """Validate immutable file identity before every job on this model."""
         from robosched.core.assets import AssetGuard
 
@@ -181,7 +181,7 @@ class PolicyProcess:
         elif paths:
             if self.process is not None:
                 raise ValueError("Asset hashing must start before loading the policy")
-            self.assets = AssetGuard(paths)
+            self.assets = AssetGuard(paths, readers=readers)
         return self.assets
 
     def send(self, message):
@@ -251,8 +251,8 @@ class PolicyGroup(ExitStack):
         self.owners = [self.enter_context(PolicyProcess(log))]
         self.cursor = self.index = 0
 
-    def bind_assets(self, paths):
-        return self.owners[0].bind_assets(paths)
+    def bind_assets(self, paths, *, readers=1):
+        return self.owners[0].bind_assets(paths, readers=readers)
 
     def start(self, command, env):
         if self.cursor == len(self.owners):

@@ -111,6 +111,29 @@ class TestLimits(unittest.TestCase):
 
 
 class TestSessions(unittest.IsolatedAsyncioTestCase):
+    async def test_unscored_requests_can_finish_after_read_or_effect(self):
+        class Resolved(CounterSession):
+            async def observe(self):
+                return Outcome.complete("already resolved")
+
+        class WriteOnce(CounterSession):
+            async def apply(self, view, action, deadline_ns):
+                self.writes += 1
+                return Outcome.complete("saved")
+
+        a, b = Resolved(), WriteOnce()
+        first, second = (await run([single(a), replace(single(b), key="write")])).results
+        self.assertEqual([a.writes, b.writes], [0, 1])
+        self.assertEqual([first.attempts[0].status, second.attempts[0].status],
+                         ["terminal", "applied"])
+        for row in (first, second):
+            self.assertEqual(row.status, "complete")
+            self.assertIsNone(row.score)
+            self.assertTrue(row.attempts[0].terminal)
+            self.assertEqual(len(row.attempts), 1)
+        with self.assertRaises(TypeError):
+            Outcome("bad", finished=1)
+
     async def test_stream_backpressure_eof_and_closed_manifest_equivalence(self):
         release = asyncio.Event()
         full = asyncio.Event()

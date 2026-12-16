@@ -83,15 +83,29 @@ class View:
 
 @dataclass(frozen=True)
 class Outcome:
-    """The adapter's receipt. A numerical score including zero is terminal."""
+    """A tool receipt. Use complete(token) for an unscored final result.
+
+    A numerical score including zero also marks the session as complete.
+    """
     token: str
     score: float | None = None
+    finished: bool = False
 
     def __post_init__(self):
         _name("result token", self.token)
+        if type(self.finished) is not bool:
+            raise TypeError("finished must be a boolean")
         if self.score is not None and (
                 type(self.score) not in (int, float) or not math.isfinite(self.score)):
             raise ValueError("Expected a finite numeric score or None")
+
+    @classmethod
+    def complete(cls, token: str) -> Outcome:
+        return cls(token, finished=True)
+
+    @property
+    def terminal(self):
+        return self.finished or self.score is not None
 
 
 @dataclass(frozen=True)
@@ -171,6 +185,7 @@ class Attempt:
     applying: int | None
     finished: int
     waiting: int | None = None
+    terminal: bool = False
 
     @property
     def age_ns(self):
@@ -248,14 +263,15 @@ class _Runner:
             else:
                 raise TypeError("Expected an Outcome or an explicit Changed receipt")
             return Attempt(status, digest(view.token), signature, token, score, ready, admitted,
-                           read, observed, deciding, decided, applying, self.now(), waiting)
+                           read, observed, deciding, decided, applying, self.now(), waiting,
+                           isinstance(receipt, Outcome) and receipt.terminal)
 
         try:
             async with self.tools:
                 read = self.now()
                 view = await session.observe()
                 observed = self.now()
-            if isinstance(view, Outcome) and view.score is not None:
+            if isinstance(view, Outcome) and view.terminal:
                 return record(view, terminal_read=True)
             if not isinstance(view, View):
                 raise TypeError("Expected a View or a terminal Outcome")
@@ -313,7 +329,7 @@ class _Runner:
                     refreshed += 1
                     continue
                 steps += int(event.status == "applied")
-                if event.score is not None:
+                if event.terminal:
                     status = "complete"
                     break
             exited = True

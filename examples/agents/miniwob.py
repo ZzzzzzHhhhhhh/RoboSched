@@ -84,15 +84,15 @@ class MiniSession:
         self.page, self.policy, self.images, self.log = page, policy, images, log
         self.history = []
         self.before = None
-        self.read_ns = 0
+        self.read_ack_ns = 0
         self.pending_seed = pending_seed
 
     async def observe(self):
         if self.pending_seed is not None:
             await self.page.evaluate(START, self.pending_seed)
             self.pending_seed = None
-        self.read_ns = monotonic_ns()
         self.before = await self.page.evaluate(READ)
+        self.read_ack_ns = monotonic_ns()
         state = self.before["state"]
         if state["done"]:
             return Outcome(digest(state), state["score"])
@@ -119,7 +119,10 @@ class MiniSession:
         return {"click": target}
 
     async def apply(self, view, action, deadline_ns):
-        budget = None if deadline_ns is None else (deadline_ns - self.read_ns) / 1e6
+        # The JS timestamp precedes the local acknowledgement. Subtracting
+        # elapsed JS time from the remaining budget at acknowledgement errs
+        # on the early side. Allow an extra millisecond for clock quantization.
+        budget = None if deadline_ns is None else (deadline_ns - self.read_ack_ns) / 1e6 - 1
         if deadline_ns is not None and monotonic_ns() >= deadline_ns:
             return Changed("expired")
         if self.before is None or view.data[0] != self.before["state"]:
@@ -134,13 +137,10 @@ class MiniSession:
         return Outcome(digest(state), state["score"])
 
 
-def browser_job(browser, html: Path, name: str, seed: int, *, policy=None, images=True,
-                log=None, max_steps=9, max_refresh=0, max_age_ns=None, activation="open"):
-    """html is the miniwob/html folder of a trusted MiniWoB++ checkout."""
-    if name not in PAGES or type(seed) is not int or not 0 <= seed < 2**32:
-        raise ValueError("Unsupported page or seed")
-    if activation not in ("open", "read", "budget"):
-        raise ValueError("Choose open, read or budget for clock activation")
+@asynccontextmanager
+async def local_page(browser, html, name):
+    if name not in (*PAGES, "moving-items"):
+        raise ValueError("Unsupported task")
     base = html.resolve(strict=True)
     path = (base / "miniwob" / f"{name}.html").resolve(strict=True)
     path.relative_to(base)
@@ -152,22 +152,34 @@ def browser_job(browser, html: Path, name: str, seed: int, *, policy=None, image
         else:
             await route.abort()
 
+    ctx = await browser.new_context(viewport={"width": 500, "height": 320},
+                                    service_workers="block", accept_downloads=False)
+    try:
+        await ctx.route("**/*", local_only)
+        page = await ctx.new_page()
+        await page.goto(path.as_uri(), wait_until="load")
+        if await page.evaluate("core.EPISODE_MAX_TIME") != 10000:
+            raise ValueError("This example expects MiniWoB's standard ten-second budget")
+        yield page
+    finally:
+        await ctx.close()
+
+
+def browser_job(browser, html: Path, name: str, seed: int, *, policy=None, images=True,
+                log=None, max_steps=9, max_refresh=0, max_age_ns=None, activation="open"):
+    """html is the miniwob/html folder of a trusted MiniWoB++ checkout."""
+    if name not in PAGES or type(seed) is not int or not 0 <= seed < 2**32:
+        raise ValueError("Unsupported page or seed")
+    if activation not in ("open", "read", "budget"):
+        raise ValueError("Choose open, read or budget for clock activation")
+
     @asynccontextmanager
     async def open_session():
-        ctx = await browser.new_context(viewport={"width": 500, "height": 320},
-                                        service_workers="block", accept_downloads=False)
-        try:
-            await ctx.route("**/*", local_only)
-            page = await ctx.new_page()
-            await page.goto(path.as_uri(), wait_until="load")
-            if await page.evaluate("core.EPISODE_MAX_TIME") != 10000:
-                raise ValueError("This example expects MiniWoB's standard ten-second budget")
+        async with local_page(browser, html, name) as page:
             if activation == "open":
                 await page.evaluate(START, seed)
             yield MiniSession(page, policy, images, log if log is not None else [],
                               None if activation == "open" else seed)
-        finally:
-            await ctx.close()
 
     return Job(f"{name}-{seed}", open_session, kind="browser", max_steps=max_steps,
                max_refresh=max_refresh, max_age_ns=max_age_ns,

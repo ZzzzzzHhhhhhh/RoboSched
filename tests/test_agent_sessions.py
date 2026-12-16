@@ -110,6 +110,33 @@ class TestLimits(unittest.TestCase):
 
 
 class TestSessions(unittest.IsolatedAsyncioTestCase):
+    async def test_external_wait_does_not_block_an_unrelated_decision(self):
+        ready = asyncio.Event()
+
+        class Blocked(CounterSession):
+            async def wait_ready(self):
+                await ready.wait()
+
+        class Independent(CounterSession):
+            async def apply(self, *args):
+                ready.set()
+                return await super().apply(*args)
+
+        jobs = [replace(single(impl(stop=1)), key=impl.__name__)
+                for impl in (Blocked, Independent)]
+        result = await asyncio.wait_for(run(jobs, Limits(2, 1, 1, "window", 0)), 2)
+        a, b = (r.attempts[0] for r in result.results)
+        self.assertLessEqual(a.waiting, b.read)
+        self.assertLessEqual(b.applying, a.ready)
+        self.assertEqual(result.peak_pending, 1)
+        self.assertIsNone(b.waiting)
+
+        class BadWait(CounterSession):
+            async def wait_ready(self):
+                return View("forbidden", 1)
+        with self.assertRaisesRegex(TypeError, "wait_ready"):
+            await run([single(BadWait())])
+
     async def test_locality_bound_uses_original_rank(self):
         order = []
 

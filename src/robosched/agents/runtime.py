@@ -105,6 +105,12 @@ class Changed:
 
 
 class Session(Protocol):
+    """Optionally implement async wait_ready() to await an external event.
+
+    The hook consumes only the live session. It must not do work on a
+    metered tool, snapshot input, start a prepared clock, or commit effects.
+    A readiness notification is only a hint. The following read is authoritative.
+    """
     async def observe(self) -> View | Outcome:
         """Read a snapshot, or report an already terminal session."""
         ...
@@ -164,6 +170,7 @@ class Attempt:
     decided: int | None
     applying: int | None
     finished: int
+    waiting: int | None = None
 
     @property
     def age_ns(self):
@@ -220,6 +227,12 @@ class _Runner:
         return monotonic_ns() - self.origin
 
     async def turn(self, job, session):
+        waiting = None
+        wait_ready = getattr(session, "wait_ready", None)
+        if wait_ready is not None:
+            waiting = self.now()
+            if await wait_ready() is not None:
+                raise TypeError("wait_ready() must return None. Read state in observe()")
         ready = self.now()
         gate = self.gate
         await gate.reserve(job.kind)
@@ -235,7 +248,7 @@ class _Runner:
             else:
                 raise TypeError("Expected an Outcome or an explicit Changed receipt")
             return Attempt(status, digest(view.token), signature, token, score, ready, admitted,
-                           read, observed, deciding, decided, applying, self.now())
+                           read, observed, deciding, decided, applying, self.now(), waiting)
 
         try:
             async with self.tools:

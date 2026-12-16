@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +12,7 @@ from unittest.mock import patch
 
 EXAMPLES = Path(__file__).resolve().parents[1]/"examples/libero_sipb"
 with patch.object(sys, "path", [str(EXAMPLES), *sys.path]):
-    from mesh_replay import CAMERAS, PairedViews, check_frame, configure_child, summary
+    from mesh_replay import CAMERAS, PairedViews, check_frame, configure_child, replay_task, summary
 
 
 def views():
@@ -26,6 +28,13 @@ def views():
 
 
 class MeshReplay(unittest.TestCase):
+    def test_child_diagnostics_never_enter_the_json_stream(self):
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err), patch("mesh_replay._execute_group", side_effect=print):
+            replay_task("LIBERO notice")
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), "LIBERO notice\n")
+
     def test_standalone_child_does_not_need_an_agent(self):
         with patch.dict(os.environ, {"EXP_PASS_LIBRARY": "trusted"}, clear=True):
             configure_child("libero_object")

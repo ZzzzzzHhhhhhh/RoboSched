@@ -8,6 +8,7 @@ against the recording. A timing ratio describes paired draws only.
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stdout
 import hashlib
 import json
 import math
@@ -123,6 +124,13 @@ def configure_child(suite):
 
 def replay_task(group):
     """Use one task per fresh process and one clean simulation over its initial states."""
+    # LIBERO prints task and data notices from the child process. Keep the
+    # command's standard output parseable as a single verification report.
+    with redirect_stdout(sys.stderr):
+        return _execute_group(group)
+
+
+def _execute_group(group):
     import worker_libero as worker
 
     suite, task = group[0]["suite"], group[0]["task"]
@@ -255,7 +263,8 @@ def main():
     else:
         if not args.pass_library:
             p.error("Pass a trusted, locally compiled --pass-library")
-        result = run(args.run, args.out, args.workers, args.lp_threads, args.pass_library)
+        with redirect_stdout(sys.stderr):
+            result = run(args.run, args.out, args.workers, args.lp_threads, args.pass_library)
     print(json.dumps(result, sort_keys=True))
     if not result["valid"]:
         raise SystemExit(1)

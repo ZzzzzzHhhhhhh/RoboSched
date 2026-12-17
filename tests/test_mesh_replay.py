@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from contextlib import redirect_stderr, redirect_stdout
+from importlib.util import find_spec
 from io import StringIO
 import os
 from pathlib import Path
@@ -73,6 +74,7 @@ class MeshReplay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "repeated"):
             summary(jobs, rows)
 
+    @unittest.skipUnless(find_spec("numpy"), "requires numpy")
     def test_query_boundaries_and_sensor_restoration(self):
         import numpy as np
 

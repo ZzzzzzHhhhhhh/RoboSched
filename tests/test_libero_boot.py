@@ -26,6 +26,7 @@ class Spec:
 
 
 class TestBoot(unittest.TestCase):
+    @unittest.skipUnless(find_spec("numpy"), "requires numpy")
     def test_capture_public_and_solver_streams_for_every_kit_record(self):
         import hashlib
         import numpy as np

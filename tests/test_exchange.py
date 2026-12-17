@@ -2,9 +2,8 @@
 
 import tempfile
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
-
-import numpy as np
 
 from robosched.serving.microbatch import MicroBatchPolicyClient, MicroBatchPolicyServer
 
@@ -19,7 +18,10 @@ class ExchangeTest(unittest.TestCase):
         self.addCleanup(srv.stop)
         return path
 
+    @unittest.skipUnless(find_spec("numpy"), "requires numpy")
     def test_request_and_entire_response_including_unused_tail(self):
+        import numpy as np
+
         tail = [0.0]
 
         def model(rows):

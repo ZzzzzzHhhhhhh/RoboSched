@@ -4,6 +4,7 @@ import runpy
 import sys
 import tempfile
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import patch
@@ -15,6 +16,7 @@ PRELOAD = runpy.run_path(str(ROOT / "preload.py"))
 
 
 class PreloadCase(unittest.TestCase):
+    @unittest.skipUnless(find_spec("numpy"), "requires numpy")
     def test_existing_pi05_adapter_has_its_own_stride_and_seed_namespace(self):
         import numpy as np
 

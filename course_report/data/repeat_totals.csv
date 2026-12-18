@@ -1,0 +1,7 @@
+site,group,tasks,raw_matched,cut_matched,extra_matched,replicate_matched,clean_matched,raw_full_tasks,raw_public_tasks,raw_placement_tasks,raw_cameras_tasks,raw_robot_tasks
+a,all,40,36,40,36,40,40,4,1,4,4,0
+a,with,4,0,4,0,4,4,4,1,4,4,0
+a,without,36,36,36,36,36,36,0,0,0,0,0
+g,all,40,36,40,36,40,40,4,1,4,4,0
+g,with,4,0,4,0,4,4,4,1,4,4,0
+g,without,36,36,36,36,36,36,0,0,0,0,0

@@ -1,0 +1,10 @@
+reference,candidate,episodes,outcome_changes,lost,gained,length_changes,either,trajectory_verified
+groot_8gpu_fifo_strict_200ep,groot_8gpu_modulo_strict_200ep,200,17,9,8,188,188,False
+groot_8gpu_fifo_strict_200ep,groot_8gpu_robosched_strict_200ep,200,22,11,11,187,187,False
+groot_8gpu_modulo_strict_200ep,groot_8gpu_robosched_strict_200ep,200,19,9,10,181,181,False
+groot_scale_1gpu_fast_200ep,groot_scale_2gpu_fast_200ep,200,16,11,5,182,182,False
+groot_scale_1gpu_fast_200ep,groot_scale_4gpu_fast_200ep,200,19,13,6,183,183,False
+groot_scale_1gpu_fast_200ep,groot_scale_8gpu_fast_200ep,200,12,7,5,183,183,False
+groot_scale_2gpu_fast_200ep,groot_scale_4gpu_fast_200ep,200,23,12,11,177,177,False
+groot_scale_2gpu_fast_200ep,groot_scale_8gpu_fast_200ep,200,14,5,9,181,181,False
+groot_scale_4gpu_fast_200ep,groot_scale_8gpu_fast_200ep,200,21,8,13,182,182,False

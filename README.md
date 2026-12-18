@@ -2,6 +2,29 @@
 
 **RoboSched** runs closed-loop robot evaluations. Independent simulator workers send observations to a shared policy and immediately start the next episode when a slot opens. It can keep a checkpoint loaded across suites, reuse compatible environments, and compare the observations, actions and states of each episode against a reference. The Python control plane uses the standard library. Each simulator and policy has its own dependencies.
 
+[中文项目介绍与实验图表](course_report/README.md) · [五分钟讲稿](course_report/汇报提纲.md) · [实验设置与数据](course_report/protocol.md)
+
+## Can we finish 2,000 episodes faster and preserve each result?
+
+In an early test, FIFO and RoboSched both succeeded on 187 of 200 episodes. **They disagreed on 22 individual outcomes.** Eleven gains offset eleven losses. That observation motivated checking each rollout before comparing execution times.
+
+In the four-suite LIBERO experiment below, every configuration ran the same 2,000 episodes with a GR00T N1.7 checkpoint and 24 simulator workers. On each host, all six pairings matched on the recorded inputs, actions, states, lengths and outcomes. The final two timing columns use the same optimized executor and differ only in episode assignment.
+
+| Single GPU | Fresh environment | Basic reuse | Optimized FIFO | RoboSched | Speedup vs. fresh | Time saved vs. optimized FIFO |
+|---|---:|---:|---:|---:|---:|---:|
+| A100, 8 logical CPUs | 72.29 min | 49.42 min | 38.68 min | **31.33 min** | 2.31× | 19.0% |
+| RTX 4090, 24 logical CPUs | 43.77 min | 37.98 min | 31.61 min | **29.00 min** | 1.51× | 8.2% |
+
+Each timing is one full process run, including model loading, simulation, auditing and shutdown. Compare within a host. The software stacks and CPU budgets differed. The [configuration search](course_report/data/field_choices.csv) cost an additional 82.87 and 81.71 minutes respectively. These timings describe a run after calibration.
+
+**Verify the published records offline** using the Python standard library. The [demo](course_report/demo.py) checks episode coverage, compares saved digests and recomputes the timing ratios from the [included data](course_report/data/). No model or GPU is required.
+
+```bash
+python3 -B course_report/demo.py
+```
+
+## Run your own evaluation
+
 **Start with [one local checkpoint on all four LIBERO suites](docs/libero_evaluation.md).** The example runs GR00T with Linux OSMesa. Start with one initial state for each of the 40 tasks. The default verification runs an independent fresh environment per episode and charges the extra work separately. A full run covers 2,000 initial states. For other models or workloads see [the worker API](#1-persistent-worker-api) and [batched experiments](examples/libero_sipb/README.md).
 
 - **Works across simulators and benchmarks.** See [Multi-Benchmark Integration Guide](docs/multi_benchmark.md) for plug-and-play patterns covering custom `--backend persistent-cmd` simulators, [SAPIEN 3 / RoboTwin 2.0](examples/robotwin_sapien_worker.py), [LIBERO / robosuite](examples/libero_sipb/README.md), [Gymnasium MuJoCo control](docs/mujoco_control.md), GPU-vectorized environments (`--backend vecenv`), OpenPI WebSocket, and RoboScope Kit.
@@ -227,6 +250,8 @@ robosched agent \
 ---
 
 ## Full four-suite LIBERO comparisons
+
+The earlier A100 runs used a different checkpoint and CPU allocation from the [paired study above](course_report/README.md).
 
 In two single-GPU tests, each run evaluated the same 40 tasks and 50 initial states per task. Each pair used 24 workers, 24 logical CPUs, OSMesa, eight slots per call, one checkpoint and an eight-step action horizon. Both arms used adaptive collection and chunk-boundary rendering. At the recorded protocol, all 2,000 pairs in each comparison matched on observations, service requests and full replies, executed actions, per-step simulator states, reward, termination, length and success.
 

@@ -1,0 +1,8 @@
+name,gpus,calls,trajectory_verified,policy,suite,total_episodes,total_steps,successes,makespan_s,wall_total_s
+groot_8gpu_fifo_strict_200ep,8,unknown,False,central_fifo,libero_goal,200,23731,187,125.634,148.575
+groot_8gpu_modulo_strict_200ep,8,unknown,False,modulo,libero_goal,200,23525,186,131.665,155.7
+groot_8gpu_robosched_strict_200ep,8,unknown,False,cost_aware_rebalance,libero_goal,200,23998,187,117.928,138.18
+groot_scale_1gpu_fast_200ep,1,unknown,False,cost_aware_rebalance,libero_goal,200,23184,191,366.222,386.04
+groot_scale_2gpu_fast_200ep,2,unknown,False,cost_aware_rebalance,libero_goal,200,23656,185,196.54,214.611
+groot_scale_4gpu_fast_200ep,4,unknown,False,cost_aware_rebalance,libero_goal,200,24244,184,114.234,133.166
+groot_scale_8gpu_fast_200ep,8,unknown,False,cost_aware_rebalance,libero_goal,200,23159,189,85.71,105.603

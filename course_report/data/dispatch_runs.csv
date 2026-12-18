@@ -1,0 +1,4 @@
+host,name,gpu,renderer,workers,policy,tail,episodes,items,success,steps,mjcf_hits,mjcf_compiles,native_audits,queries,process,main,builds,hits,splits,build_s,reset_s,step_s,policy_wait_s,finish_gap_s
+gnode,f5,3,egl,4,central_fifo,,40,40,39,4678,0,0,0,603,154.54,135.134,40,0,0,58.251,57.459,141.042,235.059,9.306
+gnode,h5,3,egl,4,worker_affinity,wait,40,40,39,4678,0,0,0,603,164.25,143.3,10,30,0,26.963,59.184,141.067,242.309,34.228
+gnode,a5,3,egl,4,worker_affinity,split,40,40,39,4678,0,0,0,603,148.82,128.139,12,28,2,27.151,52.776,139.672,254.072,7.281
